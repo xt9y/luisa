@@ -1,0 +1,27 @@
+diff --git a/include/luisa/gui/imgui_window.h b/include/luisa/gui/imgui_window.h
+index 0000000..0000000 100644
+--- a/include/luisa/gui/imgui_window.h
++++ b/include/luisa/gui/imgui_window.h
+@@ -42,6 +42,9 @@ public:
+         bool docking{true};
+         bool multi_viewport{true};
+         uint back_buffers{2};
++        /// Number of bindless slots available to registered GUI textures.
++        /// Keep this within the backend's negotiated bindless heap capacity.
++        uint texture_array_slots{256u};
+         /// Scale the GUI style/fonts (and the initial window size) to the
+         /// monitor content scale reported by GLFW. Disable for pixel-exact
+         /// rendering independent of the display DPI.
+diff --git a/src/gui/imgui_window.cpp b/src/gui/imgui_window.cpp
+index 0000000..0000000 100644
+--- a/src/gui/imgui_window.cpp
++++ b/src/gui/imgui_window.cpp
+@@ -743,7 +743,7 @@ public:
+         _rebuild_swapchain_if_changed(_main_window, _main_swapchain, _main_framebuffer);
+ 
+         // create texture array
+-        _texture_array = _device.create_bindless_array();
++        _texture_array = _device.create_bindless_array(_config.texture_array_slots);
+ 
+         // create shaders
+         _clear_shader = _device.compile<2>([](ImageFloat fb, Float3 color) noexcept {

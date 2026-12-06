@@ -1,0 +1,3 @@
+[submodule "third-party/LuisaCompute"]
+	path = third-party/LuisaCompute
+	url = https://github.com/LuisaGroup/LuisaCompute.git
