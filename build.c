@@ -12,6 +12,10 @@ void build(C_Build *b)
     c_sources(app, "sources/main.cpp");
     c_flag(app, "-std=c++20");
 
+    // The dependency SDK is always built in Release mode. Match its public
+    // headers to the exported symbols, even for the cbuild debug profile.
+    c_define(app, "NDEBUG");
+
     c_include(app, ".");
     c_include(app, "third-party");
     c_include(app, "build/luisa-sdk/include");
