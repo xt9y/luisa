@@ -113,12 +113,14 @@ namespace device
     }
 }
 
-#include <luisa/backends/ext/raster_ext.hpp>
+#include <luisa/backends/ext/native_shader_ext.h>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <stdexcept>
+#include <utility>
 
 using namespace luisa;
 using namespace luisa::compute;
@@ -129,16 +131,9 @@ struct Vertex
     float4 normal;
 };
 
-struct Varying
-{
-    float4 position;
-    float4 color;
-};
-
 LUISA_STRUCT(Vertex, position, normal) {};
-LUISA_STRUCT(Varying, position, color) {};
 
-int main(int argc, char **argv)
+int main(int, char **argv)
 {
     try
     {
@@ -198,29 +193,54 @@ int main(int argc, char **argv)
         format.emplace_vertex_stream(attributes);
         VertexBufferView vertex_view{vb};
 
-        // The instance ID selects a grid cell; all instances share vb and ib.
-        RasterStageKernel vert = [](Var<AppData> v, UInt side, Float scale, Float aspect) noexcept
-        {
-            Float x = (v.instance_id % side).cast<float>();
-            Float z = (v.instance_id / side).cast<float>();
-            Float center = (side.cast<float>() - 1.f) * .5f;
-            Float3 p = v.position + make_float3((x-center)*1.25f, 0.f, (z-center)*1.25f);
-            Float px = dot(p, make_float3(.7071068f, 0.f, -.7071068f));
-            Float py = dot(p, make_float3(-.4082483f, .8164966f, -.4082483f));
-            Float pz = dot(p, make_float3(.5773503f));
-            Var<Varying> o;
-            o.position = make_float4(px * scale / aspect, -py * scale,
-                                     .5f - pz * scale * .25f, 1.f);
-            Float light = .28f + .72f * max(dot(v.normal, make_float3(.2672612f,.8017837f,.5345225f)), 0.f);
-            o.color = make_float4(make_float3(.32f,.68f,.92f) * light, 1.f);
-            return o;
-        };
-        RasterStageKernel frag = [](Var<Varying> v) noexcept { return v.color; };
-        RasterKernel<decltype(vert), decltype(frag)> kernel{vert, frag};
+        // Strict XIR Vulkan builds omit the legacy DSL raster extension.
+        // NativeShaderExt compiles GLSL with the bundled glslang instead.
+        auto *native = gpu.extension<NativeShaderExt>();
+        if (!native) throw std::runtime_error("Native shader extension unavailable");
 
-        // The pinned Vulkan backend supports serialized raster shaders only.
-        gpu.compile_to(kernel, format, "luisa-voxel.raster");
-        auto shader = gpu.load_raster_shader<uint, float, float>("luisa-voxel.raster");
+        NativeRasterShaderCompileInfo info;
+        info.vertex.language = NativeShaderLanguage::GLSL;
+        info.vertex.entry_point = "main";
+        info.vertex.push_constant_size = 12u;
+        info.vertex.source = R"(
+#version 450
+layout(location = 0) in vec4 position;
+layout(location = 1) in vec4 normal;
+layout(location = 0) flat out vec4 color;
+layout(push_constant) uniform Push {
+    uint side;
+    float scale;
+    float aspect;
+} u;
+void main()
+{
+    uint id = uint(gl_InstanceIndex);
+    vec2 cell = vec2(float(id % u.side), float(id / u.side));
+    vec2 offset = (cell + 0.5) * (2.0 / float(u.side)) - 1.0;
+    vec3 p = position.xyz;
+    float x = dot(p, vec3(0.7071068, 0.0, -0.7071068));
+    float y = dot(p, vec3(-0.4082483, 0.8164966, -0.4082483));
+    gl_Position = vec4(offset + vec2(x / u.aspect, -y) * u.scale, 0.5, 1.0);
+    float light = 0.28 + 0.72 * max(dot(normal.xyz, vec3(0.2672612, 0.8017837, 0.5345225)), 0.0);
+    // Fixed orthographic view: exactly the three positive-axis faces are visible.
+    color = vec4(vec3(0.32, 0.68, 0.92) * light, dot(normal.xyz, vec3(1.0)));
+}
+)";
+        info.pixel.language = NativeShaderLanguage::GLSL;
+        info.pixel.entry_point = "main";
+        info.pixel.push_constant_size = 12u;
+        info.pixel.source = R"(
+#version 450
+layout(location = 0) flat in vec4 color;
+layout(location = 0) out vec4 result;
+void main()
+{
+    if (color.a < 0.0) discard;
+    result = vec4(color.rgb, 1.0);
+}
+)";
+        auto shader = native->create_raster_shader(info);
+        if (!shader) throw std::runtime_error("Voxel raster shader creation failed");
         auto clear = gpu.compile<2>([](ImageFloat image) noexcept {
             image.write(dispatch_id().xy(), make_float4(.045f,.055f,.07f,1.f));
         });
@@ -231,14 +251,12 @@ int main(int argc, char **argv)
 
         RasterState state{};
         state.cull_mode = CullMode::None;
-        state.depth_state = DepthState{
-            .enable_depth = true, .comparison = Comparison::Less, .write = true
-        };
+        // No depth attachment in strict Vulkan: the fixed-view cubes occupy
+        // separate screen cells and the shader rejects their hidden faces.
 
         // ImGui uses compute rasterization on Vulkan; its framebuffer is not
         // necessarily a hardware render target. Keep the scene target separate.
         Image<float> target;
-        DepthBuffer depth;
         int instances = 1;
         while (!window.should_close())
         {
@@ -258,7 +276,6 @@ int main(int argc, char **argv)
                     {
                         stream << synchronize();
                         target = gpu.create_image<float>(PixelStorage::BYTE4, size, 1u, false, true);
-                        depth = gpu.create_depth_buffer(DepthFormat::D32, size);
                     }
 
                     ImGui::Begin("Voxel");
@@ -272,12 +289,13 @@ int main(int argc, char **argv)
                     if (aspect < 1.f) scale *= aspect;
                     luisa::vector<RasterMesh> meshes;
                     meshes.emplace_back(luisa::span<VertexBufferView const>{&vertex_view, 1u},
-                                        ib, static_cast<uint>(instances), 0u);
+                                        ib.view(), static_cast<uint>(instances), 0u);
 
+                    auto launcher = shader.launcher();
+                    launcher.add_uniform(side).add_uniform(scale).add_uniform(aspect);
                     stream << clear(target).dispatch(size)
-                           << depth.clear(1.f)
-                           << shader(side, scale, aspect).draw(std::move(meshes), format,
-                                  Viewport{0u, 0u, size.x, size.y}, state, &depth, target)
+                           << std::move(launcher).draw(std::move(meshes), format,
+                                  Viewport{0u, 0u, size.x, size.y}, state, nullptr, target)
                            << present(target, framebuffer).dispatch(size);
                 }
             }
