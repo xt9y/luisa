@@ -1,3 +1,4 @@
+#pragma once
 #include <luisa/luisa-compute.h>
 #ifdef __APPLE__
 #include <luisa/backends/ext/vk_config_ext.h>
