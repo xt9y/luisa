@@ -1,19 +1,132 @@
-#pragma once
+/*
+ * nanite.h - single-header virtualized geometry renderer.
+ *
+ * Include this file for the C-compatible API. Define NANITE_IMPLEMENTATION
+ * in exactly one C++20 translation unit to build the LuisaCompute backend.
+ * Requires LuisaCompute and meshoptimizer (including demo/clusterlod.h).
+ * No application, file format, windowing or input dependencies.
+ *
+ * Scene data is compiled from caller-owned arrays, which may be released
+ * after nanite_add_mesh returns. Instances use column-major 4x4 affine matrices.
+ * Device and stream are borrowed LuisaCompute C++ object addresses, not native
+ * Vulkan handles. They must outlive the renderer. All calls on a renderer and
+ * its stream must be serialized by the caller.
+ */
+#ifndef NANITE_H_INCLUDED
+#define NANITE_H_INCLUDED
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NANITE_INVALID_ID UINT32_MAX
+#define NANITE_CLUSTER_TRIANGLES 128u
+#define NANITE_WORDS_PER_CLUSTER (NANITE_CLUSTER_TRIANGLES * 2u)
+
+typedef struct nanite_scene nanite_scene;
+typedef struct nanite_renderer nanite_renderer;
+
+typedef struct nanite_mesh {
+    size_t vertex_count;
+    const float *positions; /* tightly packed xyz, required */
+    const float *normals;   /* tightly packed xyz, optional */
+    const float *uvs;       /* tightly packed uv, optional */
+    size_t index_count;
+    const uint32_t *indices; /* triangles; NULL for nonindexed geometry */
+    uint32_t material_id;
+    float base_color[4];
+} nanite_mesh;
+
+typedef struct nanite_config {
+    uint32_t width, height;
+    uint32_t page_pool_mib;
+    float lod_pixels;
+} nanite_config;
+
+typedef struct nanite_camera {
+    float position[3];
+    float forward[3], right[3], up[3]; /* orthonormal world-space basis */
+    float near_plane;
+    float tan_half_fov_y;
+} nanite_camera;
+
+typedef struct nanite_scene_info {
+    size_t clusters, groups, nodes, pages;
+    size_t source_triangles, stored_triangles;
+    float bounds_min[3], bounds_max[3];
+} nanite_scene_info;
+
+/* Borrowed addresses of LuisaCompute Buffer<T> objects, not raw GPU pointers.
+ * The renderer owns them; never destroy or resize them. They remain valid
+ * until nanite_destroy. Read the output on the same stream after nanite_render
+ * and before nanite_service, which may evict geometry referenced by the IDs.
+ *
+ * Depth: positive camera-space float bits, infinity for background.
+ * ID: cluster * NANITE_CLUSTER_TRIANGLES + triangle; NANITE_INVALID_ID if empty.
+ * Clusters: uint4(page, local cluster, group, refined group).
+ * Cluster info: uint4(triangle count, instance, level, material).
+ * Transforms: three float4 affine rows per instance. Colors: float4 per instance.
+ * Page table: uint slot or NANITE_INVALID_ID. Page pool: uint4 words;
+ * position xyz bits + packed local triangle indices, followed by normal/UV words.
+ */
+typedef struct nanite_buffers {
+    void *depth, *id;                 /* Buffer<uint32_t> */
+    void *clusters, *cluster_info;    /* Buffer<uint4> */
+    void *transforms, *colors;        /* Buffer<float4> */
+    void *page_pool;                  /* Buffer<uint4> */
+    void *page_table;                 /* Buffer<uint32_t> */
+    uint32_t width, height;
+} nanite_buffers;
+
+/* Status functions return 1 on success, 0 on failure; create returns NULL,
+ * add_mesh returns NANITE_INVALID_ID on failure. Error text is thread-local
+ * and valid until the next status/create operation on that thread.
+ * A failed mesh/instance insertion invalidates that builder; destroy it.
+ */
+const char *nanite_error(void);
+nanite_config nanite_default_config(void);
+nanite_scene *nanite_scene_create(void);
+void nanite_scene_destroy(nanite_scene *scene);
+uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh);
+int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float transform[16]);
+int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info);
+
+/* Freezes scene construction on success. Renderer retains scene data so the
+ * builder may be destroyed immediately. Multiple renderers may share a scene. */
+nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
+                               const nanite_config *config);
+void nanite_destroy(nanite_renderer *renderer);
+int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
+int nanite_service(nanite_renderer *renderer);
+nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* NANITE_H_INCLUDED */
+
+#if defined(NANITE_IMPLEMENTATION) && !defined(NANITE_IMPLEMENTATION_INCLUDED)
+#define NANITE_IMPLEMENTATION_INCLUDED
+#ifndef __cplusplus
+#error NANITE_IMPLEMENTATION requires C++20 (LuisaCompute backend)
+#endif
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
-#include <imgui.h>
-
-#include "cgltf/cgltf.h"
 #include <meshoptimizer.h>
+#define CLUSTERLOD_IMPLEMENTATION
 #include "meshoptimizer/demo/clusterlod.h"
+#undef CLUSTERLOD_IMPLEMENTATION
 
 #include <algorithm>
 #include <bit>
-#include <chrono>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -22,27 +135,9 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-
-// The application owns the device and stream.
-namespace init
+namespace nanite_detail
 {
-    extern luisa::compute::Device GPU;
-    extern luisa::compute::Stream STREAM;
-}
-
-namespace geometry
-{
-
 namespace lcompute = luisa::compute;
-
 using luisa::float2;
 using luisa::float3;
 using luisa::float4;
@@ -50,18 +145,10 @@ using luisa::uint4;
 using luisa::uint;
 
 // Geometry configuration and CPU-side scene data
-constexpr uint INVALID = 0xffffffffu;
-constexpr uint LANES = 128u;
-
-constexpr uint WIDTH = 1280u;
-constexpr uint HEIGHT = 720u;
-constexpr uint PIXELS = WIDTH * HEIGHT;
-
+constexpr uint INVALID = NANITE_INVALID_ID;
+constexpr uint LANES = NANITE_CLUSTER_TRIANGLES;
 constexpr uint FAR_DEPTH = 0x7f800000u;
-constexpr uint PAGE_POOL_MIB = 64u;
-constexpr uint WORDS_PER_CLUSTER = LANES * 2u;
-
-constexpr float LOD_PIXELS = 1.0f;
+constexpr uint WORDS_PER_CLUSTER = NANITE_WORDS_PER_CLUSTER;
 
 struct Page {
     std::vector<unsigned char> compressed;
@@ -149,25 +236,6 @@ static uint4 u4(uint x, uint y = 0, uint z = 0, uint w = 0)
     return luisa::make_uint4(x, y, z, w);
 }
 
-static float dot3(float3 a, float3 b)
-{
-    return a.x*b.x + a.y*b.y + a.z*b.z;
-}
-
-static float3 cross3(float3 a, float3 b)
-{
-    return luisa::make_float3(
-        a.y*b.z - a.z*b.y,
-        a.z*b.x - a.x*b.z,
-        a.x*b.y - a.y*b.x
-    );
-}
-
-static float3 norm(float3 a)
-{
-    return a / std::sqrt(std::max(dot3(a, a), 1.e-30f));
-}
-
 static uint pack_normal(float x, float y, float z)
 {
     float l = std::abs(x) + std::abs(y) + std::abs(z);
@@ -196,226 +264,56 @@ static uint pack_normal(float x, float y, float z)
     return pack(x) | (pack(y) << 16);
 }
 
-// Memory-mapped GLB input
-static cgltf_result map(
-    const cgltf_memory_options *,
-    const cgltf_file_options *,
-    const char *path,
-    cgltf_size *size,
-    void **data)
-{
-#ifdef _WIN32
-    HANDLE file = CreateFileA(
-        path, GENERIC_READ, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
-    );
-
-    if (file == INVALID_HANDLE_VALUE)
-        return cgltf_result_file_not_found;
-
-    LARGE_INTEGER info{};
-
-    if (!GetFileSizeEx(file, &info) || info.QuadPart <= 0) {
-        CloseHandle(file);
-        return cgltf_result_io_error;
-    }
-
-    *size = static_cast<cgltf_size>(info.QuadPart);
-
-    HANDLE mapping = CreateFileMappingA(
-        file, nullptr, PAGE_READONLY, 0, 0, nullptr
-    );
-
-    CloseHandle(file);
-
-    if (!mapping)
-        return cgltf_result_io_error;
-
-    *data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-
-    CloseHandle(mapping);
-
-    if (!*data)
-        return cgltf_result_io_error;
-#else
-    int fd = open(path, O_RDONLY);
-
-    if (fd < 0)
-        return cgltf_result_file_not_found;
-
-    struct stat info{};
-
-    if (fstat(fd, &info) != 0 || info.st_size <= 0) {
-        close(fd);
-        return cgltf_result_io_error;
-    }
-
-    *size = static_cast<cgltf_size>(info.st_size);
-
-    *data = mmap(
-        nullptr, *size, PROT_READ, MAP_PRIVATE, fd, 0
-    );
-
-    close(fd);
-
-    if (*data == MAP_FAILED)
-        return cgltf_result_io_error;
-#endif
-
-    return cgltf_result_success;
-}
-
-static void unmap(
-    const cgltf_memory_options *,
-    const cgltf_file_options *,
-    void *data,
-    cgltf_size size)
-{
-    if (!data) return;
-
-#ifdef _WIN32
-    UnmapViewOfFile(data);
-#else
-    munmap(data, size);
-#endif
-}
-
-using GLB = std::unique_ptr<cgltf_data, decltype(&cgltf_free)>;
-
-static GLB load(const char *path)
-{
-    cgltf_options options{};
-    options.type = cgltf_file_type_glb;
-    options.file.read = map;
-    options.file.release = unmap;
-
-    cgltf_data *raw = nullptr;
-
-    if (cgltf_parse_file(&options, path, &raw)
-        != cgltf_result_success)
-        throw std::runtime_error("GLB parsing failed");
-
-    GLB scene(raw, cgltf_free);
-
-    if (scene->buffers_count != 1 ||
-        scene->buffers[0].uri != nullptr ||
-        scene->bin == nullptr)
-        throw std::runtime_error("Expected embedded GLB buffer");
-
-    if (cgltf_load_buffers(&options, scene.get(), nullptr)
-        != cgltf_result_success)
-        throw std::runtime_error("GLB buffer loading failed");
-
-    return scene;
-}
-
 // Cluster DAG and compressed pages
-static Asset cluster(
-    const cgltf_primitive &p,
-    Scene &scene,
-    uint material)
+static Asset cluster(const nanite_mesh &p, Scene &scene)
 {
     Asset a;
-
     a.page_base = narrow(scene.pages.size());
-    a.material = material;
+    a.material = p.material_id;
+    a.color = f4(p.base_color[0], p.base_color[1], p.base_color[2], p.base_color[3]);
 
-    const auto *pos = cgltf_find_accessor(
-        &p, cgltf_attribute_type_position, 0
-    );
-
-    if (!pos || pos->type != cgltf_type_vec3 ||
-        !pos->count || pos->count >= INVALID)
+    if (!p.positions || !p.vertex_count || p.vertex_count >= INVALID ||
+        p.vertex_count > std::numeric_limits<size_t>::max() / 5)
         throw std::runtime_error("Invalid positions");
 
-    if (p.has_draco_mesh_compression ||
-        (pos->buffer_view &&
-         pos->buffer_view->has_meshopt_compression) ||
-        (p.indices && p.indices->buffer_view &&
-         p.indices->buffer_view->has_meshopt_compression))
-        throw std::runtime_error("Unsupported compressed GLB");
-
-    std::vector<float> positions(pos->count * 3);
-
-    if (cgltf_accessor_unpack_floats(
-        pos, positions.data(), positions.size()
-    ) != positions.size())
-        throw std::runtime_error("Position unpack failed");
-
-    std::vector<uint> indices(
-        p.indices ? p.indices->count : pos->count
-    );
-
-    if (p.indices)
-    {
-        if (cgltf_accessor_unpack_indices(
-            p.indices, indices.data(), 4, indices.size()
-        ) != indices.size())
-            throw std::runtime_error("Index unpack failed");
-    }
-    else
-        std::iota(indices.begin(), indices.end(), 0u);
-
-    if (indices.empty() || indices.size() % 3 ||
-        *std::max_element(indices.begin(), indices.end()) >= pos->count)
+    const float *positions = p.positions;
+    size_t index_count = p.indices ? p.index_count : p.vertex_count;
+    if (!index_count || index_count % 3 || index_count >= INVALID)
         throw std::runtime_error("Invalid triangle indices");
 
-    for (float v : positions)
-        if (!std::isfinite(v))
-            throw std::runtime_error("Nonfinite position");
-
-    scene.source_triangles += indices.size() / 3;
-
-    if (p.material && p.material->has_pbr_metallic_roughness)
+    std::vector<uint> sequential;
+    const uint *indices = p.indices;
+    if (!indices)
     {
-        const float *c =
-            p.material->pbr_metallic_roughness.base_color_factor;
-
-        a.color = f4(c[0], c[1], c[2], 1.f);
+        sequential.resize(index_count);
+        std::iota(sequential.begin(), sequential.end(), 0u);
+        indices = sequential.data();
     }
 
-    const auto *normal = cgltf_find_accessor(
-        &p, cgltf_attribute_type_normal, 0
-    );
+    if (*std::max_element(indices, indices + index_count) >= p.vertex_count)
+        throw std::runtime_error("Invalid triangle indices");
 
-    const auto *uv = cgltf_find_accessor(
-        &p, cgltf_attribute_type_texcoord, 0
-    );
+    for (size_t i = 0; i < p.vertex_count * 3; ++i)
+        if (!std::isfinite(positions[i]))
+            throw std::runtime_error("Nonfinite position");
 
-    std::vector<float> attrs(pos->count * 5, 0.f);
+    scene.source_triangles += index_count / 3;
 
-    auto read_attribute = [&](
-        const cgltf_accessor *accessor,
-        size_t components,
-        size_t offset)
+    const float *normal = p.normals;
+    const float *uv = p.uvs;
+    std::vector<float> attrs(p.vertex_count * 5, 0.f);
+
+    auto read_attribute = [&](const float *values, size_t components, size_t offset)
     {
-        if (!accessor) return;
-
-        if (accessor->count != pos->count ||
-            cgltf_num_components(accessor->type) != components ||
-            (accessor->buffer_view &&
-             accessor->buffer_view->has_meshopt_compression))
-            throw std::runtime_error("Unsupported attribute");
-
-        std::vector<float> values(pos->count * components);
-
-        if (cgltf_accessor_unpack_floats(
-            accessor, values.data(), values.size()
-        ) != values.size())
-            throw std::runtime_error("Attribute unpack failed");
-
-        for (size_t i = 0; i < pos->count; ++i)
-        {
+        if (!values) return;
+        for (size_t i = 0; i < p.vertex_count; ++i)
             for (size_t k = 0; k < components; ++k)
             {
                 float v = values[i * components + k];
-
                 if (!std::isfinite(v))
                     throw std::runtime_error("Nonfinite attribute");
-
                 attrs[i * 5 + offset + k] = v;
             }
-        }
     };
 
     read_attribute(normal, 3, 0);
@@ -427,11 +325,11 @@ static Asset cluster(
 
     clodMesh mesh{};
 
-    mesh.indices = indices.data();
-    mesh.index_count = indices.size();
+    mesh.indices = indices;
+    mesh.index_count = index_count;
 
-    mesh.vertex_count = pos->count;
-    mesh.vertex_positions = positions.data();
+    mesh.vertex_count = p.vertex_count;
+    mesh.vertex_positions = positions;
     mesh.vertex_positions_stride = 3 * sizeof(float);
 
     mesh.vertex_attributes = attrs.data();
@@ -485,7 +383,7 @@ static Asset cluster(
 
             for (size_t k = 0; k < nv; ++k)
             {
-                const float *v = positions.data() + 3 * vertices[k];
+                const float *v = positions + 3 * vertices[k];
                 const float *attr = attrs.data() + 5 * vertices[k];
 
                 words[base + k] = u4(
@@ -761,98 +659,16 @@ static void instance(Scene &s, const Asset &a, const float *m)
         add(add, root, INVALID, 0);
 }
 
-static Scene build(const cgltf_data &model)
-{
-    Scene s;
-
-    std::vector<Asset> assets;
-    std::vector<std::vector<uint>> ids(model.meshes_count);
-
-    for (size_t i = 0; i < model.meshes_count; ++i)
-        ids[i].resize(
-            model.meshes[i].primitives_count, INVALID
-        );
-
-    auto visit = [&](auto &&self, const cgltf_node *node) -> void
-    {
-        if (node->mesh)
-        {
-            if (node->skin || node->has_mesh_gpu_instancing)
-                throw std::runtime_error("Only static nodes supported");
-
-            float m[16];
-
-            cgltf_node_transform_world(node, m);
-
-            size_t mid = node->mesh - model.meshes;
-
-            for (size_t j = 0; j < node->mesh->primitives_count; ++j)
-            {
-                const auto &p = node->mesh->primitives[j];
-
-                if (p.type != cgltf_primitive_type_triangles)
-                    continue;
-
-                if (p.targets_count)
-                    throw std::runtime_error("Morph targets unsupported");
-
-                uint &id = ids[mid][j];
-
-                if (id == INVALID)
-                {
-                    id = narrow(assets.size());
-
-                    assets.push_back(cluster(
-                        p, s,
-                        p.material
-                            ? uint(p.material - model.materials)
-                            : INVALID
-                    ));
-                }
-
-                instance(s, assets[id], m);
-            }
-        }
-
-        for (size_t i = 0; i < node->children_count; ++i)
-            self(self, node->children[i]);
-    };
-
-    const cgltf_scene *active = model.scene
-        ? model.scene
-        : (model.scenes_count ? model.scenes : nullptr);
-
-    if (active)
-    {
-        for (size_t i = 0; i < active->nodes_count; ++i)
-            visit(visit, active->nodes[i]);
-    }
-    else
-    {
-        for (size_t i = 0; i < model.nodes_count; ++i)
-            if (!model.nodes[i].parent)
-                visit(visit, &model.nodes[i]);
-    }
-
-    if (s.clusters.empty())
-        throw std::runtime_error("Empty scene");
-
-    if (s.clusters.size() >= size_t(INVALID) / LANES)
-        throw std::runtime_error("Visibility ID capacity exceeded");
-
-    return s;
-}
-
 // GPU resources and page residency
 template<typename T>
-static lcompute::Buffer<T> upload(const std::vector<T> &v)
+static lcompute::Buffer<T> upload(lcompute::Device &gpu, lcompute::Stream &stream, const std::vector<T> &v)
 {
-    auto buffer = init::GPU.create_buffer<T>(
+    auto buffer = gpu.create_buffer<T>(
         std::max<size_t>(1, v.size())
     );
 
     if (!v.empty())
-        init::STREAM << buffer.copy_from(v.data())
+        stream << buffer.copy_from(v.data())
                      << lcompute::synchronize();
 
     return buffer;
@@ -885,7 +701,8 @@ struct Residency {
         uint count;
     };
 
-    Scene &scene;
+    const Scene &scene;
+    lcompute::Stream &stream;
 
     uint capacity;
 
@@ -897,17 +714,18 @@ struct Residency {
     std::vector<uint> priority;
     std::vector<Run> free;
 
-    explicit Residency(Scene &s) :
+    Residency(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream, uint pool_mib) :
         scene(s),
+        stream(stream),
         capacity(
-            PAGE_POOL_MIB * 1024u * 1024u /
+            size_t(pool_mib) * 1024u * 1024u /
             (WORDS_PER_CLUSTER * sizeof(uint4))
         ),
-        pool(init::GPU.create_buffer<uint4>(
+        pool(gpu.create_buffer<uint4>(
             size_t(capacity) * WORDS_PER_CLUSTER
         )),
-        table(init::GPU.create_buffer<uint>(s.pages.size())),
-        requests(init::GPU.create_buffer<uint>(s.pages.size())),
+        table(gpu.create_buffer<uint>(s.pages.size())),
+        requests(gpu.create_buffer<uint>(s.pages.size())),
         offsets(s.pages.size(), INVALID),
         priority(s.pages.size(), 0u),
         free{{0, capacity}}
@@ -936,7 +754,7 @@ struct Residency {
             upload_page(i, slot, staging);
         }
 
-        init::STREAM << table.copy_from(offsets.data())
+        stream << table.copy_from(offsets.data())
                      << lcompute::synchronize();
     }
 
@@ -1008,7 +826,7 @@ struct Residency {
         ) != 0)
             throw std::runtime_error("Page decode failed");
 
-        init::STREAM << pool.view(
+        stream << pool.view(
             size_t(slot) * WORDS_PER_CLUSTER,
             words.size()
         ).copy_from(words.data());
@@ -1018,7 +836,7 @@ struct Residency {
 
     void service()
     {
-        init::STREAM << requests.copy_to(priority.data())
+        stream << requests.copy_to(priority.data())
                      << lcompute::synchronize();
 
         std::vector<uint> pending;
@@ -1093,7 +911,7 @@ struct Residency {
         }
 
         if (changed)
-            init::STREAM << table.copy_from(offsets.data())
+            stream << table.copy_from(offsets.data())
                          << lcompute::synchronize();
     }
 };
@@ -1109,119 +927,14 @@ struct Visibility {
     lcompute::Buffer<float4> transforms;
     lcompute::Buffer<float4> colors;
 
-    explicit Visibility(const Scene &s) :
-        depth(init::GPU.create_buffer<uint>(PIXELS)),
-        id(init::GPU.create_buffer<uint>(PIXELS)),
-        clusters(upload(s.clusters)),
-        cluster_info(upload(s.cluster_info)),
-        transforms(upload(s.transforms)),
-        colors(upload(s.colors))
+    Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream, uint pixels) :
+        depth(gpu.create_buffer<uint>(pixels)),
+        id(gpu.create_buffer<uint>(pixels)),
+        clusters(upload(gpu, stream, s.clusters)),
+        cluster_info(upload(gpu, stream, s.cluster_info)),
+        transforms(upload(gpu, stream, s.transforms)),
+        colors(upload(gpu, stream, s.colors))
     {}
-};
-
-// Camera and projection
-struct Camera {
-    float3 pos;
-    float3 center;
-
-    float radius;
-    float yaw = 0.f;
-    float pitch = 0.f;
-
-    explicit Camera(const Scene &s)
-    {
-        center = (s.lo + s.hi) * .5f;
-
-        radius = std::max(
-            std::sqrt(dot3(s.hi-s.lo, s.hi-s.lo)) * .5f,
-            .01f
-        );
-
-        pos = center + luisa::make_float3(
-            0.f, radius * .1f, radius * 1.6f
-        );
-
-        pitch = -std::atan2(.1f, 1.6f);
-    }
-
-    float3 forward() const
-    {
-        return luisa::make_float3(
-            std::sin(yaw) * std::cos(pitch),
-            std::sin(pitch),
-            -std::cos(yaw) * std::cos(pitch)
-        );
-    }
-
-    float3 right() const
-    {
-        return norm(cross3(
-            forward(),
-            luisa::make_float3(0.f, 1.f, 0.f)
-        ));
-    }
-
-    void update()
-    {
-        auto &io = ImGui::GetIO();
-
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Right))
-        {
-            yaw += io.MouseDelta.x * .004f;
-
-            pitch = std::clamp(
-                pitch - io.MouseDelta.y * .004f,
-                -1.55f, 1.55f
-            );
-        }
-
-        if (io.WantTextInput)
-            return;
-
-        float speed = radius * .35f *
-            std::clamp(io.DeltaTime, 0.f, .1f) *
-            (io.KeyShift ? 4.f : 1.f);
-
-        if (ImGui::IsKeyDown(ImGuiKey_W)) pos += forward()*speed;
-        if (ImGui::IsKeyDown(ImGuiKey_S)) pos -= forward()*speed;
-        if (ImGui::IsKeyDown(ImGuiKey_D)) pos += right()*speed;
-        if (ImGui::IsKeyDown(ImGuiKey_A)) pos -= right()*speed;
-
-        if (ImGui::IsKeyDown(ImGuiKey_Space)) pos.y += speed;
-        if (ImGui::IsKeyDown(ImGuiKey_LeftCtrl)) pos.y -= speed;
-    }
-
-    float4 eye() const
-    {
-        return f4(
-            pos.x, pos.y, pos.z,
-            std::max(radius * .00005f, .0001f)
-        );
-    }
-
-    float4 fwd() const
-    {
-        auto v = forward();
-
-        return f4(v.x, v.y, v.z);
-    }
-
-    float4 rgt() const
-    {
-        auto v = right();
-
-        return f4(
-            v.x, v.y, v.z,
-            .577350269f * float(WIDTH) / float(HEIGHT)
-        );
-    }
-
-    float4 up() const
-    {
-        auto v = cross3(right(), forward());
-
-        return f4(v.x, v.y, v.z, .577350269f);
-    }
 };
 
 static lcompute::Float3 view_point(
@@ -1264,26 +977,28 @@ static lcompute::Float projected_error(
     lcompute::Float4 b,
     lcompute::Float error,
     lcompute::Float4 eye,
-    lcompute::Float4 up)
+    lcompute::Float4 up,
+    uint height)
 {
     using namespace lcompute;
 
     return min(
         error / max(length(b.xyz()-eye.xyz())-b.w, eye.w),
         1.e30f
-    ) * (float(HEIGHT) * .5f / up.w);
+    ) * (float(height) * .5f / up.w);
 }
 
 static lcompute::Float2 project(
     lcompute::Float3 p,
     lcompute::Float4 right,
-    lcompute::Float4 up)
+    lcompute::Float4 up,
+    uint width, uint height)
 {
     using namespace lcompute;
 
     return make_float2(
-        (p.x / (p.z*right.w)*.5f+.5f)*float(WIDTH),
-        (.5f-p.y / (p.z*up.w)*.5f)*float(HEIGHT)
+        (p.x / (p.z*right.w)*.5f+.5f)*float(width),
+        (.5f-p.y / (p.z*up.w)*.5f)*float(height)
     );
 }
 
@@ -1320,14 +1035,18 @@ static lcompute::Float3 world_vertex(
 
 // GPU geometry pipeline
 static auto setup(
-    Scene &scene,
-    Camera &camera,
+    const Scene &scene,
+    lcompute::Device &gpu,
+    lcompute::Stream &stream,
+    const nanite_config &config,
     Residency &pages,
     Visibility &vis)
 {
     using namespace lcompute;
 
-    auto &gpu = init::GPU;
+    const uint width = config.width, height = config.height;
+    const uint pixels = width * height;
+    const float lod_pixels = config.lod_pixels;
 
     uint nc = narrow(scene.clusters.size());
     uint ng = narrow(scene.groups.size());
@@ -1337,24 +1056,24 @@ static auto setup(
     if (nc > 64u * 65535u)
         throw std::runtime_error("Dispatch capacity exceeded");
 
-    auto cluster_bounds = upload(scene.cluster_bounds);
+    auto cluster_bounds = upload(gpu, stream, scene.cluster_bounds);
 
-    auto groups = upload(scene.groups);
-    auto group_bounds = upload(scene.group_bounds);
-    auto group_errors = upload(scene.group_errors);
-    auto parents = upload(scene.parents);
+    auto groups = upload(gpu, stream, scene.groups);
+    auto group_bounds = upload(gpu, stream, scene.group_bounds);
+    auto group_errors = upload(gpu, stream, scene.group_errors);
+    auto parents = upload(gpu, stream, scene.parents);
 
-    auto nodes = upload(scene.nodes);
-    auto node_bounds = upload(scene.node_bounds);
+    auto nodes = upload(gpu, stream, scene.nodes);
+    auto node_bounds = upload(gpu, stream, scene.node_bounds);
 
     std::vector<Range> node_ranges;
     std::vector<Range> group_ranges;
 
-    auto node_order = upload(
+    auto node_order = upload(gpu, stream, 
         flatten(scene.node_levels, node_ranges)
     );
 
-    auto group_order = upload(
+    auto group_order = upload(gpu, stream, 
         flatten(scene.group_levels, group_ranges)
     );
 
@@ -1373,8 +1092,8 @@ static auto setup(
     std::vector<uint4> mip_cpu;
 
     uint offset = 0;
-    uint mw = WIDTH;
-    uint mh = HEIGHT;
+    uint mw = width;
+    uint mh = height;
     uint scale = 1;
 
     for (;;)
@@ -1394,13 +1113,13 @@ static auto setup(
 
     uint mip_count = narrow(mip_cpu.size());
 
-    auto mip_info = upload(mip_cpu);
+    auto mip_info = upload(gpu, stream, mip_cpu);
     auto hzb = gpu.create_buffer<uint>(offset);
 
     auto clear = gpu.compile<1>([&]() {
         UInt i = dispatch_id().x;
 
-        if_(i < PIXELS, [&] {
+        if_(i < pixels, [&] {
             vis.depth->write(i, FAR_DEPTH);
             vis.id->write(i, INVALID);
         });
@@ -1456,10 +1175,10 @@ static auto setup(
         Float error = projected_error(
             group_bounds->read(id),
             group_errors->read(id),
-            eye, up
+            eye, up, height
         );
 
-        Bool want = (g.z == 0u) | (error > LOD_PIXELS);
+        Bool want = (g.z == 0u) | (error > lod_pixels);
 
         for (auto i : dynamic_range(g.z))
         {
@@ -1510,11 +1229,11 @@ static auto setup(
             b.xyz(), eye, fwd, right, up
         );
 
-        Float pixels =
+        Float projected_pixels =
             b.w / max(p.z-b.w, eye.w) *
-            (float(HEIGHT)*.5f / up.w);
+            (float(height)*.5f / up.w);
 
-        if_(pixels >= 24.f, [&] {
+        if_(projected_pixels >= 24.f, [&] {
             UInt i = counts->atomic(0u).fetch_add(1u);
             large->write(i, id);
         }).else_([&] {
@@ -1639,9 +1358,9 @@ static auto setup(
             Float3 b = poly[k];
             Float3 cpos = poly[k+1u];
 
-            Float2 pa = project(a, right, up);
-            Float2 pb = project(b, right, up);
-            Float2 pc = project(cpos, right, up);
+            Float2 pa = project(a, right, up, width, height);
+            Float2 pb = project(b, right, up, width, height);
+            Float2 pc = project(cpos, right, up, width, height);
 
             Float area = edge(pa, pb, pc);
 
@@ -1653,23 +1372,23 @@ static auto setup(
 
                 Float2 hi = min(
                     ceil(max(pa, max(pb, pc))),
-                    make_float2(float(WIDTH), float(HEIGHT))
+                    make_float2(float(width), float(height))
                 );
 
                 Int x0 = cast<int>(
-                    clamp(lo.x, 0.f, float(WIDTH))
+                    clamp(lo.x, 0.f, float(width))
                 );
 
                 Int x1 = cast<int>(
-                    clamp(hi.x, 0.f, float(WIDTH))
+                    clamp(hi.x, 0.f, float(width))
                 );
 
                 Int y0 = cast<int>(
-                    clamp(lo.y, 0.f, float(HEIGHT))
+                    clamp(lo.y, 0.f, float(height))
                 );
 
                 Int y1 = cast<int>(
-                    clamp(hi.y, 0.f, float(HEIGHT))
+                    clamp(hi.y, 0.f, float(height))
                 );
 
                 for (auto y : dynamic_range(y0, y1))
@@ -1698,7 +1417,7 @@ static auto setup(
                                 UInt d = as<uint>(1.f/inv);
 
                                 UInt pixel =
-                                    cast<uint>(y)*WIDTH +
+                                    cast<uint>(y)*width +
                                     cast<uint>(x);
 
                                 if_(phase == 0u, [&] {
@@ -1790,25 +1509,25 @@ static auto setup(
             Float top = max(ymax/nearz, ymax/farz)/up.w;
 
             Float2 lo = make_float2(
-                (l*.5f+.5f)*float(WIDTH),
-                (.5f-top*.5f)*float(HEIGHT)
+                (l*.5f+.5f)*float(width),
+                (.5f-top*.5f)*float(height)
             );
 
             Float2 hi = make_float2(
-                (r*.5f+.5f)*float(WIDTH),
-                (.5f-bottom*.5f)*float(HEIGHT)
+                (r*.5f+.5f)*float(width),
+                (.5f-bottom*.5f)*float(height)
             );
 
             UInt2 a = cast<uint2>(clamp(
                 floor(lo)-1.f,
                 make_float2(0.f),
-                make_float2(float(WIDTH-1), float(HEIGHT-1))
+                make_float2(float(width-1), float(height-1))
             ));
 
             UInt2 z = cast<uint2>(clamp(
                 ceil(hi)+1.f,
                 make_float2(0.f),
-                make_float2(float(WIDTH-1), float(HEIGHT-1))
+                make_float2(float(width-1), float(height-1))
             ));
 
             UInt extent = max(z.x-a.x, z.y-a.y)+1u;
@@ -1876,18 +1595,19 @@ static auto setup(
         hzb
     };
 
-    return [=, &camera]() {
+    return [=, &stream](const nanite_camera &camera) {
         (void)keep_alive;
 
-        auto eye = camera.eye();
-        auto fwd = camera.fwd();
-        auto right = camera.rgt();
-        auto up = camera.up();
+        auto eye = f4(camera.position[0], camera.position[1], camera.position[2], camera.near_plane);
+        auto fwd = f4(camera.forward[0], camera.forward[1], camera.forward[2]);
+        auto right = f4(camera.right[0], camera.right[1], camera.right[2],
+                        camera.tan_half_fov_y * float(width) / float(height));
+        auto up = f4(camera.up[0], camera.up[1], camera.up[2], camera.tan_half_fov_y);
 
         CommandList commands;
 
         commands << clear().dispatch(
-            std::max({PIXELS, np, 3u})
+            std::max({pixels, np, 3u})
         );
 
         for (auto range : node_ranges)
@@ -1917,7 +1637,7 @@ static auto setup(
             large, 0u, 0u, eye, fwd, right, up
         ).dispatch(indirect, 0u, 1u);
 
-        commands << hzb_base().dispatch(PIXELS);
+        commands << hzb_base().dispatch(pixels);
 
         for (uint i = 1; i < mip_count; ++i)
         {
@@ -1944,74 +1664,187 @@ static auto setup(
             visible, 2u, 1u, eye, fwd, right, up
         ).dispatch(indirect, 2u, 1u);
 
-        init::STREAM << commands.commit();
+        stream << commands.commit();
     };
 }
 
+static thread_local char error[512] = {};
 
-// Load and compile the model while retaining the original diagnostics.
-static Scene load_scene(const char *path)
+template<typename T, typename F>
+static T checked(T failure, F &&fn) noexcept
 {
-    auto start = std::chrono::steady_clock::now();
-    auto model = load(path);
-
-    double ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start
-    ).count();
-
-    std::printf("GLB load: %.3f ms\n", ms);
-    std::printf("Meshes: %zu\n", model->meshes_count);
-    std::printf("Nodes: %zu\n", model->nodes_count);
-    std::printf("Materials: %zu\n", model->materials_count);
-    std::printf("Binary: %.2f MB\n", model->bin_size / 1048576.0);
-
-    size_t triangles = 0;
-    size_t vertices = 0;
-
-    for (size_t i = 0; i < model->meshes_count; ++i)
-    {
-        auto &mesh = model->meshes[i];
-        for (size_t j = 0; j < mesh.primitives_count; ++j)
-        {
-            auto &primitive = mesh.primitives[j];
-            if (primitive.type != cgltf_primitive_type_triangles) continue;
-
-            size_t count = 0;
-
-            for (size_t k = 0; k < primitive.attributes_count; ++k)
-            {
-                auto &attribute = primitive.attributes[k];
-                if (attribute.type == cgltf_attribute_type_position) count = attribute.data->count;
-            }
-
-            vertices += count;
-            triangles += primitive.indices ? primitive.indices->count / 3 : count / 3;
-        }
+    error[0] = '\0';
+    try { return fn(); }
+    catch (const std::exception &e) {
+        std::snprintf(error, sizeof(error), "%s", e.what());
     }
-
-    std::printf("Vertices: %zu\n", vertices);
-    std::printf("Triangles: %zu\n", triangles);
-
-    std::printf("Building hierarchy...\n");
-    auto begin = std::chrono::steady_clock::now();
-
-    auto scene = build(*model);
-
-    double elapsed = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - begin
-    ).count();
-
-    std::printf("Nanite build:    %.3f ms\n", elapsed);
-    std::printf("Clusters:        %zu\n", scene.clusters.size());
-    std::printf("Groups:          %zu\n", scene.groups.size());
-    std::printf("Nodes:           %zu\n", scene.nodes.size());
-    std::printf("Pages:           %zu\n", scene.pages.size());
-    std::printf("Source triangles: %zu\n", scene.source_triangles);
-    std::printf("Stored triangles: %zu\n", scene.stored_triangles);
-
-    model.reset();
-
-    return scene;
+    catch (...) {
+        std::snprintf(error, sizeof(error), "Unknown Nanite error");
+    }
+    return failure;
 }
 
-} // namespace geometry
+static void require(bool condition, const char *message)
+{
+    if (!condition) throw std::runtime_error(message);
+}
+
+} // namespace nanite_detail
+
+struct nanite_scene {
+    std::shared_ptr<nanite_detail::Scene> data = std::make_shared<nanite_detail::Scene>();
+    std::vector<nanite_detail::Asset> assets;
+    bool sealed = false;
+    bool failed = false;
+};
+
+struct nanite_renderer {
+    std::shared_ptr<nanite_detail::Scene> scene;
+    luisa::compute::Stream &stream;
+    nanite_config config;
+    nanite_detail::Residency pages;
+    nanite_detail::Visibility vis;
+    std::function<void(const nanite_camera &)> dispatch;
+    bool rendered = false;
+
+    nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
+                    luisa::compute::Device &gpu, luisa::compute::Stream &st,
+                    nanite_config c)
+        : scene(std::move(s)), stream(st), config(c),
+          pages(*scene, gpu, st, c.page_pool_mib),
+          vis(*scene, gpu, st, c.width * c.height),
+          dispatch(nanite_detail::setup(*scene, gpu, st, c, pages, vis))
+    {}
+};
+
+extern "C" {
+
+const char *nanite_error(void) { return nanite_detail::error; }
+
+nanite_config nanite_default_config(void)
+{
+    return {1280u, 720u, 64u, 1.f};
+}
+
+nanite_scene *nanite_scene_create(void)
+{
+    return nanite_detail::checked<nanite_scene *>(nullptr, [] { return new nanite_scene; });
+}
+
+void nanite_scene_destroy(nanite_scene *scene) { delete scene; }
+
+uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh)
+{
+    using namespace nanite_detail;
+    return checked<uint32_t>(INVALID, [&] {
+        require(scene && mesh && !scene->sealed && !scene->failed, "Invalid or frozen scene");
+        try {
+            uint id = narrow(scene->assets.size());
+            scene->assets.push_back(cluster(*mesh, *scene->data));
+            return id;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
+int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float transform[16])
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && transform && !scene->sealed && !scene->failed, "Invalid or frozen scene");
+        try {
+            require(mesh_id < scene->assets.size(), "Invalid mesh ID");
+            for (int i = 0; i < 16; ++i)
+                require(std::isfinite(transform[i]), "Nonfinite transform");
+            require(transform[3] == 0.f && transform[7] == 0.f &&
+                    transform[11] == 0.f && transform[15] == 1.f, "Expected affine transform");
+            instance(*scene->data, scene->assets[mesh_id], transform);
+            require(scene->data->clusters.size() < size_t(INVALID) / LANES, "Visibility ID capacity exceeded");
+            return 1;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
+int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && info && !scene->failed, "Invalid scene");
+        const auto &s = *scene->data;
+        *info = {s.clusters.size(), s.groups.size(), s.nodes.size(), s.pages.size(),
+                 s.source_triangles, s.stored_triangles,
+                 {s.lo.x, s.lo.y, s.lo.z}, {s.hi.x, s.hi.y, s.hi.z}};
+        return 1;
+    });
+}
+
+nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
+                               const nanite_config *config)
+{
+    using namespace nanite_detail;
+    return checked<nanite_renderer *>(nullptr, [&] {
+        require(scene && !scene->failed && device && stream, "Invalid Nanite initialization");
+        require(!scene->data->clusters.empty(), "Empty scene");
+        nanite_config c = config ? *config : nanite_default_config();
+        require(c.width && c.height && c.width <= 16384u && c.height <= 16384u,
+                "Invalid render extent");
+        require(c.page_pool_mib && c.page_pool_mib <= 4096u, "Invalid page pool size");
+        require(std::isfinite(c.lod_pixels) && c.lod_pixels > 0.f, "Invalid LOD threshold");
+        auto r = std::make_unique<nanite_renderer>(scene->data,
+            *static_cast<lcompute::Device *>(device), *static_cast<lcompute::Stream *>(stream), c);
+        scene->sealed = true;
+        return r.release();
+    });
+}
+
+void nanite_destroy(nanite_renderer *renderer)
+{
+    if (renderer) {
+        renderer->stream << luisa::compute::synchronize();
+        delete renderer;
+    }
+}
+
+int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(renderer && camera, "Invalid renderer or camera");
+        require(std::isfinite(camera->near_plane) && camera->near_plane > 0.f &&
+                std::isfinite(camera->tan_half_fov_y) && camera->tan_half_fov_y > 0.f,
+                "Invalid projection");
+        for (int i = 0; i < 3; ++i)
+            require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
+                    std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
+        renderer->dispatch(*camera);
+        renderer->rendered = true;
+        return 1;
+    });
+}
+
+int nanite_service(nanite_renderer *renderer)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(renderer && renderer->rendered, "Render before servicing pages");
+        renderer->pages.service();
+        renderer->rendered = false;
+        return 1;
+    });
+}
+
+nanite_buffers nanite_get_buffers(nanite_renderer *r)
+{
+    if (!r) return {};
+    return {&r->vis.depth, &r->vis.id, &r->vis.clusters, &r->vis.cluster_info,
+            &r->vis.transforms, &r->vis.colors, &r->pages.pool, &r->pages.table,
+            r->config.width, r->config.height};
+}
+
+} // extern "C"
+#endif /* NANITE_IMPLEMENTATION */
