@@ -8,9 +8,13 @@ void build(C_Build *b)
     // c_generate also registers its output as a compilation input.
     c_generate(app, "build/luisa-sdk/ready.cpp", "third-party/luisa.cmake",
                "cmake -P third-party/luisa.cmake");
+    
+    c_sources(app, "third-party/meshoptimizer/src/*.cpp");
+    c_include(app, "third-party/meshoptimizer/src");
 
     c_sources(app, "sources/main.cpp");
     c_flag(app, "-std=c++20");
+    c_flag(app, "-O3");
 
     // The dependency SDK is always built in Release mode. Match its public
     // headers to the exported symbols, even for the cbuild debug profile.
