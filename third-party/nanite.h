@@ -100,6 +100,7 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                                const nanite_config *config);
 void nanite_destroy(nanite_renderer *renderer);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
+void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 int nanite_service(nanite_renderer *renderer);
 nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
 
@@ -1046,7 +1047,6 @@ static auto setup(
 
     const uint width = config.width, height = config.height;
     const uint pixels = width * height;
-    const float lod_pixels = config.lod_pixels;
 
     uint nc = narrow(scene.clusters.size());
     uint ng = narrow(scene.groups.size());
@@ -1166,7 +1166,8 @@ static auto setup(
     auto select_groups = gpu.compile<1>([&](
         UInt first,
         Float4 eye,
-        Float4 up)
+        Float4 up,
+        Float lod_pixels)
     {
         UInt id = group_order->read(first + dispatch_id().x);
 
@@ -1595,7 +1596,7 @@ static auto setup(
         hzb
     };
 
-    return [=, &stream](const nanite_camera &camera) {
+    return [=, &stream](const nanite_camera &camera, float lod_pixels) {
         (void)keep_alive;
 
         auto eye = f4(camera.position[0], camera.position[1], camera.position[2], camera.near_plane);
@@ -1623,7 +1624,7 @@ static auto setup(
         {
             if (it->count)
                 commands << select_groups(
-                    it->offset, eye, up
+                    it->offset, eye, up, lod_pixels
                 ).dispatch(it->count);
         }
 
@@ -1704,7 +1705,7 @@ struct nanite_renderer {
     nanite_config config;
     nanite_detail::Residency pages;
     nanite_detail::Visibility vis;
-    std::function<void(const nanite_camera &)> dispatch;
+    std::function<void(const nanite_camera &, float)> dispatch;
     bool rendered = false;
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
@@ -1810,6 +1811,12 @@ void nanite_destroy(nanite_renderer *renderer)
     }
 }
 
+void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels)
+{
+    if (renderer && std::isfinite(pixels) && pixels > 0.f)
+        renderer->config.lod_pixels = pixels;
+}
+
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
 {
     using namespace nanite_detail;
@@ -1821,7 +1828,7 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         for (int i = 0; i < 3; ++i)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
-        renderer->dispatch(*camera);
+        renderer->dispatch(*camera, renderer->config.lod_pixels);
         renderer->rendered = true;
         return 1;
     });

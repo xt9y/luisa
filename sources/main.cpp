@@ -153,6 +153,16 @@ namespace renderer
 
         ImGui::Begin("debug");
         ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
+        if (ImGui::SliderFloat(
+            "Nanite LOD",
+            &init::NANITE->config.lod_pixels,
+            .5f, 16.f))
+        {
+            nanite_set_lod_pixels(
+                init::NANITE->renderer,
+                init::NANITE->config.lod_pixels
+            );
+        }
         ImGui::End();
     }
 };
@@ -216,6 +226,39 @@ int main(int, char **argv)
                 luisa::compute::dispatch_id().xy(),
                 luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f)
             );
+        });
+
+        init::SHADERS[2] = init::shader("Nanite", [&](luisa::compute::ImageFloat image)
+        {
+            using namespace luisa::compute;
+
+            UInt2 xy = dispatch_id().xy();
+            UInt id = ids->read(xy.y * buffers.width + xy.x);
+
+            Float4 color = make_float4(.025f, .025f, .025f, 1.f);
+
+            if_(id != NANITE_INVALID_ID, [&]
+            {
+                UInt cluster = id / NANITE_CLUSTER_TRIANGLES;
+
+                UInt hash = cluster + 1u;
+
+                hash ^= hash >> 16u;
+                hash *= 0x7feb352du;
+                hash ^= hash >> 15u;
+                hash *= 0x846ca68bu;
+                hash ^= hash >> 16u;
+
+                Float3 rgb = make_float3(
+                    cast<float>(hash & 255u),
+                    cast<float>((hash >> 8u) & 255u),
+                    cast<float>((hash >> 16u) & 255u)
+                ) / 255.f;
+
+                color = make_float4(rgb * .8f + .2f, 1.f);
+            });
+
+            image.write(xy, color);
         });
 
         uint frame = 0;
