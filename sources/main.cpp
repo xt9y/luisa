@@ -42,6 +42,13 @@ typedef struct Shader {
 
 } Shader;
 
+typedef struct Nanite {
+    nanite_scene_info info{};
+    nanite_config config;
+    nanite_renderer *renderer;
+
+} Nanite;
+
 namespace init
 {
     luisa::compute::Context *CONTEXT;
@@ -49,6 +56,13 @@ namespace init
     luisa::compute::Stream STREAM;
     luisa::compute::ImGuiWindow::Config CONFIG;
     luisa::compute::ImGuiWindow *WINDOW;
+
+    
+    const char* MODEL_PATH = "../sponza.glb";
+    const int MAX_SHADER_COUNT = 8;
+
+    Shader SHADERS[init::MAX_SHADER_COUNT];
+    Nanite *NANITE;
 
     static void luisa(char **argv)
     {
@@ -105,27 +119,26 @@ namespace init
     }
 };
 
-#define MAX_SHADER_COUNT 8
-#define MODEL_PATH "../sponza.glb"
-Shader SHADERS[MAX_SHADER_COUNT];
-
 namespace renderer
 {
 
-    nanite_scene_info INFO{};
-    nanite_config CONFIG = nanite_default_config();
-    std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> *NANITE;
-    model::Scene SCENE = model::load_scene(MODEL_PATH);
-    Camera *CAMERA = new Camera(INFO);
+    model::Scene *SCENE;
+    nanite_scene_info SCENE_INFO;
+    Camera *CAMERA;
 
     static void luisa(Shader shader)
     {
         init::STREAM << shader.dispatch();
     }
 
+    static void setup_camera() 
+    {
+        renderer::CAMERA = new Camera(renderer::SCENE_INFO);
+    }
+
     static void imgui()
     {
-        for (Shader shader : SHADERS) {
+        for (Shader shader : init::SHADERS) {
             if (shader.name != nullptr) {
                 if (ImGui::Begin(shader.name))
                 {
@@ -144,28 +157,45 @@ namespace renderer
     }
 };
 
+namespace init
+{
+    static void renderer() 
+    {
+        renderer::SCENE = new model::Scene(model::load_scene(init::MODEL_PATH));    
+        init::NANITE = new Nanite();
+
+        init::NANITE->config = nanite_default_config();
+        model::check(nanite_get_scene_info(renderer::SCENE->get(), &renderer::SCENE_INFO));
+        model::check(nanite_get_scene_info(renderer::SCENE->get(), &init::NANITE->info));
+
+        init::NANITE->renderer = nanite_create(
+            renderer::SCENE->get(),
+            &init::GPU,
+            &init::STREAM,
+            &init::NANITE->config
+        );
+        
+        model::check(bool(init::NANITE->renderer));
+        renderer::SCENE->reset();
+        renderer::CAMERA = new Camera(renderer::SCENE_INFO);
+    }
+};
+
 int main(int, char **argv)
 {
     try
     {
-        model::check(nanite_get_scene_info(renderer::SCENE.get(), &renderer::INFO));
 
         init::luisa(argv);
         init::imgui();
-        
-        renderer::NANITE = new nanite_renderer(
-            nanite_create(renderer::SCENE.get(), &init::GPU, &init::STREAM, &renderer::CONFIG), nanite_destroy
-        );
+        init::renderer(); 
 
-        model::check(bool(renderer::NANITE));
-        renderer::SCENE.reset();
-
-        auto buffers = nanite_get_buffers(renderer::NANITE->get());
+        auto buffers = nanite_get_buffers(init::NANITE->renderer);
         auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
         auto &cluster_info = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.cluster_info);
         auto &colors = *static_cast<luisa::compute::Buffer<luisa::float4> *>(buffers.colors);
 
-        SHADERS[1] = init::shader("Geometry", [&](luisa::compute::ImageFloat image) 
+        init::SHADERS[1] = init::shader("Geometry", [&](luisa::compute::ImageFloat image) 
         {
             luisa::compute::UInt2 xy = luisa::compute::dispatch_id().xy();
             luisa::compute::UInt id = ids->read(xy.y * buffers.width + xy.x);
@@ -181,7 +211,7 @@ int main(int, char **argv)
             image.write(xy, color);
         });
 
-        SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image){
+        init::SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image){
             image.write(
                 luisa::compute::dispatch_id().xy(),
                 luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f)
@@ -196,23 +226,27 @@ int main(int, char **argv)
 
             renderer::CAMERA->update();
             auto view = renderer::CAMERA->view();
-            model::check(nanite_render(renderer::NANITE->get(), &view));
+            model::check(nanite_render(init::NANITE->renderer, &view));
 
-            renderer::luisa(SHADERS[0]);
+            renderer::luisa(init::SHADERS[0]);
             renderer::imgui();
 
             init::WINDOW->render_frame();
 
             if (++frame % 4u == 0u) {
-                model::check(nanite_service(renderer::NANITE->get()));
+                model::check(nanite_service(init::NANITE->renderer));
             }
         }
         init::STREAM << luisa::compute::synchronize();
 
-        for (Shader shader : SHADERS)
+        for (Shader shader : init::SHADERS)
         {
             shader.unregister(init::WINDOW);
         }
+
+        delete init::NANITE;
+        delete renderer::SCENE;
+        delete renderer::CAMERA;
 
         return 0;
     }
