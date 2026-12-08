@@ -4,7 +4,6 @@
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <exception>
@@ -58,6 +57,7 @@ namespace init
     luisa::compute::ImGuiWindow *WINDOW;
 
     
+    //const char* MODEL_PATH = "JungleRuins/Blender/JungleRuins_Main.glb";
     const char* MODEL_PATH = "../sponza.glb";
     const int MAX_SHADER_COUNT = 8;
 
@@ -75,7 +75,7 @@ namespace init
     static void imgui()
     {
         CONFIG.size = luisa::compute::make_uint2(1280u, 720u);
-        CONFIG.vsync = true;
+        CONFIG.vsync = false;
         CONFIG.resizable = true;
         CONFIG.dpi_aware = false;
         CONFIG.docking = false;
@@ -153,10 +153,7 @@ namespace renderer
 
         ImGui::Begin("debug");
         ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
-        if (ImGui::SliderFloat(
-            "Nanite LOD",
-            &init::NANITE->config.lod_pixels,
-            .5f, 16.f))
+        if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
         {
             nanite_set_lod_pixels(
                 init::NANITE->renderer,
@@ -195,53 +192,30 @@ int main(int, char **argv)
 {
     try
     {
-
+        luisa::log_level_warning();
         init::luisa(argv);
         init::imgui();
         init::renderer(); 
 
         auto buffers = nanite_get_buffers(init::NANITE->renderer);
         auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
-        auto &cluster_info = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.cluster_info);
-        auto &colors = *static_cast<luisa::compute::Buffer<luisa::float4> *>(buffers.colors);
 
-        init::SHADERS[1] = init::shader("Geometry", [&](luisa::compute::ImageFloat image) 
-        {
-            luisa::compute::UInt2 xy = luisa::compute::dispatch_id().xy();
-            luisa::compute::UInt id = ids->read(xy.y * buffers.width + xy.x);
-            luisa::compute::Float4 color = luisa::compute::make_float4(.025f, .025f, .025f, 1.f);
-
-            if_(id != NANITE_INVALID_ID, [&] 
-            {
-                luisa::compute::UInt cluster = id / NANITE_CLUSTER_TRIANGLES;
-                luisa::compute::UInt inst = cluster_info->read(cluster).y;
-                color = colors->read(inst);
-            });
-
-            image.write(xy, color);
-        });
-
-        init::SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image){
+        init::SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image) {
             image.write(
                 luisa::compute::dispatch_id().xy(),
                 luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f)
             );
         });
 
-        init::SHADERS[2] = init::shader("Nanite", [&](luisa::compute::ImageFloat image)
-        {
-            using namespace luisa::compute;
-
-            UInt2 xy = dispatch_id().xy();
-            UInt id = ids->read(xy.y * buffers.width + xy.x);
-
-            Float4 color = make_float4(.025f, .025f, .025f, 1.f);
+        init::SHADERS[2] = init::shader("Nanite", [&](luisa::compute::ImageFloat image) {
+            luisa::compute::UInt2 xy = luisa::compute::dispatch_id().xy();
+            luisa::compute::UInt id = ids->read(xy.y * buffers.width + xy.x);
+            luisa::compute::Float4 color = luisa::compute::make_float4(.025f, .025f, .025f, 1.f);
 
             if_(id != NANITE_INVALID_ID, [&]
             {
-                UInt cluster = id / NANITE_CLUSTER_TRIANGLES;
-
-                UInt hash = cluster + 1u;
+                luisa::compute::UInt cluster = id / NANITE_CLUSTER_TRIANGLES;
+                luisa::compute::UInt hash = cluster + 1u;
 
                 hash ^= hash >> 16u;
                 hash *= 0x7feb352du;
@@ -249,13 +223,13 @@ int main(int, char **argv)
                 hash *= 0x846ca68bu;
                 hash ^= hash >> 16u;
 
-                Float3 rgb = make_float3(
+                luisa::compute::Float3 rgb = make_float3(
                     cast<float>(hash & 255u),
                     cast<float>((hash >> 8u) & 255u),
                     cast<float>((hash >> 16u) & 255u)
                 ) / 255.f;
 
-                color = make_float4(rgb * .8f + .2f, 1.f);
+                color = luisa::compute::make_float4(rgb * .8f + .2f, 1.f);
             });
 
             image.write(xy, color);
@@ -276,9 +250,8 @@ int main(int, char **argv)
 
             init::WINDOW->render_frame();
 
-            if (++frame % 4u == 0u) {
+            if (++frame % 4u == 0u)
                 model::check(nanite_service(init::NANITE->renderer));
-            }
         }
         init::STREAM << luisa::compute::synchronize();
 

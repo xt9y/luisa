@@ -42,8 +42,12 @@ typedef struct nanite_mesh {
 
 typedef struct nanite_config {
     uint32_t width, height;
-    uint32_t page_pool_mib;
+    uint32_t page_pool_mib; /* Automatically raised to fit pinned root pages. */
     float lod_pixels;
+    /* Maximum number of visible cluster references uploaded per frame. */
+    uint32_t visible_cluster_capacity;
+    /* Maximum camera distance for chunk requests; zero disables the limit. */
+    float streaming_radius;
 } nanite_config;
 
 typedef struct nanite_camera {
@@ -58,6 +62,11 @@ typedef struct nanite_scene_info {
     size_t source_triangles, stored_triangles;
     float bounds_min[3], bounds_max[3];
 } nanite_scene_info;
+
+typedef struct nanite_chunk_info {
+    size_t instances;
+    float bounds_min[3], bounds_max[3];
+} nanite_chunk_info;
 
 /* Borrowed addresses of LuisaCompute Buffer<T> objects, not raw GPU pointers.
  * The renderer owns them; never destroy or resize them. They remain valid
@@ -82,7 +91,7 @@ typedef struct nanite_buffers {
 } nanite_buffers;
 
 /* Status functions return 1 on success, 0 on failure; create returns NULL,
- * add_mesh returns NANITE_INVALID_ID on failure. Error text is thread-local
+ * add_mesh/add_chunk return NANITE_INVALID_ID on failure. Error text is thread-local
  * and valid until the next status/create operation on that thread.
  * A failed mesh/instance insertion invalidates that builder; destroy it.
  */
@@ -91,7 +100,18 @@ nanite_config nanite_default_config(void);
 nanite_scene *nanite_scene_create(void);
 void nanite_scene_destroy(nanite_scene *scene);
 uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh);
+/* Legacy flattened insertion. Shared chunk instances use the API below. */
 int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float transform[16]);
+uint32_t nanite_add_chunk(nanite_scene *scene);
+/* Chunk instances reference one mesh hierarchy and store only an affine
+ * transform. Bounds are accumulated from transformed mesh bounds. */
+int nanite_add_chunk_instance(nanite_scene *scene, uint32_t chunk_id,
+                              uint32_t mesh_id, const float transform[16]);
+/* Assigns the instance to a Nanite-owned spatial cell of chunk_size units. */
+int nanite_add_spatial_instance(nanite_scene *scene, uint32_t mesh_id,
+                                const float transform[16], float chunk_size);
+int nanite_get_chunk_info(const nanite_scene *scene, uint32_t chunk_id,
+                          nanite_chunk_info *info);
 int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info);
 
 /* Freezes scene construction on success. Renderer retains scene data so the
@@ -101,6 +121,7 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
 void nanite_destroy(nanite_renderer *renderer);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
+void nanite_set_streaming_radius(nanite_renderer *renderer, float radius);
 int nanite_service(nanite_renderer *renderer);
 nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
 
@@ -123,15 +144,18 @@ nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
 #undef CLUSTERLOD_IMPLEMENTATION
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -170,6 +194,7 @@ struct Cluster {
 
 struct Asset {
     std::vector<clodGroup> groups;
+    std::vector<std::vector<uint>> group_levels;
     std::vector<std::vector<uint>> parents;
     std::vector<Cluster> clusters;
     std::vector<clodNode> nodes;
@@ -179,6 +204,21 @@ struct Asset {
     uint material = INVALID;
 
     float4 color = luisa::make_float4(.7f, .7f, .7f, 1.f);
+    float3 bounds_min = luisa::make_float3(std::numeric_limits<float>::max());
+    float3 bounds_max = luisa::make_float3(-std::numeric_limits<float>::max());
+};
+
+struct ChunkInstance {
+    uint mesh;
+    std::array<float, 12> transform;
+    float4 bounds;
+};
+
+struct Chunk {
+    std::vector<ChunkInstance> instances;
+    float3 lo = luisa::make_float3(std::numeric_limits<float>::max());
+    float3 hi = luisa::make_float3(-std::numeric_limits<float>::max());
+    bool has_bounds = false;
 };
 
 struct Range {
@@ -187,6 +227,12 @@ struct Range {
 };
 
 struct Scene {
+    std::vector<Asset> assets;
+    std::vector<Chunk> chunks;
+    std::vector<uint8_t> shared_mesh_usage;
+    std::map<std::array<int64_t, 3>, uint> spatial_chunks;
+    float spatial_chunk_size = 0.f;
+
     std::vector<Page> pages;
 
     std::vector<uint4> clusters;
@@ -294,9 +340,25 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
     if (*std::max_element(indices, indices + index_count) >= p.vertex_count)
         throw std::runtime_error("Invalid triangle indices");
 
-    for (size_t i = 0; i < p.vertex_count * 3; ++i)
-        if (!std::isfinite(positions[i]))
+    for (size_t i = 0; i < p.vertex_count; ++i)
+    {
+        float x = positions[i * 3 + 0];
+        float y = positions[i * 3 + 1];
+        float z = positions[i * 3 + 2];
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
             throw std::runtime_error("Nonfinite position");
+
+        a.bounds_min = luisa::make_float3(
+            std::min(a.bounds_min.x, x),
+            std::min(a.bounds_min.y, y),
+            std::min(a.bounds_min.z, z)
+        );
+        a.bounds_max = luisa::make_float3(
+            std::max(a.bounds_max.x, x),
+            std::max(a.bounds_max.y, y),
+            std::max(a.bounds_max.z, z)
+        );
+    }
 
     scene.source_triangles += index_count / 3;
 
@@ -471,6 +533,10 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
 
         scene.pages[a.page_base + i].pinned = v.empty();
     }
+
+    a.group_levels.resize(a.levels);
+    for (uint i = 0; i < a.groups.size(); ++i)
+        a.group_levels[a.groups[i].depth].push_back(i);
 
     a.nodes.resize(
         clodBuildHierarchyBound(
@@ -658,6 +724,33 @@ static void instance(Scene &s, const Asset &a, const float *m)
 
     for (uint root = 0; root < a.levels; ++root)
         add(add, root, INVALID, 0);
+}
+
+static void transformed_bounds(
+    const Asset &asset, const float *transform, float3 &lo, float3 &hi)
+{
+    lo = luisa::make_float3(std::numeric_limits<float>::max());
+    hi = luisa::make_float3(-std::numeric_limits<float>::max());
+
+    for (uint corner = 0; corner < 8; ++corner)
+    {
+        float x = (corner & 1u) ? asset.bounds_max.x : asset.bounds_min.x;
+        float y = (corner & 2u) ? asset.bounds_max.y : asset.bounds_min.y;
+        float z = (corner & 4u) ? asset.bounds_max.z : asset.bounds_min.z;
+
+        float3 p = luisa::make_float3(
+            transform[0] * x + transform[4] * y + transform[8] * z + transform[12],
+            transform[1] * x + transform[5] * y + transform[9] * z + transform[13],
+            transform[2] * x + transform[6] * y + transform[10] * z + transform[14]
+        );
+
+        lo = luisa::make_float3(
+            std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)
+        );
+        hi = luisa::make_float3(
+            std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)
+        );
+    }
 }
 
 // GPU resources and page residency
@@ -924,18 +1017,42 @@ struct Visibility {
 
     lcompute::Buffer<uint4> clusters;
     lcompute::Buffer<uint4> cluster_info;
+    lcompute::Buffer<float4> cluster_bounds;
 
     lcompute::Buffer<float4> transforms;
     lcompute::Buffer<float4> colors;
+    uint capacity;
 
-    Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream, uint pixels) :
+    Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream,
+               uint pixels, uint shared_capacity = 0u) :
         depth(gpu.create_buffer<uint>(pixels)),
         id(gpu.create_buffer<uint>(pixels)),
-        clusters(upload(gpu, stream, s.clusters)),
-        cluster_info(upload(gpu, stream, s.cluster_info)),
-        transforms(upload(gpu, stream, s.transforms)),
-        colors(upload(gpu, stream, s.colors))
-    {}
+        clusters(gpu.create_buffer<uint4>(std::max<size_t>(1u,
+            shared_capacity ? shared_capacity : s.clusters.size()))),
+        cluster_info(gpu.create_buffer<uint4>(std::max<size_t>(1u,
+            shared_capacity ? shared_capacity : s.cluster_info.size()))),
+        cluster_bounds(gpu.create_buffer<float4>(std::max<size_t>(1u,
+            shared_capacity ? shared_capacity : s.cluster_bounds.size()))),
+        transforms(gpu.create_buffer<float4>(std::max<size_t>(3u,
+            size_t(shared_capacity ? shared_capacity : s.transforms.size() / 3u) * 3u))),
+        colors(gpu.create_buffer<float4>(std::max<size_t>(1u,
+            shared_capacity ? shared_capacity : s.colors.size()))),
+        capacity(shared_capacity ? shared_capacity :
+            narrow(std::max<size_t>(1u, s.clusters.size())))
+    {
+        if (shared_capacity) return;
+        if (!s.clusters.empty())
+            stream << clusters.copy_from(s.clusters.data());
+        if (!s.cluster_info.empty())
+            stream << cluster_info.copy_from(s.cluster_info.data());
+        if (!s.cluster_bounds.empty())
+            stream << cluster_bounds.copy_from(s.cluster_bounds.data());
+        if (!s.transforms.empty())
+            stream << transforms.copy_from(s.transforms.data());
+        if (!s.colors.empty())
+            stream << colors.copy_from(s.colors.data());
+        stream << lcompute::synchronize();
+    }
 };
 
 static lcompute::Float3 view_point(
@@ -1034,6 +1151,371 @@ static lcompute::Float3 world_vertex(
     );
 }
 
+struct SharedDrawData {
+    std::vector<uint4> clusters;
+    std::vector<uint4> cluster_info;
+    std::vector<float4> cluster_bounds;
+    std::vector<float4> transforms;
+    std::vector<float4> colors;
+    std::vector<uint> large;
+    std::vector<uint> small;
+    std::vector<uint> page_requests;
+    std::vector<uint> selected_clusters;
+    std::vector<std::pair<float, uint>> chunk_order;
+};
+
+static void require(bool condition, const char *message);
+
+static void unpack_transform(const ChunkInstance &instance, float m[16])
+{
+    for (int row = 0; row < 3; ++row) {
+        m[row] = instance.transform[row * 4 + 0];
+        m[row + 4] = instance.transform[row * 4 + 1];
+        m[row + 8] = instance.transform[row * 4 + 2];
+        m[row + 12] = instance.transform[row * 4 + 3];
+    }
+    m[3] = m[7] = m[11] = 0.f;
+    m[15] = 1.f;
+}
+
+static bool sphere_in_camera(
+    const nanite_camera &camera, float4 sphere,
+    uint width, uint height)
+{
+    float dx = sphere.x - camera.position[0];
+    float dy = sphere.y - camera.position[1];
+    float dz = sphere.z - camera.position[2];
+    float x = dx * camera.right[0] + dy * camera.right[1] + dz * camera.right[2];
+    float y = dx * camera.up[0] + dy * camera.up[1] + dz * camera.up[2];
+    float z = dx * camera.forward[0] + dy * camera.forward[1] + dz * camera.forward[2];
+    float tan_y = camera.tan_half_fov_y;
+    float tan_x = tan_y * float(width) / float(height);
+    float radius = sphere.w;
+
+    return z + radius >= camera.near_plane &&
+        std::abs(x) <= z * tan_x + radius * std::sqrt(1.f + tan_x * tan_x) &&
+        std::abs(y) <= z * tan_y + radius * std::sqrt(1.f + tan_y * tan_y);
+}
+
+static float projected_error_cpu(
+    float4 sphere, float error, const nanite_camera &camera, uint height)
+{
+    float dx = sphere.x - camera.position[0];
+    float dy = sphere.y - camera.position[1];
+    float dz = sphere.z - camera.position[2];
+    float distance = std::sqrt(dx * dx + dy * dy + dz * dz) - sphere.w;
+    return std::min(error / std::max(distance, camera.near_plane), 1.e30f) *
+           (float(height) * .5f / camera.tan_half_fov_y);
+}
+
+static float projected_radius_cpu(
+    float4 sphere, const nanite_camera &camera, uint height)
+{
+    float dx = sphere.x - camera.position[0];
+    float dy = sphere.y - camera.position[1];
+    float dz = sphere.z - camera.position[2];
+    float z = dx * camera.forward[0] + dy * camera.forward[1] +
+              dz * camera.forward[2];
+    return sphere.w / std::max(z - sphere.w, camera.near_plane) *
+           (float(height) * .5f / camera.tan_half_fov_y);
+}
+
+static void select_shared_clusters(
+    SharedDrawData &draw, std::vector<uint8_t> &active,
+    const Scene &scene, const Residency &pages, const nanite_camera &camera,
+    const nanite_config &config, float streaming_radius, uint capacity)
+{
+    draw.clusters.clear();
+    draw.cluster_info.clear();
+    draw.cluster_bounds.clear();
+    draw.transforms.clear();
+    draw.colors.clear();
+    draw.large.clear();
+    draw.small.clear();
+    draw.selected_clusters.clear();
+    draw.chunk_order.clear();
+    draw.page_requests.assign(scene.pages.size(), 0u);
+    active.clear();
+
+    for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id)
+    {
+        const auto &chunk = scene.chunks[chunk_id];
+        if (!chunk.has_bounds) continue;
+
+        float3 center = (chunk.lo + chunk.hi) * .5f;
+        float3 extent = (chunk.hi - chunk.lo) * .5f;
+        float4 chunk_sphere = f4(
+            center.x, center.y, center.z,
+            std::sqrt(extent.x * extent.x +
+                      extent.y * extent.y +
+                      extent.z * extent.z)
+        );
+
+        if (!sphere_in_camera(camera, chunk_sphere, config.width, config.height))
+            continue;
+
+        float dx = center.x - camera.position[0];
+        float dy = center.y - camera.position[1];
+        float dz = center.z - camera.position[2];
+        float distance_squared = dx * dx + dy * dy + dz * dz;
+        if (streaming_radius > 0.f) {
+            float reach = streaming_radius + chunk_sphere.w;
+            if (distance_squared > reach * reach)
+                continue;
+        }
+        draw.chunk_order.emplace_back(distance_squared, chunk_id);
+    }
+
+    std::sort(draw.chunk_order.begin(), draw.chunk_order.end(),
+        [](const auto &a, const auto &b) {
+            return a.first == b.first ? a.second < b.second : a.first < b.first;
+        });
+
+    for (const auto &[chunk_distance, chunk_id] : draw.chunk_order)
+    {
+        if (draw.clusters.size() == capacity) break;
+        (void)chunk_distance;
+        const auto &chunk = scene.chunks[chunk_id];
+        for (const auto &instance : chunk.instances)
+        {
+            if (draw.clusters.size() == capacity) break;
+            if (!sphere_in_camera(camera, instance.bounds,
+                                  config.width, config.height))
+                continue;
+
+            if (streaming_radius > 0.f) {
+                float dx = instance.bounds.x - camera.position[0];
+                float dy = instance.bounds.y - camera.position[1];
+                float dz = instance.bounds.z - camera.position[2];
+                float reach = streaming_radius + instance.bounds.w;
+                if (dx * dx + dy * dy + dz * dz > reach * reach)
+                    continue;
+            }
+
+            const auto &asset = scene.assets[instance.mesh];
+            float transform[16];
+            unpack_transform(instance, transform);
+            float scale = transform_scale(transform);
+            if (!std::isfinite(scale) || scale <= 0.f) continue;
+
+            active.assign(asset.groups.size(), 0u);
+            for (auto level = asset.group_levels.rbegin();
+                 level != asset.group_levels.rend(); ++level)
+            {
+                for (uint group_id : *level)
+                {
+                    const auto &group = asset.groups[group_id];
+                    float4 bounds = world_sphere(group.simplified, transform, scale);
+                    bool visible = sphere_in_camera(
+                        camera, bounds, config.width, config.height);
+                    float error = world_error(group.simplified.error, scale);
+                    float projected_error = projected_error_cpu(
+                        bounds, error, camera, config.height);
+                    bool want = group.depth == 0u ||
+                        projected_error > config.lod_pixels;
+
+                    for (uint parent : asset.parents[group_id])
+                        if (!active[parent]) {
+                            want = false;
+                            break;
+                        }
+
+                    uint page = asset.page_base + group_id;
+                    bool resident = page < pages.offsets.size() &&
+                        pages.offsets[page] != INVALID;
+                    active[group_id] = uint8_t(want && resident);
+
+                    if (want && visible) {
+                        uint priority = bits(std::max(projected_error, 1.f));
+                        draw.page_requests[page] = std::max(
+                            draw.page_requests[page], priority);
+                    }
+                }
+            }
+
+            size_t remaining = capacity - draw.clusters.size();
+            draw.selected_clusters.clear();
+            bool exceeds_capacity = false;
+            for (uint cluster_id = 0u; cluster_id < asset.clusters.size(); ++cluster_id)
+            {
+                const auto &cluster = asset.clusters[cluster_id];
+                if (!active[cluster.page]) continue;
+                if (cluster.refined != INVALID && active[cluster.refined])
+                    continue;
+
+                float4 bounds = world_sphere(cluster.bounds, transform, scale);
+                if (!sphere_in_camera(camera, bounds, config.width, config.height))
+                    continue;
+
+                draw.selected_clusters.push_back(cluster_id);
+                if (draw.selected_clusters.size() > remaining) {
+                    exceeds_capacity = true;
+                    break;
+                }
+            }
+
+            if (exceeds_capacity) continue;
+
+            uint transform_id = INVALID;
+            for (uint cluster_id : draw.selected_clusters)
+            {
+                const auto &cluster = asset.clusters[cluster_id];
+                float4 bounds = world_sphere(cluster.bounds, transform, scale);
+
+                if (transform_id == INVALID) {
+                    transform_id = narrow(draw.colors.size());
+                    for (int row = 0; row < 3; ++row)
+                        draw.transforms.push_back(f4(
+                            instance.transform[row * 4 + 0],
+                            instance.transform[row * 4 + 1],
+                            instance.transform[row * 4 + 2],
+                            instance.transform[row * 4 + 3]
+                        ));
+                    draw.colors.push_back(asset.color);
+                }
+
+                uint candidate = narrow(draw.clusters.size());
+                draw.clusters.push_back(u4(
+                    asset.page_base + cluster.page,
+                    cluster.local,
+                    INVALID,
+                    INVALID
+                ));
+                draw.cluster_info.push_back(u4(
+                    cluster.triangles,
+                    transform_id,
+                    uint(asset.groups[cluster.page].depth),
+                    asset.material
+                ));
+                draw.cluster_bounds.push_back(bounds);
+
+                if (projected_radius_cpu(bounds, camera, config.height) >= 24.f)
+                    draw.large.push_back(candidate);
+                else
+                    draw.small.push_back(candidate);
+            }
+
+            if (draw.clusters.size() == capacity)
+                break;
+        }
+    }
+}
+
+static bool has_shared_instances(const Scene &scene)
+{
+    for (const auto &chunk : scene.chunks)
+        if (!chunk.instances.empty()) return true;
+    return false;
+}
+
+static size_t required_root_pool_mib(const Scene &scene)
+{
+    size_t root_clusters = 0u;
+    for (const auto &page : scene.pages) {
+        if (!page.pinned) continue;
+        if (page.count > std::numeric_limits<size_t>::max() - root_clusters)
+            throw std::runtime_error("Root geometry size overflow");
+        root_clusters += page.count;
+    }
+
+    constexpr size_t mib = 1024u * 1024u;
+    constexpr size_t bytes_per_cluster = WORDS_PER_CLUSTER * sizeof(uint4);
+    if (root_clusters > std::numeric_limits<size_t>::max() / bytes_per_cluster)
+        throw std::runtime_error("Root geometry size overflow");
+    size_t bytes = root_clusters * bytes_per_cluster;
+    return bytes / mib + size_t(bytes % mib != 0u);
+}
+
+static void insert_chunk_instance(
+    Scene &scene, uint chunk_id, uint mesh_id, const float transform[16])
+{
+    require(chunk_id < scene.chunks.size(), "Invalid chunk ID");
+    require(mesh_id < scene.assets.size(), "Invalid mesh ID");
+    for (int i = 0; i < 16; ++i)
+        require(std::isfinite(transform[i]), "Nonfinite transform");
+    require(transform[3] == 0.f && transform[7] == 0.f &&
+            transform[11] == 0.f && transform[15] == 1.f,
+            "Expected affine transform");
+
+    auto &chunk = scene.chunks[chunk_id];
+    const auto &asset = scene.assets[mesh_id];
+    float3 lo, hi;
+    transformed_bounds(asset, transform, lo, hi);
+
+    ChunkInstance instance{};
+    instance.mesh = mesh_id;
+    for (int row = 0; row < 3; ++row) {
+        instance.transform[row * 4 + 0] = transform[row];
+        instance.transform[row * 4 + 1] = transform[row + 4];
+        instance.transform[row * 4 + 2] = transform[row + 8];
+        instance.transform[row * 4 + 3] = transform[row + 12];
+    }
+    float3 center = (lo + hi) * .5f;
+    float3 extent = (hi - lo) * .5f;
+    instance.bounds = f4(
+        center.x, center.y, center.z,
+        std::sqrt(extent.x * extent.x +
+                  extent.y * extent.y + extent.z * extent.z)
+    );
+    chunk.instances.push_back(instance);
+    scene.shared_mesh_usage[mesh_id] = 1u;
+
+    if (!chunk.has_bounds) {
+        chunk.lo = lo;
+        chunk.hi = hi;
+        chunk.has_bounds = true;
+    } else {
+        chunk.lo = luisa::make_float3(
+            std::min(chunk.lo.x, lo.x),
+            std::min(chunk.lo.y, lo.y),
+            std::min(chunk.lo.z, lo.z));
+        chunk.hi = luisa::make_float3(
+            std::max(chunk.hi.x, hi.x),
+            std::max(chunk.hi.y, hi.y),
+            std::max(chunk.hi.z, hi.z));
+    }
+
+    scene.lo = luisa::make_float3(
+        std::min(scene.lo.x, lo.x),
+        std::min(scene.lo.y, lo.y),
+        std::min(scene.lo.z, lo.z));
+    scene.hi = luisa::make_float3(
+        std::max(scene.hi.x, hi.x),
+        std::max(scene.hi.y, hi.y),
+        std::max(scene.hi.z, hi.z));
+}
+
+static uint spatial_chunk_for(
+    Scene &scene, const float transform[16], float chunk_size)
+{
+    require(transform != nullptr, "Invalid transform");
+    require(std::isfinite(chunk_size) && chunk_size > 0.f,
+            "Invalid chunk size");
+    if (scene.spatial_chunk_size == 0.f)
+        scene.spatial_chunk_size = chunk_size;
+    require(scene.spatial_chunk_size == chunk_size,
+            "All spatial chunks in a scene must use the same chunk size");
+
+    const long double limit = std::ldexp(1.0L, 63);
+    std::array<int64_t, 3> cell{};
+    for (int axis = 0; axis < 3; ++axis) {
+        require(std::isfinite(transform[12 + axis]), "Nonfinite transform");
+        long double coordinate = std::floor(
+            static_cast<long double>(transform[12 + axis]) / chunk_size);
+        require(coordinate >= -limit && coordinate < limit,
+                "Spatial chunk coordinate is out of range");
+        cell[axis] = static_cast<int64_t>(coordinate);
+    }
+
+    auto it = scene.spatial_chunks.find(cell);
+    if (it != scene.spatial_chunks.end()) return it->second;
+
+    uint id = narrow(scene.chunks.size());
+    scene.chunks.emplace_back();
+    scene.spatial_chunks.emplace(cell, id);
+    return id;
+}
+
 // GPU geometry pipeline
 static auto setup(
     const Scene &scene,
@@ -1046,17 +1528,19 @@ static auto setup(
     using namespace lcompute;
 
     const uint width = config.width, height = config.height;
+    const nanite_config config_value = config;
     const uint pixels = width * height;
 
     uint nc = narrow(scene.clusters.size());
     uint ng = narrow(scene.groups.size());
     uint nn = narrow(scene.nodes.size());
     uint np = narrow(scene.pages.size());
+    const bool shared = has_shared_instances(scene);
 
     if (nc > 64u * 65535u)
         throw std::runtime_error("Dispatch capacity exceeded");
 
-    auto cluster_bounds = upload(gpu, stream, scene.cluster_bounds);
+    auto cluster_bounds = vis.cluster_bounds;
 
     auto groups = upload(gpu, stream, scene.groups);
     auto group_bounds = upload(gpu, stream, scene.group_bounds);
@@ -1077,13 +1561,13 @@ static auto setup(
         flatten(scene.group_levels, group_ranges)
     );
 
-    auto node_visible = gpu.create_buffer<uint>(nn);
-    auto group_visible = gpu.create_buffer<uint>(ng);
-    auto active = gpu.create_buffer<uint>(ng);
+    auto node_visible = gpu.create_buffer<uint>(std::max(1u, nn));
+    auto group_visible = gpu.create_buffer<uint>(std::max(1u, ng));
+    auto active = gpu.create_buffer<uint>(std::max(1u, ng));
 
-    auto large = gpu.create_buffer<uint>(nc);
-    auto small = gpu.create_buffer<uint>(nc);
-    auto visible = gpu.create_buffer<uint>(nc);
+    auto large = gpu.create_buffer<uint>(vis.capacity);
+    auto small = gpu.create_buffer<uint>(vis.capacity);
+    auto visible = gpu.create_buffer<uint>(vis.capacity);
 
     auto counts = gpu.create_buffer<uint>(3);
 
@@ -1596,7 +2080,10 @@ static auto setup(
         hzb
     };
 
-    return [=, &stream](const nanite_camera &camera, float lod_pixels) {
+    return [=, &stream, &scene, &pages, &vis,
+            shared_draw = SharedDrawData{},
+            shared_active = std::vector<uint8_t>{}](
+        const nanite_camera &camera, float lod_pixels, float streaming_radius) mutable {
         (void)keep_alive;
 
         auto eye = f4(camera.position[0], camera.position[1], camera.position[2], camera.near_plane);
@@ -1605,32 +2092,70 @@ static auto setup(
                         camera.tan_half_fov_y * float(width) / float(height));
         auto up = f4(camera.up[0], camera.up[1], camera.up[2], camera.tan_half_fov_y);
 
+        uint occlusion_count = nc;
+        uint frame_counts[3] = {};
+        if (shared) {
+            select_shared_clusters(
+                shared_draw, shared_active, scene, pages, camera,
+                config_value, streaming_radius, vis.capacity);
+            frame_counts[0] = narrow(shared_draw.large.size());
+            frame_counts[1] = narrow(shared_draw.small.size());
+            occlusion_count = std::max(1u, frame_counts[1]);
+        }
+
         CommandList commands;
 
         commands << clear().dispatch(
             std::max({pixels, np, 3u})
         );
 
-        for (auto range : node_ranges)
-        {
-            if (range.count)
-                commands << traverse(
-                    range.offset, eye, fwd, right, up
-                ).dispatch(range.count);
-        }
+        if (shared) {
+            if (!shared_draw.clusters.empty()) {
+                size_t count = shared_draw.clusters.size();
+                commands << vis.clusters.view(0u, count).copy_from(
+                    shared_draw.clusters.data());
+                commands << vis.cluster_info.view(0u, count).copy_from(
+                    shared_draw.cluster_info.data());
+                commands << vis.cluster_bounds.view(0u, count).copy_from(
+                    shared_draw.cluster_bounds.data());
+            }
+            if (!shared_draw.transforms.empty())
+                commands << vis.transforms.view(0u, shared_draw.transforms.size()).copy_from(
+                    shared_draw.transforms.data());
+            if (!shared_draw.colors.empty())
+                commands << vis.colors.view(0u, shared_draw.colors.size()).copy_from(
+                    shared_draw.colors.data());
+            if (!shared_draw.large.empty())
+                commands << large.view(0u, shared_draw.large.size()).copy_from(
+                    shared_draw.large.data());
+            if (!shared_draw.small.empty())
+                commands << small.view(0u, shared_draw.small.size()).copy_from(
+                    shared_draw.small.data());
 
-        for (auto it = group_ranges.rbegin();
-             it != group_ranges.rend(); ++it)
-        {
-            if (it->count)
-                commands << select_groups(
-                    it->offset, eye, up, lod_pixels
-                ).dispatch(it->count);
-        }
+            commands << counts.copy_from(frame_counts);
+            commands << pages.requests.copy_from(shared_draw.page_requests.data());
+        } else {
+            for (auto range : node_ranges)
+            {
+                if (range.count)
+                    commands << traverse(
+                        range.offset, eye, fwd, right, up
+                    ).dispatch(range.count);
+            }
 
-        commands << select_clusters(
-            eye, fwd, right, up
-        ).dispatch(nc);
+            for (auto it = group_ranges.rbegin();
+                 it != group_ranges.rend(); ++it)
+            {
+                if (it->count)
+                    commands << select_groups(
+                        it->offset, eye, up, lod_pixels
+                    ).dispatch(it->count);
+            }
+
+            commands << select_clusters(
+                eye, fwd, right, up
+            ).dispatch(nc);
+        }
 
         commands << args(indirect).dispatch(1u);
 
@@ -1649,7 +2174,7 @@ static auto setup(
 
         commands << occlusion(
             eye, fwd, right, up
-        ).dispatch(nc);
+        ).dispatch(occlusion_count);
 
         commands << args(indirect).dispatch(1u);
 
@@ -1694,7 +2219,6 @@ static void require(bool condition, const char *message)
 
 struct nanite_scene {
     std::shared_ptr<nanite_detail::Scene> data = std::make_shared<nanite_detail::Scene>();
-    std::vector<nanite_detail::Asset> assets;
     bool sealed = false;
     bool failed = false;
 };
@@ -1705,15 +2229,16 @@ struct nanite_renderer {
     nanite_config config;
     nanite_detail::Residency pages;
     nanite_detail::Visibility vis;
-    std::function<void(const nanite_camera &, float)> dispatch;
+    std::function<void(const nanite_camera &, float, float)> dispatch;
     bool rendered = false;
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
-                    nanite_config c)
+                    nanite_config c, bool shared)
         : scene(std::move(s)), stream(st), config(c),
           pages(*scene, gpu, st, c.page_pool_mib),
-          vis(*scene, gpu, st, c.width * c.height),
+          vis(*scene, gpu, st, c.width * c.height,
+              shared ? c.visible_cluster_capacity : 0u),
           dispatch(nanite_detail::setup(*scene, gpu, st, c, pages, vis))
     {}
 };
@@ -1724,7 +2249,7 @@ const char *nanite_error(void) { return nanite_detail::error; }
 
 nanite_config nanite_default_config(void)
 {
-    return {1280u, 720u, 64u, 1.f};
+    return {1280u, 720u, 64u, 1.f, 1'048'576u, 0.f};
 }
 
 nanite_scene *nanite_scene_create(void)
@@ -1740,8 +2265,9 @@ uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh)
     return checked<uint32_t>(INVALID, [&] {
         require(scene && mesh && !scene->sealed && !scene->failed, "Invalid or frozen scene");
         try {
-            uint id = narrow(scene->assets.size());
-            scene->assets.push_back(cluster(*mesh, *scene->data));
+            uint id = narrow(scene->data->assets.size());
+            scene->data->assets.push_back(cluster(*mesh, *scene->data));
+            scene->data->shared_mesh_usage.push_back(0u);
             return id;
         } catch (...) {
             scene->failed = true;
@@ -1756,12 +2282,12 @@ int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float trans
     return checked<int>(0, [&] {
         require(scene && transform && !scene->sealed && !scene->failed, "Invalid or frozen scene");
         try {
-            require(mesh_id < scene->assets.size(), "Invalid mesh ID");
+            require(mesh_id < scene->data->assets.size(), "Invalid mesh ID");
             for (int i = 0; i < 16; ++i)
                 require(std::isfinite(transform[i]), "Nonfinite transform");
             require(transform[3] == 0.f && transform[7] == 0.f &&
                     transform[11] == 0.f && transform[15] == 1.f, "Expected affine transform");
-            instance(*scene->data, scene->assets[mesh_id], transform);
+            instance(*scene->data, scene->data->assets[mesh_id], transform);
             require(scene->data->clusters.size() < size_t(INVALID) / LANES, "Visibility ID capacity exceeded");
             return 1;
         } catch (...) {
@@ -1771,13 +2297,101 @@ int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float trans
     });
 }
 
+uint32_t nanite_add_chunk(nanite_scene *scene)
+{
+    using namespace nanite_detail;
+    return checked<uint32_t>(INVALID, [&] {
+        require(scene && !scene->sealed && !scene->failed,
+                "Invalid or frozen scene");
+        try {
+            uint id = narrow(scene->data->chunks.size());
+            scene->data->chunks.emplace_back();
+            return id;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
+int nanite_add_chunk_instance(
+    nanite_scene *scene, uint32_t chunk_id, uint32_t mesh_id,
+    const float transform[16])
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && transform && !scene->sealed && !scene->failed,
+                "Invalid or frozen scene");
+        try {
+            insert_chunk_instance(*scene->data, chunk_id, mesh_id, transform);
+            return 1;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
+int nanite_add_spatial_instance(
+    nanite_scene *scene, uint32_t mesh_id, const float transform[16],
+    float chunk_size)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && transform && !scene->sealed && !scene->failed,
+                "Invalid or frozen scene");
+        try {
+            require(mesh_id < scene->data->assets.size(), "Invalid mesh ID");
+            uint chunk_id = spatial_chunk_for(*scene->data, transform, chunk_size);
+            insert_chunk_instance(*scene->data, chunk_id, mesh_id, transform);
+            return 1;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
+int nanite_get_chunk_info(
+    const nanite_scene *scene, uint32_t chunk_id, nanite_chunk_info *info)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && info && !scene->failed, "Invalid scene or chunk info");
+        require(chunk_id < scene->data->chunks.size(), "Invalid chunk ID");
+
+        const auto &chunk = scene->data->chunks[chunk_id];
+        const float3 lo = chunk.has_bounds
+            ? chunk.lo : luisa::make_float3(0.f);
+        const float3 hi = chunk.has_bounds
+            ? chunk.hi : luisa::make_float3(0.f);
+        *info = {
+            chunk.instances.size(),
+            {lo.x, lo.y, lo.z},
+            {hi.x, hi.y, hi.z}
+        };
+        return 1;
+    });
+}
+
 int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info)
 {
     using namespace nanite_detail;
     return checked<int>(0, [&] {
         require(scene && info && !scene->failed, "Invalid scene");
         const auto &s = *scene->data;
-        *info = {s.clusters.size(), s.groups.size(), s.nodes.size(), s.pages.size(),
+
+        size_t clusters = s.clusters.size();
+        size_t groups = s.groups.size();
+        size_t nodes = s.nodes.size();
+        for (size_t i = 0; i < s.shared_mesh_usage.size(); ++i) {
+            if (!s.shared_mesh_usage[i]) continue;
+            clusters += s.assets[i].clusters.size();
+            groups += s.assets[i].groups.size();
+            nodes += s.assets[i].nodes.size();
+        }
+
+        *info = {clusters, groups, nodes, s.pages.size(),
                  s.source_triangles, s.stored_triangles,
                  {s.lo.x, s.lo.y, s.lo.z}, {s.hi.x, s.hi.y, s.hi.z}};
         return 1;
@@ -1790,14 +2404,32 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
     using namespace nanite_detail;
     return checked<nanite_renderer *>(nullptr, [&] {
         require(scene && !scene->failed && device && stream, "Invalid Nanite initialization");
-        require(!scene->data->clusters.empty(), "Empty scene");
+        bool shared = has_shared_instances(*scene->data);
+        require(shared || !scene->data->clusters.empty(), "Empty scene");
+        require(!shared || scene->data->clusters.empty(),
+                "Cannot mix flattened instances with shared chunk instances");
         nanite_config c = config ? *config : nanite_default_config();
+        if (!c.visible_cluster_capacity)
+            c.visible_cluster_capacity = 1'048'576u;
         require(c.width && c.height && c.width <= 16384u && c.height <= 16384u,
                 "Invalid render extent");
         require(c.page_pool_mib && c.page_pool_mib <= 4096u, "Invalid page pool size");
         require(std::isfinite(c.lod_pixels) && c.lod_pixels > 0.f, "Invalid LOD threshold");
+        require(c.visible_cluster_capacity <= 4'194'240u,
+                "Visible cluster capacity exceeds the supported limit");
+        require(std::isfinite(c.streaming_radius) && c.streaming_radius >= 0.f,
+                "Invalid streaming radius");
+        size_t root_pool_mib = required_root_pool_mib(*scene->data);
+        if (root_pool_mib > 4096u)
+            throw std::runtime_error(
+                "Root geometry requires " + std::to_string(root_pool_mib) +
+                " MiB; the maximum supported page pool is 4096 MiB");
+        c.page_pool_mib = std::max(c.page_pool_mib,
+                                   static_cast<uint32_t>(root_pool_mib));
         auto r = std::make_unique<nanite_renderer>(scene->data,
-            *static_cast<lcompute::Device *>(device), *static_cast<lcompute::Stream *>(stream), c);
+            *static_cast<lcompute::Device *>(device),
+            *static_cast<lcompute::Stream *>(stream), c, shared);
+        scene->data->spatial_chunks.clear();
         scene->sealed = true;
         return r.release();
     });
@@ -1817,6 +2449,12 @@ void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels)
         renderer->config.lod_pixels = pixels;
 }
 
+void nanite_set_streaming_radius(nanite_renderer *renderer, float radius)
+{
+    if (renderer && std::isfinite(radius) && radius >= 0.f)
+        renderer->config.streaming_radius = radius;
+}
+
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
 {
     using namespace nanite_detail;
@@ -1828,7 +2466,8 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         for (int i = 0; i < 3; ++i)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
-        renderer->dispatch(*camera, renderer->config.lod_pixels);
+        renderer->dispatch(*camera, renderer->config.lod_pixels,
+                           renderer->config.streaming_radius);
         renderer->rendered = true;
         return 1;
     });
