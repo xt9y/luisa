@@ -638,7 +638,7 @@ public:
     // Trace an exact triangle visibility segment through the original model.
     // The returned normal faces the ray origin. All arithmetic is scene-local.
     VisibilityHit trace(lc::Float3 origin,lc::Float3 direction,lc::Float limit,
-                        lc::UInt domain,lc::Float3 normal_filter,bool filter) const {
+                        lc::UInt domain,lc::Float3 normal_filter,bool filter,bool any_hit=false) const {
         using namespace lc;
         Float nearest=limit;
         Float3 hit_normal=lc::make_float3(0.f);
@@ -656,6 +656,7 @@ public:
             UInt index=0u;
             for(auto iteration:lc::dynamic_range(node_count_)){
                 if_(index>=node_count_,[&]{break_();});
+                if(any_hit)if_(found,[&]{break_();});
                 Float4 low=visibility_nodes_->read(index*2u);
                 Float4 high=visibility_nodes_->read(index*2u+1u);
                 Float3 l=(low.xyz()-origin)*inv,h=(high.xyz()-origin)*inv;
@@ -747,7 +748,7 @@ public:
             Float3 d=b-a;Float distance=sqrt(dot(d,d));
             if_(distance>epsilon_*8.f,[&]{
                 auto hit=trace(a,d/distance,distance-epsilon_*3.f,0u,
-                    lc::make_float3(0.f),false);
+                    lc::make_float3(0.f),false,true);
                 visible=!hit.hit;
             });
         }
@@ -782,7 +783,7 @@ public:
     struct Sample {
         lc::Float3 indirect;
         lc::Float sky,weight,unresolved;
-        lc::Bool gathered;
+        lc::Bool gathered,sky_uncertain;
     };
     lc::Float3 radiance(lc::UInt patch,lc::UInt material,lc::Float3 sun,lc::Float3 sky,
                         bool outgoing) const {
@@ -805,6 +806,8 @@ public:
         Float3 lower=floor(grid),f=grid-lower;
         UInt3 cell0=lc::make_uint3(cast<uint32_t>(lower.x),cast<uint32_t>(lower.y),cast<uint32_t>(lower.z));
         Float3 result=lc::make_float3(0.f);Float env=0.f,total=0.f;
+        Float sky_min=1.f,sky_max=0.f;
+        Bool uncertain=false;
         Float3 absn=abs(n);
         // Reconstruct from adjacent surface supports rather than sampling a
         // nearest P0 voxel. Reject different meshes, opposite normals and
@@ -838,7 +841,12 @@ public:
                                 if(check_visibility)visible=support_visible(local,n,patch);
                                 if_(visible,[&]{
                                     if(read_bounce)result+=radiance(patch,material,sun,sky,outgoing)*weight;
-                                    if(read_sky)env+=injection_->read(patch).y*weight;
+                                    if(read_sky){
+                                        Float visibility=injection_->read(patch).y;
+                                        env+=visibility*weight;
+                                        sky_min=min(sky_min,visibility);
+                                        sky_max=max(sky_max,visibility);
+                                    }
                                     total+=weight;
                                 });
                             });
@@ -888,11 +896,14 @@ public:
             }
             if_(nearest!=invalid,[&]{
                 if(read_bounce)result=radiance(nearest,material,sun,sky,outgoing);
-                if(read_sky)env=injection_->read(nearest).y;
+                if(read_sky){env=injection_->read(nearest).y;uncertain=true;}
                 total=1.f;
             });
-        }).else_([&]{result/=total;env/=total;});
-        return {result,env,total,lc::Float(0.f),lc::Bool(false)};
+        }).else_([&]{
+            result/=total;env/=total;
+            if(read_sky)uncertain=(sky_min<.025f)&(sky_max>.05f);
+        });
+        return {result,env,total,lc::Float(0.f),lc::Bool(false),uncertain};
     }
 
     // Deterministic final gathering of the already-solved GST field. A ray is
@@ -945,7 +956,7 @@ public:
                 env/=total;missing/=total;
             });
         }
-        return {result,env,total,missing,lc::Bool(true)};
+        return {result,env,total,missing,lc::Bool(true),lc::Bool(false)};
     }
     Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,
                   lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky) const {
@@ -955,13 +966,24 @@ public:
             if_(out.weight<=1.e-8f,[&]{
                 auto g=gather(p,n,material,sun,sky,read_bounce,read_sky);
                 out.indirect=g.indirect;out.sky=g.sky;out.unresolved=g.unresolved;
-                out.gathered=true;
+                out.gathered=true;out.sky_uncertain=false;
                 // Full failure remains missing. Partial coverage is separately
                 // visible in diagnostics, not silently reported as a pass.
                 if_(g.unresolved<.999f,[&]{out.weight=g.weight;});
             });
+            // A mixture of fully occluded and exposed supports can leak sky
+            // across a visibility boundary even with geometric interpolation.
+            // Re-evaluate only those uncertain receivers with model visibility.
+            if(read_sky)if_(out.sky_uncertain&(!out.gathered),[&]{
+                auto sky_only=gather(p,n,material,sun,sky,false,true);
+                out.sky=sky_only.sky;out.sky_uncertain=false;
+            });
         }
         return out;
+    }
+    lc::Float sky_visibility(lc::Float3 p,lc::Float3 n,lc::UInt domain) const {
+        using namespace lc;
+        return gather(p,n,domain,lc::make_float3(0.f),lc::make_float3(0.f),false,true).sky;
     }
     lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
     lc::Float3 material_emission(lc::UInt m) const{return source_emission_->read(lc::min(m,materials_-1u)).xyz();}
@@ -973,7 +995,7 @@ public:
             if_(dot(normal,d.xyz())>1.e-4f,[&]{
                 Float4 origin=lo_;
                 auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),d.xyz(),
-                    trace_distance_,0u,lc::make_float3(0.f),false);
+                    trace_distance_,0u,lc::make_float3(0.f),false,true);
                 if_(!h.hit,[&]{vis=1.f;});
             });
             return vis;
