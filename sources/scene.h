@@ -13,6 +13,7 @@ namespace scene
         std::array<float, 4> base_color{0.7f, 0.7f, 0.7f, 1.0f};
         float metallic{};
         float roughness{1.0f};
+        std::array<float, 3> emission{0.f, 0.f, 0.f};
     };
 
     struct Mesh
