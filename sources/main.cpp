@@ -35,7 +35,7 @@
 
 namespace lc = luisa::compute;
 using DrawShader = lc::Shader2D<lc::Image<float>, luisa::float4, luisa::float4,
-    luisa::float4, luisa::float4, luisa::float4, luisa::float4, luisa::uint2>;
+    luisa::float4, luisa::float4, luisa::float4, luisa::uint2>;
 
 struct Shader {
     const char *name;
@@ -79,7 +79,7 @@ namespace init
         {"Direct", 1u}, {"Indirect (GST)", 2u}, {"Normals", 3u},
         {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u},
         {"Sun visibility", 7u}, {"Depth consistency", 8u},
-        {"Sky visibility", 9u}, {"GST energy", 10u},
+        {"GST energy", 10u},
         {"GST recovery", 11u}, {"Source correspondence", 12u}
     };
     Nanite *NANITE;
@@ -156,10 +156,8 @@ namespace renderer
     Camera *CAMERA;
     std::unique_ptr<gst::Gpu> GI;
 
-    float sun_intensity = 4.f, sky_intensity = .45f;
-    bool strict_sky_visibility = false;
+    float sun_intensity = 4.f;
     std::array<float, 3> sun_color{1.f, .95f, .85f};
-    std::array<float, 3> sky_color{.72f, .83f, 1.f};
 
     // Use the original USD mesh data and instance transforms, never a demo room
     // or the currently visible/simplified Nanite triangles.
@@ -272,7 +270,7 @@ namespace renderer
         // mode is a host constant: each debug pipeline contains only its own
         // shading path. Nothing here is compiled for a collapsed debug window.
         return init::GPU.compile<2>([&, vis, mode](ImageFloat image,
-            Float4 eye, Float4 fwd, Float4 right, Float4 up, Float4 sun, Float4 sky, UInt2 extent)
+            Float4 eye, Float4 fwd, Float4 right, Float4 up, Float4 sun, UInt2 extent)
         {
             UInt2 xy = dispatch_id().xy();
             Float2 output_size = lc::make_float2(cast<float>(extent.x), cast<float>(extent.y));
@@ -280,7 +278,7 @@ namespace renderer
             Float scale = min(output_size.x / source_size.x, output_size.y / source_size.y);
             Float2 pixel = (lc::make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f
                 - (output_size - source_size * scale) * .5f) / scale;
-            Float3 color = lc::make_float3(.025f, .025f, .025f);
+            Float3 color = lc::make_float3(0.f);
             if_((pixel.x >= 0.f) & (pixel.y >= 0.f) &
                 (pixel.x < source_size.x) & (pixel.y < source_size.y), [&]
             {
@@ -414,16 +412,13 @@ namespace renderer
                                         if_(receiver.mapped,[&]{color=lc::make_float3(.08f,.75f,.2f);});
                                     }
                                     else {
-                                    auto sample=gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz(),sky.xyz(),
-                                        mode==0u||mode==2u||mode==5u||mode==10u||mode==11u,
-                                        mode==0u||mode==1u||mode==9u);
-                                    if (mode == 0u || mode == 1u || mode == 9u) {
-                                        if (gi.exact_visibility()) {
-                                            if_(sky.w>.5f,[&]{
-                                                sample.sky=gi.sky_visibility(receiver.position,receiver.normal,meta.w);
-                                            });
-                                        }
-                                    }
+                                    // Direct-only view never invokes indirect reconstruction.
+                                    if (mode == 1u) {
+                                        color=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz());
+                                        color=max(color,lc::make_float3(0.f));
+                                        color=pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
+                                    } else {
+                                    auto sample=gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz());
                                     if (mode == 5u) {
                                         color=lc::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{
@@ -435,12 +430,9 @@ namespace renderer
                                         color=lc::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{
                                             color=lc::make_float3(.08f,.75f,.2f);
-                                            if_(sample.gathered,[&]{color=lc::make_float3(.04f,.7f,1.f);});
+                                            if_(sample.gathered|sample.repaired,[&]{color=lc::make_float3(.04f,.7f,1.f);});
                                             if_(sample.unresolved>.01f,[&]{color=lc::make_float3(1.f,.55f,.04f);});
                                         });
-                                    }
-                                    else if (mode == 9u) {
-                                        color=lc::make_float3(sample.sky);
                                     }
                                     else if (mode == 10u) {
                                         // Magenta: no valid support. Red: valid support
@@ -458,11 +450,12 @@ namespace renderer
                                     else {
                                         color=lc::make_float3(0.f);
                                         if (mode==0u||mode==1u)
-                                            color+=gi.direct(receiver.position,receiver.normal,shading,meta.w,sample.sky,sun.xyz(),sky.xyz());
+                                            color+=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz());
                                         if (mode==0u||mode==2u) color+=sample.indirect;
                                         if (mode==0u) color+=gi.material_emission(meta.w);
                                         color=max(color,lc::make_float3(0.f));
                                         color=pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
+                                    }
                                     }
                                     }
                                 }
@@ -484,10 +477,9 @@ namespace renderer
                                       camera.tan_half_fov_y*float(vis.width)/float(vis.height));
         auto up = luisa::make_float4(camera.up[0],camera.up[1],camera.up[2],camera.tan_half_fov_y);
         auto sun = luisa::make_float4(sun_color[0]*sun_intensity,sun_color[1]*sun_intensity,sun_color[2]*sun_intensity,0.f);
-        auto sky = luisa::make_float4(sky_color[0]*sky_intensity,sky_color[1]*sky_intensity,sky_color[2]*sky_intensity,strict_sky_visibility?1.f:0.f);
         auto extent = image.size();
         if (extent.x && extent.y)
-            init::STREAM << shader(image,eye,forward,right,up,sun,sky,extent).dispatch(extent);
+            init::STREAM << shader(image,eye,forward,right,up,sun,extent).dispatch(extent);
     }
 
     static void background(const nanite_camera &view)
@@ -535,7 +527,13 @@ namespace renderer
             ImGui::Text("Model visibility: %s",GI->exact_visibility()?"original triangles":"UNAVAILABLE (budget)");
             ImGui::Text("Visibility geometry: %llu tris / %.2f MiB",
                 (unsigned long long)GI->stats.visibility_triangles,double(GI->stats.visibility_bytes)/1048576.);
-            ImGui::Text("Recovery: green native, cyan gathered, orange partial, pink missing");
+            ImGui::Text("Recovery: green native, cyan repaired, orange partial, pink missing");
+            ImGui::Text("Native supports: %u; coverage seeds: %llu",GI->stats.native_patches,
+                (unsigned long long)GI->stats.coverage_seeds);
+            ImGui::Text("Unresolved seeds: %llu / budget misses: %llu / depth limits: %llu",
+                (unsigned long long)GI->stats.unresolved_seeds,
+                (unsigned long long)GI->stats.seed_budget_misses,
+                (unsigned long long)GI->stats.seed_subdivision_limits);
             ImGui::Text("Unmapped sun samples: %llu",(unsigned long long)GI->stats.unmapped_sun_samples);
             ImGui::Text("Coincident layer groups: %llu",(unsigned long long)GI->stats.coincident_layers);
             ImGui::Text("Max exchange row: %.6f",GI->stats.max_row);
@@ -546,9 +544,6 @@ namespace renderer
                 nanite_set_lod_pixels(init::NANITE->renderer,init::NANITE->config.lod_pixels);
             ImGui::SliderFloat("Sun",&sun_intensity,0.f,16.f);
             ImGui::ColorEdit3("Sun color",sun_color.data());
-            ImGui::SliderFloat("Sky",&sky_intensity,0.f,4.f);
-            ImGui::ColorEdit3("Sky color",sky_color.data());
-            if (GI->exact_visibility()) ImGui::Checkbox("Strict sky visibility (slow)",&strict_sky_visibility);
         }
         ImGui::End();
     }
