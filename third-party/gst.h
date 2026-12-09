@@ -54,7 +54,7 @@ struct Config {
 struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
     uint32_t directions=0, patches=0, coefficients=0, max_probe=1;
-    uint64_t unmapped_sun_samples=0;
+    uint64_t unmapped_sun_samples=0,coincident_layers=0;
     double max_row=0.;
 };
 inline uint32_t hash(uint32_t key,uint32_t material) {
@@ -241,33 +241,79 @@ struct Transport {
                     h[k++]=h[j];
                 }
                 n=k;
-                std::array<uint32_t,64> positive{},negative{};
+                // Merge equal-depth intersections into physical layers.
+                // Multiple source meshes can describe the same coplanar
+                // surface. Giving every hit full mass but only the first/last
+                // hit exchange produces arbitrary black radiance coefficients.
+                // Share the footprint measure among unique supports in each
+                // layer. Pair weights are reciprocal, and the total transfer
+                // through each free-space gap is exactly w.
+                struct Layer {
+                    uint32_t first{},last{};
+                    std::array<uint32_t,64> positive{},negative{};
+                    uint32_t np{},nn{};
+                };
+                // Store only two adjacent layers, never a 64x64 stack arena.
+                Layer previous{},current{};
                 const double x=p.x0+(double(px%p.size)+.5)*p.dx;
                 const double y=p.y0+(double(px/p.size)+.5)*p.dy;
-                for(uint32_t j=0;j<n;++j){
-                    V world=p.center+p.u*x+p.v*y+p.d*double(h[j].z);
-                    V normal{h[j].nx,h[j].ny,h[j].nz};
-                    if(!h[j].front)normal=normal*(-1.);
-                    // Reuse the FP64 raster classification, avoiding cell-boundary
-                    // rounding changes when depth is recovered from FP32.
-                    const uint32_t forward_key=h[j].front?h[j].key:(h[j].key^(1u<<18u));
-                    const uint32_t backward_key=forward_key^(1u<<18u);
-                    positive[j]=get_patch(forward_key,h[j].material);
-                    negative[j]=get_patch(backward_key,h[j].material);
-                    auto add=[&](uint32_t index,V nn){
-                        if(index==invalid)return;
-                        auto &patch=t.patches[index];
-                        patch.area+=w;patch.position_sum=patch.position_sum+(world-t.lo)*w;
-                        patch.normal_sum=patch.normal_sum+nn*w;
+                for(uint32_t first=0;first<n;){
+                    uint32_t last=first+1;
+                    const double tolerance=std::max(t.cell*1.e-6,std::abs(double(h[first].z))*4.e-7);
+                    while(last<n&&double(h[last].z)-h[first].z<=tolerance)++last;
+                    if(last-first>1)++t.stats.coincident_layers;
+                    current.first=first;current.last=last;
+                    current.np=current.nn=0;
+                    std::array<V,64> pos_world{},neg_world{},pos_normal{},neg_normal{};
+                    auto unique=[&](auto &list,uint32_t &count,auto &points,auto &normals,
+                                    uint32_t id,V world,V normal){
+                        // Invalid (budget-limited) supports still retain their
+                        // share of the measure, but never create light paths.
+                        if(id!=invalid){
+                            for(uint32_t i=0;i<count;++i)if(list[i]==id)return;
+                        }
+                        list[count]=id;points[count]=world;normals[count]=normal;++count;
                     };
-                    add(positive[j],normal);add(negative[j],normal*(-1.));
-                    ++t.stats.samples;
+                    for(uint32_t j=first;j<last;++j){
+                        V world=p.center+p.u*x+p.v*y+p.d*double(h[j].z);
+                        V normal{h[j].nx,h[j].ny,h[j].nz};
+                        if(!h[j].front)normal=normal*(-1.);
+                        const uint32_t key=h[j].front?h[j].key:(h[j].key^(1u<<18u));
+                        unique(current.positive,current.np,pos_world,pos_normal,
+                            get_patch(key,h[j].material),world,normal);
+                        unique(current.negative,current.nn,neg_world,neg_normal,
+                            get_patch(key^(1u<<18u),h[j].material),world,normal*(-1.));
+                        ++t.stats.samples;
+                    }
+                    auto mass=[&](const auto &list,uint32_t count,const auto &points,const auto &normals){
+                        const double share=w/double(count);
+                        for(uint32_t j=0;j<count;++j){
+                            if(list[j]==invalid)continue;
+                            auto &patch=t.patches[list[j]];
+                            patch.area+=share;
+                            patch.position_sum=patch.position_sum+(points[j]-t.lo)*share;
+                            patch.normal_sum=patch.normal_sum+normals[j]*share;
+                        }
+                    };
+                    mass(current.positive,current.np,pos_world,pos_normal);
+                    mass(current.negative,current.nn,neg_world,neg_normal);
+                    if(first==0){
+                        for(uint32_t j=0;j<current.nn;++j)
+                            if(current.negative[j]!=invalid)
+                                t.patches[current.negative[j]].sky+=w/double(current.nn);
+                    }else{
+                        const double share=w/(double(previous.np)*double(current.nn));
+                        for(uint32_t i=0;i<previous.np;++i)
+                            for(uint32_t j=0;j<current.nn;++j)
+                                exchange(previous.positive[i],current.negative[j],share);
+                    }
+                    if(last==n){
+                        for(uint32_t j=0;j<current.np;++j)
+                            if(current.positive[j]!=invalid)
+                                t.patches[current.positive[j]].sky+=w/double(current.np);
+                    }
+                    previous=current;first=last;
                 }
-                for(uint32_t j=0;j+1<n;++j)
-                    if(double(h[j+1].z)-h[j].z>t.cell*1.e-7)
-                        exchange(positive[j],negative[j+1],w);
-                if(negative[0]!=invalid)t.patches[negative[0]].sky+=w;
-                if(positive[n-1]!=invalid)t.patches[positive[n-1]].sky+=w;
             }
             ++t.stats.directions;
             std::fprintf(stderr,"GST: projected direction %u/%u, %zu patches\n",t.stats.directions,direction_count,t.patches.size());
@@ -283,21 +329,35 @@ struct Transport {
         auto &sp=t.shadow_projection;
         const size_t sn=size_t(sp.size)*sp.size;
         t.shadow_depth.assign(sn,-std::numeric_limits<float>::max());
-        // Only retain the winning receiver ID, not a second full Hit buffer.
-        std::vector<uint32_t> top(sn,invalid);
-        t.raster(sp,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V,V){
-            if(z>t.shadow_depth[px]){
-                t.shadow_depth[px]=z;
-                auto it=ids.find((uint64_t(m)<<32)|(f?key:key^(1u<<18u)));
-                top[px]=it==ids.end()?invalid:it->second;
-            }
+        // High-resolution shadow visibility and transport injection are
+        // independent. The former needs a single depth value; the latter
+        // must distribute sunlight to all coincident visible supports.
+        t.raster(sp,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
+            t.shadow_depth[px]=std::max(t.shadow_depth[px],z);
         });
-        for(size_t i=0;i<sn;++i)
-            if(t.shadow_depth[i]>-std::numeric_limits<float>::max()){
-                if(top[i]!=invalid)t.patches[top[i]].sun+=sp.dx*sp.dy/pi;
-                else ++t.stats.unmapped_sun_samples;
-            }
-        std::vector<uint32_t>().swap(top);
+        auto injection_projection=t.projection(sun_direction(),std::min(512u,config.footprint*3u));
+        const auto &ip=injection_projection;
+        const size_t in=size_t(ip.size)*ip.size;
+        std::vector<float> sun_depth(in,-std::numeric_limits<float>::max());
+        std::vector<uint32_t> sun_count(in,0u);
+        auto tied=[&](float z,float top){
+            return std::abs(double(z)-top)<=std::max(t.cell*1.e-6,std::abs(double(top))*4.e-7);
+        };
+        t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
+            if(z>sun_depth[px])sun_depth[px]=z;
+        });
+        t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
+            if(tied(z,sun_depth[px]))++sun_count[px];
+        });
+        t.raster(ip,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V,V){
+            if(!sun_count[px]||!tied(z,sun_depth[px]))return;
+            auto it=ids.find((uint64_t(m)<<32)|(f?key:key^(1u<<18u)));
+            if(it!=ids.end())
+                t.patches[it->second].sun+=ip.dx*ip.dy/(pi*double(sun_count[px]));
+            else ++t.stats.unmapped_sun_samples;
+        });
+        std::vector<float>().swap(sun_depth);
+        std::vector<uint32_t>().swap(sun_count);
         if(t.patches.empty()){
             // A geometry/coverage failure must not masquerade as working GI.
             throw std::runtime_error("GST: no resolved surface footprints in imported scene");
