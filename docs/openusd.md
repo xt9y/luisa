@@ -20,6 +20,11 @@ face material subsets, and converts stage units/up-axis into the renderer's
 world convention. `UsdGeomPointInstancer` and nested instance proxies create
 shared Nanite mesh instances rather than expanded triangle copies.
 
+`third-party/openusd.h` exposes `openusd::load_scene()` and
+`openusd::register_plugins()` behind the `OPENUSD_IMPLEMENTATION` one-header
+implementation pattern. `sources/model.h` adapts its format-neutral scene data
+to Nanite and contains no USD parsing code.
+
 The current Nanite builder requires source mesh data at scene creation, so the
 stage is loaded in full during import. Nanite then streams compressed cluster
 pages into GPU residency. USD payload-driven asynchronous cluster generation,
