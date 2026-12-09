@@ -338,6 +338,10 @@ namespace openusd
                     imported.base_color[1] = color[1];
                     imported.base_color[2] = color[2];
                 }
+                GfVec3f emitted;
+                auto emissive = shader.GetInput(TfToken("emissiveColor"));
+                if (emissive && emissive.Get(&emitted))
+                    imported.emission = {emitted[0], emitted[1], emitted[2]};
                 float opacity = 1.0f;
                 auto opacityInput = shader.GetInput(TfToken("opacity"));
                 if (opacityInput) opacityInput.Get(&opacity);
