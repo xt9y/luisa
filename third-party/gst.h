@@ -232,7 +232,8 @@ struct Transport {
                     ++t.stats.samples;
                 }
                 for(uint32_t j=0;j+1<n;++j)
-                    if(h[j].front&&!h[j+1].front)exchange(patch[j],patch[j+1],w);
+                    if(h[j].front&&!h[j+1].front&&double(h[j+1].z)-h[j].z>t.cell*1.e-7)
+                        exchange(patch[j],patch[j+1],w);
                 if(!h[0].front&&patch[0]!=invalid)t.patches[patch[0]].sky+=w;
                 if(h[n-1].front&&patch[n-1]!=invalid)t.patches[patch[n-1]].sky+=w;
             }
@@ -318,6 +319,9 @@ class Gpu {
     template<class T> lc::Buffer<T> alloc(size_t n){
         bytes_+=n*sizeof(T);return gpu_.create_buffer<T>(n);
     }
+    template<class T> void release(lc::Buffer<T> &b){
+        bytes_-=b.size()*sizeof(T);b=lc::Buffer<T>{};
+    }
     lc::Float4 source(lc::UInt i,lc::UInt mode) const {
         using namespace lc;
         Float4 r=rho_->read(i);Float2 f=injection_->read(i);
@@ -401,11 +405,20 @@ public:
             std::fprintf(stderr,"GST: GPU response %u relative L2 %.8g\n",mode,rel);
             if(rel>1.e-3&&e>1.e-12)throw std::runtime_error("GST GPU response validation failed");
         }
+        // Fixed geometry and material reflectance: the three independent
+        // responses are sufficient for every subsequent sun/sky RGB change.
+        // Destroy construction-only shaders and buffers after synchronization.
+        prepare=Shader1D<uint32_t>{};
+        finish=Shader1D<uint32_t,uint32_t>{};
+        for(auto &s:step)s=Shader1D<uint32_t>{};
+        release(row_);release(col_);release(value_);release(rho_);release(emission_);
+        for(auto &b:b_)release(b);
     }
     size_t device_bytes() const{return bytes_;}
     lc::UInt lookup(lc::Float3 p,lc::Float3 n,lc::UInt material) const {
         using namespace lc;
-        Float3 v=clamp((p-lo_.xyz())*lo_.w,lc::make_float3(0.f),lc::make_float3(float(cells_-1)));
+        Float4 origin=lo_;
+        Float3 v=clamp((p-origin.xyz())*origin.w,lc::make_float3(0.f),lc::make_float3(float(cells_-1)));
         UInt x=cast<uint32_t>(v.x),y=cast<uint32_t>(v.y),z=cast<uint32_t>(v.z);
         Float3 a=abs(n);UInt face=4u;
         if_(n.z<0.f,[&]{face=5u;});
@@ -434,16 +447,24 @@ public:
     lc::Float3 direct(lc::Float3 p,lc::Float3 normal,lc::UInt material,lc::UInt patch,
                       lc::Float3 sun,lc::Float3 sky) const {
         using namespace lc;
-        Float3 q=p-shadow_center_.xyz();
-        Float x=(dot(q,shadow_u_.xyz())-shadow_rect_.x)*shadow_rect_.z;
-        Float y=(dot(q,shadow_v_.xyz())-shadow_rect_.y)*shadow_rect_.w;
-        Float depth=dot(q,shadow_d_.xyz());
+        Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
+        Float3 q=p-center.xyz();
+        Float x=(dot(q,u.xyz())-rect.x)*rect.z;
+        Float y=(dot(q,v.xyz())-rect.y)*rect.w;
+        Float depth=dot(q,d.xyz());
+        Float cosine=dot(normal,d.xyz());
         Float vis=0.f;
-        if_((x>=0.f)&(y>=0.f)&(x<float(shadow_size_))&(y<float(shadow_size_)),[&]{
-            UInt i=cast<uint32_t>(y)*shadow_size_+cast<uint32_t>(x);
-            if_(depth+shadow_bias_>=shadow_->read(i),[&]{vis=1.f;});
+        if_((x>=0.f)&(y>=0.f)&(x<float(shadow_size_))&(y<float(shadow_size_))&(cosine>1.e-4f),[&]{
+            UInt ix=cast<uint32_t>(x),iy=cast<uint32_t>(y);
+            UInt i=iy*shadow_size_+ix;
+            // Compare receiver and occluder at the SAME shadow sample center.
+            // This avoids much of the self-shadowing on sloped planar receivers.
+            Float du=(x-cast<float>(ix)-.5f)/rect.z;
+            Float dv=(y-cast<float>(iy)-.5f)/rect.w;
+            Float receiver=depth+(dot(normal,u.xyz())*du+dot(normal,v.xyz())*dv)/cosine;
+            if_(receiver+shadow_bias_>=shadow_->read(i),[&]{vis=1.f;});
         });
-        Float3 irradiance=sun*(vis*max(0.f,dot(normal,shadow_d_.xyz()))*float(1./pi));
+        Float3 irradiance=sun*(vis*max(0.f,cosine)*float(1./pi));
         if_(patch!=invalid,[&]{irradiance+=sky*injection_->read(patch).y;});
         return material_rho(material)*irradiance;
     }
