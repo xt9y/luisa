@@ -87,6 +87,8 @@ namespace model
         Scene(const Scene &) = delete;
         Scene &operator=(const Scene &) = delete;
 
+        const scene::Data &source() const { return _source; }
+
         nanite_scene *get()
         {
             _build_nanite();
