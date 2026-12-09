@@ -6,13 +6,21 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <cstdint>
+#include <fstream>
+#include <iomanip>
 #include <memory>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#if NANITE_DEBUG_TIMING
+#include <chrono>
+#include <string>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -63,6 +71,43 @@ namespace init
 
     Shader SHADERS[init::MAX_SHADER_COUNT];
     Nanite *NANITE;
+
+#if NANITE_DEBUG_TIMING
+    using debug_clock = std::chrono::steady_clock;
+
+    static std::ofstream TIMING_CSV;
+
+    static double elapsed_ms(
+        debug_clock::time_point begin, debug_clock::time_point end)
+    {
+        return std::chrono::duration<double, std::milli>(end - begin).count();
+    }
+
+    static void enable_gpu_timeline()
+    {
+        if (const char *disabled = std::getenv("NANITE_DISABLE_GPU_TIMELINE");
+            disabled && disabled[0] != '\0' && disabled[0] != '0')
+            return;
+#ifdef _WIN32
+        _putenv_s("LUISA_VK_GPU_TIMELINE_PATH", "build/nanite-gpu-timing.jsonl");
+#else
+        setenv("LUISA_VK_GPU_TIMELINE_PATH", "build/nanite-gpu-timing.jsonl", 1);
+#endif
+    }
+
+    static void timeline_label(const char *name, uint64_t handle)
+    {
+        std::string query = "vk_timeline_label:shader:" +
+            std::to_string(handle) + ":" + name;
+        (void)GPU.query(luisa::string_view{query});
+    }
+
+    static void timeline_mark(const std::string &name)
+    {
+        std::string query = "vk_timeline_mark:" + name;
+        (void)GPU.query(luisa::string_view{query});
+    }
+#endif
 
     static void luisa(char **argv)
     {
@@ -172,6 +217,16 @@ namespace init
         init::NANITE = new Nanite();
 
         init::NANITE->config = nanite_default_config();
+#if NANITE_DEBUG_TIMING
+        float debug_lod_pixels = 0.f;
+        if (const char *lod = std::getenv("NANITE_DEBUG_LOD_PIXELS"))
+        {
+            char *end = nullptr;
+            const float pixels = std::strtof(lod, &end);
+            if (end != lod && *end == '\0' && std::isfinite(pixels) && pixels > 0.f)
+                debug_lod_pixels = pixels;
+        }
+#endif
         model::check(nanite_get_scene_info(renderer::SCENE->get(), &renderer::SCENE_INFO));
         model::check(nanite_get_scene_info(renderer::SCENE->get(), &init::NANITE->info));
 
@@ -183,6 +238,12 @@ namespace init
         );
         
         model::check(bool(init::NANITE->renderer));
+#if NANITE_DEBUG_TIMING
+        if (debug_lod_pixels > 0.f) {
+            init::NANITE->config.lod_pixels = debug_lod_pixels;
+            nanite_set_lod_pixels(init::NANITE->renderer, debug_lod_pixels);
+        }
+#endif
         renderer::SCENE->reset();
         renderer::CAMERA = new Camera(renderer::SCENE_INFO);
     }
@@ -193,6 +254,9 @@ int main(int, char **argv)
     try
     {
         luisa::log_level_warning();
+#if NANITE_DEBUG_TIMING
+        init::enable_gpu_timeline();
+#endif
         init::luisa(argv);
         init::imgui();
         init::renderer(); 
@@ -206,6 +270,9 @@ int main(int, char **argv)
                 luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f)
             );
         });
+#if NANITE_DEBUG_TIMING
+        init::timeline_label("FrameClear", init::SHADERS[0].viewport_shader.handle());
+#endif
 
         init::SHADERS[2] = init::shader("Nanite", [&](luisa::compute::ImageFloat image) {
             luisa::compute::UInt2 xy = luisa::compute::dispatch_id().xy();
@@ -234,26 +301,111 @@ int main(int, char **argv)
 
             image.write(xy, color);
         });
+#if NANITE_DEBUG_TIMING
+        init::timeline_label("NanitePreview", init::SHADERS[2].viewport_shader.handle());
+        init::TIMING_CSV.open("build/nanite-frame-timing.csv", std::ios::out | std::ios::trunc);
+        if (!init::TIMING_CSV)
+            throw std::runtime_error("Could not create build/nanite-frame-timing.csv");
+        init::TIMING_CSV
+            << "frame,fps,lod_pixels,frame_total_cpu_ms,prepare_frame_cpu_ms,camera_cpu_ms,"
+               "nanite_render_cpu_ms,nanite_chunk_cull_cpu_ms,nanite_instance_lod_cpu_ms,"
+               "nanite_command_build_cpu_ms,nanite_stream_submit_cpu_ms,"
+               "frame_clear_submit_cpu_ms,imgui_cpu_ms,render_frame_cpu_ms,"
+               "page_service_cpu_ms,visible_chunks,visible_instances,selected_clusters,"
+               "initial_visible_clusters,recovered_clusters,"
+               "cluster_overflow,requested_pages,indexed_reference_draws,"
+               "indexed_reference_triangles\n";
+#endif
 
         uint frame = 0;
 
         while (!init::WINDOW->should_close())
         {
+#if NANITE_DEBUG_TIMING
+            const auto frame_begin = init::debug_clock::now();
+            init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/begin");
+#endif
             init::WINDOW->prepare_frame();
+#if NANITE_DEBUG_TIMING
+            const auto prepare_done = init::debug_clock::now();
+#endif
 
             renderer::CAMERA->update();
             auto view = renderer::CAMERA->view();
+#if NANITE_DEBUG_TIMING
+            const auto camera_done = init::debug_clock::now();
+#endif
             model::check(nanite_render(init::NANITE->renderer, &view));
+#if NANITE_DEBUG_TIMING
+            const auto nanite_done = init::debug_clock::now();
+            init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/nanite");
+#endif
 
             renderer::luisa(init::SHADERS[0]);
+#if NANITE_DEBUG_TIMING
+            const auto clear_done = init::debug_clock::now();
+            init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/clear");
+#endif
             renderer::imgui();
+#if NANITE_DEBUG_TIMING
+            const auto imgui_done = init::debug_clock::now();
+            init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/imgui");
+#endif
 
             init::WINDOW->render_frame();
+#if NANITE_DEBUG_TIMING
+            const auto render_frame_done = init::debug_clock::now();
+            init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/present");
+#endif
 
             if (++frame % 4u == 0u)
+            {
                 model::check(nanite_service(init::NANITE->renderer));
+#if NANITE_DEBUG_TIMING
+                init::timeline_mark("frame=" + std::to_string(frame) + "/page_service");
+#endif
+            }
+#if NANITE_DEBUG_TIMING
+            const auto frame_done = init::debug_clock::now();
+            nanite_debug_timings timings{};
+            model::check(nanite_get_debug_timings(init::NANITE->renderer, &timings));
+            init::TIMING_CSV
+                << frame << ','
+                << std::fixed << std::setprecision(3)
+                << ImGui::GetIO().Framerate << ','
+                << init::NANITE->config.lod_pixels << ','
+                << init::elapsed_ms(frame_begin, frame_done) << ','
+                << init::elapsed_ms(frame_begin, prepare_done) << ','
+                << init::elapsed_ms(prepare_done, camera_done) << ','
+                << timings.cpu_render_api_ms << ','
+                << timings.cpu_chunk_cull_ms << ','
+                << timings.cpu_instance_lod_ms << ','
+                << timings.cpu_command_build_ms << ','
+                << timings.cpu_stream_submit_ms << ','
+                << init::elapsed_ms(nanite_done, clear_done) << ','
+                << init::elapsed_ms(clear_done, imgui_done) << ','
+                << init::elapsed_ms(imgui_done, render_frame_done) << ','
+                << timings.cpu_page_service_ms << ','
+                << timings.visible_chunks << ','
+                << timings.visible_instances << ','
+                << timings.selected_clusters << ','
+                << timings.initial_visible_clusters << ','
+                << timings.recovered_clusters << ','
+                << timings.cluster_overflow << ','
+                << timings.requested_pages << ','
+                << timings.indexed_reference_draws << ','
+                << timings.indexed_reference_triangles << '\n';
+            if ((frame % 60u) == 0u) init::TIMING_CSV.flush();
+            if ((frame % 600u) == 0u)
+                (void)init::GPU.query("vk_timeline_flush");
+#endif
         }
         init::STREAM << luisa::compute::synchronize();
+#if NANITE_DEBUG_TIMING
+        init::timeline_mark("app/shutdown");
+        (void)init::GPU.query("vk_timeline_flush");
+        init::TIMING_CSV.flush();
+#endif
 
         for (Shader shader : init::SHADERS)
         {

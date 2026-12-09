@@ -26,6 +26,20 @@ if(NOT gui_capacity_patch_already_applied EQUAL 0)
         COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
+set(nanite_vk_patch
+    "${root}/third-party/luisa-nanite-vulkan.patch")
+execute_process(
+    COMMAND git apply --check --reverse "${nanite_vk_patch}"
+    WORKING_DIRECTORY "${source}"
+    RESULT_VARIABLE nanite_vk_patch_already_applied
+    OUTPUT_QUIET ERROR_QUIET)
+if(NOT nanite_vk_patch_already_applied EQUAL 0)
+    execute_process(
+        COMMAND git apply "${nanite_vk_patch}"
+        WORKING_DIRECTORY "${source}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
 set(options
     -DCMAKE_BUILD_TYPE=Release
     -DCMAKE_INSTALL_PREFIX=${sdk}

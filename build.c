@@ -15,6 +15,7 @@ void build(C_Build *b)
     c_sources(app, "sources/main.cpp");
     c_flag(app, "-std=c++20");
     c_flag(app, "-O3");
+    c_define(app, "NANITE_DEBUG_TIMING=0");
 
     // The dependency SDK is always built in Release mode. Match its public
     // headers to the exported symbols, even for the cbuild debug profile.

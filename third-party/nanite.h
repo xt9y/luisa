@@ -15,6 +15,10 @@
 #ifndef NANITE_H_INCLUDED
 #define NANITE_H_INCLUDED
 
+#ifndef NANITE_DEBUG_TIMING
+#define NANITE_DEBUG_TIMING 0
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -28,6 +32,27 @@ extern "C" {
 
 typedef struct nanite_scene nanite_scene;
 typedef struct nanite_renderer nanite_renderer;
+
+#if NANITE_DEBUG_TIMING
+typedef struct nanite_debug_timings {
+    uint64_t frame;
+    double cpu_chunk_cull_ms;
+    double cpu_instance_lod_ms;
+    double cpu_command_build_ms;
+    double cpu_stream_submit_ms;
+    double cpu_render_api_ms;
+    double cpu_page_service_ms;
+    uint32_t visible_chunks;
+    uint32_t visible_instances;
+    uint32_t selected_clusters;
+    uint32_t initial_visible_clusters;
+    uint32_t recovered_clusters;
+    uint32_t cluster_overflow;
+    uint32_t requested_pages;
+    uint32_t indexed_reference_draws;
+    uint64_t indexed_reference_triangles;
+} nanite_debug_timings;
+#endif
 
 typedef struct nanite_mesh {
     size_t vertex_count;
@@ -124,6 +149,10 @@ void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius);
 int nanite_service(nanite_renderer *renderer);
 nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
+#if NANITE_DEBUG_TIMING
+int nanite_get_debug_timings(const nanite_renderer *renderer,
+                             nanite_debug_timings *timings);
+#endif
 
 #ifdef __cplusplus
 }
@@ -138,6 +167,7 @@ nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
+#include <luisa/backends/ext/native_shader_ext.h>
 #include <meshoptimizer.h>
 #define CLUSTERLOD_IMPLEMENTATION
 #include "meshoptimizer/demo/clusterlod.h"
@@ -148,6 +178,10 @@ nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#if NANITE_DEBUG_TIMING
+#include <chrono>
+#endif
 #include <exception>
 #include <functional>
 #include <limits>
@@ -166,8 +200,19 @@ namespace lcompute = luisa::compute;
 using luisa::float2;
 using luisa::float3;
 using luisa::float4;
+using luisa::uint2;
 using luisa::uint4;
 using luisa::uint;
+
+#if NANITE_DEBUG_TIMING
+using debug_clock = std::chrono::steady_clock;
+
+static double debug_elapsed_ms(debug_clock::time_point begin) noexcept
+{
+    return std::chrono::duration<double, std::milli>(
+        debug_clock::now() - begin).count();
+}
+#endif
 
 // Geometry configuration and CPU-side scene data
 constexpr uint INVALID = NANITE_INVALID_ID;
@@ -185,6 +230,7 @@ struct Page {
 
 struct Cluster {
     clodBounds bounds;
+    float4 cone;
 
     uint refined;
     uint page;
@@ -206,6 +252,10 @@ struct Asset {
     float4 color = luisa::make_float4(.7f, .7f, .7f, 1.f);
     float3 bounds_min = luisa::make_float3(std::numeric_limits<float>::max());
     float3 bounds_max = luisa::make_float3(-std::numeric_limits<float>::max());
+#if NANITE_DEBUG_TIMING
+    std::vector<float4> benchmark_positions;
+    std::vector<uint> benchmark_indices;
+#endif
 };
 
 struct ChunkInstance {
@@ -226,6 +276,13 @@ struct Range {
     uint count;
 };
 
+#if NANITE_DEBUG_TIMING
+struct DebugMeshInstance {
+    uint mesh;
+    uint instance;
+};
+#endif
+
 struct Scene {
     std::vector<Asset> assets;
     std::vector<Chunk> chunks;
@@ -238,6 +295,7 @@ struct Scene {
     std::vector<uint4> clusters;
     std::vector<uint4> cluster_info;
     std::vector<float4> cluster_bounds;
+    std::vector<float4> cluster_cones;
 
     std::vector<uint4> groups;
     std::vector<float4> group_bounds;
@@ -251,6 +309,7 @@ struct Scene {
     std::vector<std::vector<uint>> group_levels;
 
     std::vector<float4> transforms;
+    std::vector<uint> transform_cone_valid;
     std::vector<float4> colors;
 
     float3 lo = luisa::make_float3(1.e30f);
@@ -258,6 +317,9 @@ struct Scene {
 
     size_t source_triangles = 0;
     size_t stored_triangles = 0;
+#if NANITE_DEBUG_TIMING
+    std::vector<DebugMeshInstance> benchmark_instances;
+#endif
 };
 
 static uint narrow(size_t n)
@@ -278,9 +340,22 @@ static float4 f4(float x, float y, float z, float w = 0.f)
     return luisa::make_float4(x, y, z, w);
 }
 
+#if NANITE_DEBUG_TIMING
+static bool indexed_benchmark_requested() noexcept
+{
+    const char *value = std::getenv("NANITE_DEBUG_INDEXED_BENCHMARK");
+    return value && value[0] != '\0' && value[0] != '0';
+}
+#endif
+
 static uint4 u4(uint x, uint y = 0, uint z = 0, uint w = 0)
 {
     return luisa::make_uint4(x, y, z, w);
+}
+
+static uint2 u2(uint x, uint y)
+{
+    return luisa::make_uint2(x, y);
 }
 
 static uint pack_normal(float x, float y, float z)
@@ -339,6 +414,18 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
 
     if (*std::max_element(indices, indices + index_count) >= p.vertex_count)
         throw std::runtime_error("Invalid triangle indices");
+
+#if NANITE_DEBUG_TIMING
+    if (indexed_benchmark_requested()) {
+        a.benchmark_positions.reserve(p.vertex_count);
+        for (size_t i = 0u; i < p.vertex_count; ++i)
+            a.benchmark_positions.push_back(f4(
+                positions[i * 3u + 0u],
+                positions[i * 3u + 1u],
+                positions[i * 3u + 2u], 1.f));
+        a.benchmark_indices.assign(indices, indices + index_count);
+    }
+#endif
 
     for (size_t i = 0; i < p.vertex_count; ++i)
     {
@@ -471,8 +558,13 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
                     uint(tris[3*k+2]) << 16;
             }
 
+            auto cone = meshopt_computeClusterBounds(
+                c.indices, c.index_count, positions, p.vertex_count,
+                3u * sizeof(float));
             a.clusters.push_back({
                 c.bounds,
+                f4(cone.cone_axis[0], cone.cone_axis[1],
+                   cone.cone_axis[2], cone.cone_cutoff),
                 c.refined < 0 ? INVALID : uint(c.refined),
                 id,
                 uint(j),
@@ -581,6 +673,25 @@ static float transform_scale(const float *m)
     return std::sqrt(row * col);
 }
 
+static bool transform_supports_cone_culling(const float *m)
+{
+    float3 x = luisa::make_float3(m[0], m[1], m[2]);
+    float3 y = luisa::make_float3(m[4], m[5], m[6]);
+    float3 z = luisa::make_float3(m[8], m[9], m[10]);
+    float lx = luisa::dot(x, x);
+    float ly = luisa::dot(y, y);
+    float lz = luisa::dot(z, z);
+    float scale = std::max({lx, ly, lz, 1.e-20f});
+    float determinant = luisa::dot(x, luisa::cross(y, z));
+    constexpr float tolerance = 1.e-4f;
+    return determinant > 0.f &&
+        std::abs(lx - ly) <= scale * tolerance &&
+        std::abs(lx - lz) <= scale * tolerance &&
+        std::abs(luisa::dot(x, y)) <= scale * tolerance &&
+        std::abs(luisa::dot(x, z)) <= scale * tolerance &&
+        std::abs(luisa::dot(y, z)) <= scale * tolerance;
+}
+
 static float4 world_sphere(
     const clodBounds &b,
     const float *m,
@@ -622,6 +733,9 @@ static void instance(Scene &s, const Asset &a, const float *m)
         s.transforms.push_back(
             f4(m[i], m[i+4], m[i+8], m[i+12])
         );
+
+    s.transform_cone_valid.push_back(
+        uint(transform_supports_cone_culling(m)));
 
     s.colors.push_back(a.color);
 
@@ -674,6 +788,7 @@ static void instance(Scene &s, const Asset &a, const float *m)
         auto b = world_sphere(c.bounds, m, scale);
 
         s.cluster_bounds.push_back(b);
+        s.cluster_cones.push_back(c.cone);
 
         if (c.refined == INVALID)
         {
@@ -765,6 +880,16 @@ static lcompute::Buffer<T> upload(lcompute::Device &gpu, lcompute::Stream &strea
         stream << buffer.copy_from(v.data())
                      << lcompute::synchronize();
 
+    return buffer;
+}
+
+template<typename T>
+static lcompute::Buffer<T> upload_async(
+    lcompute::Device &gpu, lcompute::Stream &stream,
+    const std::vector<T> &values)
+{
+    auto buffer = gpu.create_buffer<T>(std::max<size_t>(1u, values.size()));
+    if (!values.empty()) stream << buffer.copy_from(values.data());
     return buffer;
 }
 
@@ -928,10 +1053,18 @@ struct Residency {
         offsets[page] = slot;
     }
 
-    void service()
+    void service(
+        const lcompute::Buffer<uint> *debug_counts = nullptr,
+        uint *debug_count_values = nullptr)
     {
-        stream << requests.copy_to(priority.data())
-                     << lcompute::synchronize();
+        if (debug_counts && debug_count_values) {
+            stream << requests.copy_to(priority.data())
+                   << debug_counts->copy_to(debug_count_values)
+                   << lcompute::synchronize();
+        } else {
+            stream << requests.copy_to(priority.data())
+                   << lcompute::synchronize();
+        }
 
         std::vector<uint> pending;
         std::vector<uint> victims;
@@ -1014,6 +1147,7 @@ struct Residency {
 struct Visibility {
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
+    lcompute::Buffer<uint> counts;
 
     lcompute::Buffer<uint4> clusters;
     lcompute::Buffer<uint4> cluster_info;
@@ -1024,9 +1158,11 @@ struct Visibility {
     uint capacity;
 
     Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream,
-               uint pixels, uint shared_capacity = 0u) :
+               uint pixels, uint shared_capacity = 0u,
+               uint shared_instance_capacity = 0u) :
         depth(gpu.create_buffer<uint>(pixels)),
         id(gpu.create_buffer<uint>(pixels)),
+        counts(gpu.create_buffer<uint>(4u)),
         clusters(gpu.create_buffer<uint4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.clusters.size()))),
         cluster_info(gpu.create_buffer<uint4>(std::max<size_t>(1u,
@@ -1034,9 +1170,10 @@ struct Visibility {
         cluster_bounds(gpu.create_buffer<float4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.cluster_bounds.size()))),
         transforms(gpu.create_buffer<float4>(std::max<size_t>(3u,
-            size_t(shared_capacity ? shared_capacity : s.transforms.size() / 3u) * 3u))),
+            size_t(shared_capacity ? shared_instance_capacity :
+                   s.transforms.size() / 3u) * 3u))),
         colors(gpu.create_buffer<float4>(std::max<size_t>(1u,
-            shared_capacity ? shared_capacity : s.colors.size()))),
+            shared_capacity ? shared_instance_capacity : s.colors.size()))),
         capacity(shared_capacity ? shared_capacity :
             narrow(std::max<size_t>(1u, s.clusters.size())))
     {
@@ -1106,63 +1243,424 @@ static lcompute::Float projected_error(
     ) * (float(height) * .5f / up.w);
 }
 
-static lcompute::Float2 project(
-    lcompute::Float3 p,
-    lcompute::Float4 right,
-    lcompute::Float4 up,
-    uint width, uint height)
+static lcompute::Float4 transformed_sphere(
+    lcompute::Float4 sphere,
+    lcompute::Float4 row0,
+    lcompute::Float4 row1,
+    lcompute::Float4 row2,
+    lcompute::Float scale)
 {
     using namespace lcompute;
-
-    return make_float2(
-        (p.x / (p.z*right.w)*.5f+.5f)*float(width),
-        (.5f-p.y / (p.z*up.w)*.5f)*float(height)
-    );
+    Float3 center = sphere.xyz();
+    return make_float4(
+        dot(row0.xyz(), center) + row0.w,
+        dot(row1.xyz(), center) + row1.w,
+        dot(row2.xyz(), center) + row2.w,
+        sphere.w * scale);
 }
 
-static lcompute::Float edge(
-    lcompute::Float2 a,
-    lcompute::Float2 b,
-    lcompute::Float2 p)
-{
-    return (b.x-a.x)*(p.y-a.y) -
-           (b.y-a.y)*(p.x-a.x);
-}
-
-static lcompute::Float3 world_vertex(
-    lcompute::UInt4 v,
-    lcompute::Float4 r0,
-    lcompute::Float4 r1,
-    lcompute::Float4 r2)
+static lcompute::Float3 transformed_axis(
+    lcompute::Float3 axis,
+    lcompute::Float4 row0,
+    lcompute::Float4 row1,
+    lcompute::Float4 row2)
 {
     using namespace lcompute;
-
-    Float4 p = make_float4(
-        as<float>(v.x),
-        as<float>(v.y),
-        as<float>(v.z),
-        1.f
-    );
-
-    return make_float3(
-        dot(p, r0),
-        dot(p, r1),
-        dot(p, r2)
-    );
+    Float3 world_axis = make_float3(
+        dot(row0.xyz(), axis),
+        dot(row1.xyz(), axis),
+        dot(row2.xyz(), axis));
+    return normalize(world_axis);
 }
 
-struct SharedDrawData {
+static lcompute::Bool backface_cone_culled(
+    lcompute::Float4 sphere,
+    lcompute::Float4 cone,
+    lcompute::Float3 eye,
+    lcompute::Float3 axis,
+    lcompute::Bool transform_valid)
+{
+    using namespace lcompute;
+    Float3 to_center = sphere.xyz() - eye;
+    Float distance = length(to_center);
+    Bool useful = cone.w < 1.f;
+    Bool backface = dot(to_center, axis) >=
+        cone.w * distance + sphere.w;
+    return transform_valid & useful & backface & (distance > sphere.w);
+}
+
+struct RasterCameraConstants {
+    float eye[4];
+    float forward[4];
+    float right[4];
+    float up[4];
+    uint32_t width;
+    uint32_t height;
+    uint32_t padding[2];
+};
+
+static std::shared_ptr<lcompute::NativeRasterShader>
+create_hardware_raster_shader(lcompute::Device &gpu)
+{
+    using namespace lcompute;
+    constexpr char vertex_source[] = R"(
+#version 450
+layout(push_constant) uniform Camera {
+    vec4 eye;
+    vec4 forward;
+    vec4 right;
+    vec4 up;
+    uint width;
+    uint height;
+    uvec2 padding;
+} camera;
+layout(set = 0, binding = 0, std430) readonly buffer ClusterList { uint values[]; } cluster_list;
+layout(set = 0, binding = 1, std430) readonly buffer Clusters { uvec4 values[]; } clusters;
+layout(set = 0, binding = 2, std430) readonly buffer ClusterInfo { uvec4 values[]; } cluster_info;
+layout(set = 0, binding = 3, std430) readonly buffer PageTable { uint values[]; } page_table;
+layout(set = 0, binding = 4, std430) readonly buffer PagePool { uvec4 values[]; } page_pool;
+layout(set = 0, binding = 5, std430) readonly buffer Transforms { vec4 values[]; } transforms;
+layout(location = 0) flat out uint visibility_id;
+layout(location = 1) out float camera_z;
+
+void main() {
+    uint triangle = uint(gl_VertexIndex) / 3u;
+    uint corner = uint(gl_VertexIndex) % 3u;
+    uint cluster_id = cluster_list.values[uint(gl_InstanceIndex)];
+    uvec4 cluster = clusters.values[cluster_id];
+    uvec4 info = cluster_info.values[cluster_id];
+    if (triangle >= info.x) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        camera_z = 0.0;
+        visibility_id = 0xffffffffu;
+        return;
+    }
+    uint page_slot = page_table.values[cluster.x];
+    if (page_slot == 0xffffffffu) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        camera_z = 0.0;
+        visibility_id = 0xffffffffu;
+        return;
+    }
+    uint base = (page_slot + cluster.y) * 256u;
+    uint packed = page_pool.values[base + triangle].w;
+    uint vertex_index = (packed >> (corner * 8u)) & 255u;
+    vec3 local_position = uintBitsToFloat(page_pool.values[base + vertex_index].xyz);
+    vec4 r0 = transforms.values[info.y * 3u + 0u];
+    vec4 r1 = transforms.values[info.y * 3u + 1u];
+    vec4 r2 = transforms.values[info.y * 3u + 2u];
+    vec3 world_position = vec3(
+        dot(r0.xyz, local_position) + r0.w,
+        dot(r1.xyz, local_position) + r1.w,
+        dot(r2.xyz, local_position) + r2.w);
+    vec3 delta = world_position - camera.eye.xyz;
+    vec3 view_position = vec3(
+        dot(delta, camera.right.xyz),
+        dot(delta, camera.up.xyz),
+        dot(delta, camera.forward.xyz));
+    float z = view_position.z;
+    camera_z = z;
+    visibility_id = cluster_id * 128u + triangle;
+    gl_Position = vec4(
+        view_position.x / camera.right.w,
+        -view_position.y / camera.up.w,
+        z - camera.eye.w,
+        z);
+}
+)";
+    constexpr char pixel_source[] = R"(
+#version 450
+layout(push_constant) uniform Camera {
+    vec4 eye;
+    vec4 forward;
+    vec4 right;
+    vec4 up;
+    uint width;
+    uint height;
+    uvec2 padding;
+} camera;
+layout(set = 0, binding = 6, std430) buffer OutputDepth { uint values[]; } output_depth;
+layout(set = 0, binding = 7, std430) buffer OutputId { uint values[]; } output_id;
+layout(location = 0) flat in uint visibility_id;
+layout(location = 1) in float camera_z;
+layout(early_fragment_tests) in;
+
+void main() {
+    uvec2 pixel_xy = uvec2(gl_FragCoord.xy);
+    uint pixel = pixel_xy.y * camera.width + pixel_xy.x;
+    output_depth.values[pixel] = floatBitsToUint(camera_z);
+    output_id.values[pixel] = visibility_id;
+}
+)";
+
+    auto ext = gpu.extension<NativeShaderExt>();
+    if (!ext)
+        throw std::runtime_error(
+            "The selected LuisaCompute backend has no native graphics shader extension");
+
+    NativeRasterShaderCompileInfo info;
+    info.vertex.language = NativeShaderLanguage::GLSL;
+    info.vertex.source = vertex_source;
+    info.vertex.entry_point = "main";
+    info.vertex.push_constant_size = sizeof(RasterCameraConstants);
+    info.pixel.language = NativeShaderLanguage::GLSL;
+    info.pixel.source = pixel_source;
+    info.pixel.entry_point = "main";
+    info.pixel.push_constant_size = sizeof(RasterCameraConstants);
+
+    auto compiled = ext->compile_raster(info);
+    if (!compiled.ok())
+        throw std::runtime_error(std::string(
+            "Nanite hardware raster shader compilation failed: ") +
+            compiled.error.c_str());
+
+    auto metadata = ext->load_raster(compiled);
+    if (!metadata.valid())
+        throw std::runtime_error(
+            "Nanite hardware raster shader could not be loaded");
+    return std::make_shared<NativeRasterShader>(*ext, std::move(metadata));
+}
+
+#if NANITE_DEBUG_TIMING
+struct IndexedBenchmarkInstance {
+    uint mesh;
+    uint instance;
+};
+
+struct IndexedBenchmarkResources {
+    std::shared_ptr<lcompute::NativeRasterShader> shader;
+    std::vector<lcompute::Buffer<float4>> positions;
+    std::vector<lcompute::Buffer<uint>> indices;
+    std::vector<IndexedBenchmarkInstance> instances;
+    lcompute::Buffer<float4> transforms;
+    lcompute::Buffer<uint> depth;
+    lcompute::Buffer<uint> id;
+    lcompute::DepthBuffer depth_attachment;
+    lcompute::MeshFormat mesh_format;
+};
+
+static std::shared_ptr<lcompute::NativeRasterShader>
+create_indexed_benchmark_shader(lcompute::Device &gpu)
+{
+    using namespace lcompute;
+    constexpr char vertex_source[] = R"(
+#version 450
+layout(push_constant) uniform Camera {
+    vec4 eye;
+    vec4 forward;
+    vec4 right;
+    vec4 up;
+    uint width;
+    uint height;
+    uvec2 padding;
+} camera;
+layout(set = 0, binding = 0, std430) readonly buffer Transforms { vec4 values[]; } transforms;
+layout(location = 0) in vec4 local_position;
+layout(location = 1) out float camera_z;
+
+void main() {
+    uint instance_id = uint(gl_InstanceIndex);
+    vec4 r0 = transforms.values[instance_id * 3u + 0u];
+    vec4 r1 = transforms.values[instance_id * 3u + 1u];
+    vec4 r2 = transforms.values[instance_id * 3u + 2u];
+    vec3 world_position = vec3(
+        dot(r0.xyz, local_position.xyz) + r0.w,
+        dot(r1.xyz, local_position.xyz) + r1.w,
+        dot(r2.xyz, local_position.xyz) + r2.w);
+    vec3 delta = world_position - camera.eye.xyz;
+    vec3 view_position = vec3(
+        dot(delta, camera.right.xyz),
+        dot(delta, camera.up.xyz),
+        dot(delta, camera.forward.xyz));
+    camera_z = view_position.z;
+    gl_Position = vec4(
+        view_position.x / camera.right.w,
+        -view_position.y / camera.up.w,
+        view_position.z - camera.eye.w,
+        view_position.z);
+}
+)";
+    constexpr char pixel_source[] = R"(
+#version 450
+layout(push_constant) uniform Camera {
+    vec4 eye;
+    vec4 forward;
+    vec4 right;
+    vec4 up;
+    uint width;
+    uint height;
+    uvec2 padding;
+} camera;
+layout(set = 0, binding = 1, std430) buffer OutputDepth { uint values[]; } output_depth;
+layout(set = 0, binding = 2, std430) buffer OutputId { uint values[]; } output_id;
+layout(location = 0) flat in uint primitive_id;
+layout(location = 1) in float camera_z;
+layout(early_fragment_tests) in;
+
+void main() {
+    uvec2 pixel_xy = uvec2(gl_FragCoord.xy);
+    uint pixel = pixel_xy.y * camera.width + pixel_xy.x;
+    output_depth.values[pixel] = floatBitsToUint(camera_z);
+    output_id.values[pixel] = uint(gl_PrimitiveID);
+}
+)";
+
+    auto ext = gpu.extension<NativeShaderExt>();
+    if (!ext)
+        throw std::runtime_error(
+            "The selected backend has no native graphics shader extension");
+
+    NativeRasterShaderCompileInfo info;
+    info.vertex.language = NativeShaderLanguage::GLSL;
+    info.vertex.source = vertex_source;
+    info.vertex.entry_point = "main";
+    info.vertex.push_constant_size = sizeof(RasterCameraConstants);
+    info.pixel.language = NativeShaderLanguage::GLSL;
+    info.pixel.source = pixel_source;
+    info.pixel.entry_point = "main";
+    info.pixel.push_constant_size = sizeof(RasterCameraConstants);
+    auto compiled = ext->compile_raster(info);
+    if (!compiled.ok())
+        throw std::runtime_error(std::string(
+            "Conventional indexed benchmark shader compilation failed: ") +
+            compiled.error.c_str());
+    auto metadata = ext->load_raster(compiled);
+    if (!metadata.valid())
+        throw std::runtime_error(
+            "Conventional indexed benchmark shader could not be loaded");
+    return std::make_shared<NativeRasterShader>(*ext, std::move(metadata));
+}
+#endif
+
+struct SharedGpuData {
+    std::vector<uint4> mesh_info;
+    std::vector<uint4> instances;
+    std::vector<uint4> groups;
+    std::vector<float4> group_bounds;
+    std::vector<float> group_errors;
+    std::vector<uint> parents;
     std::vector<uint4> clusters;
     std::vector<uint4> cluster_info;
     std::vector<float4> cluster_bounds;
+    std::vector<float4> cluster_cones;
     std::vector<float4> transforms;
     std::vector<float4> colors;
-    std::vector<uint> large;
-    std::vector<uint> small;
-    std::vector<uint> page_requests;
-    std::vector<uint> selected_clusters;
-    std::vector<std::pair<float, uint>> chunk_order;
+    std::vector<float> instance_scales;
+    std::vector<float4> chunk_bounds;
+    std::vector<uint> group_order;
+    std::vector<uint2> mesh_group_ranges;
+    uint active_count{};
+    uint instance_count{};
+    uint chunk_count{};
+    uint max_levels{};
+    uint max_groups_per_depth{};
+    uint max_clusters_per_mesh{};
 };
+
+static void unpack_transform(const ChunkInstance &instance, float m[16]);
+
+static SharedGpuData build_shared_gpu_data(const Scene &scene)
+{
+    SharedGpuData data;
+    uint max_levels = 0u;
+
+    for (uint mesh = 0u; mesh < scene.assets.size(); ++mesh) {
+        const auto &asset = scene.assets[mesh];
+        uint group_base = narrow(data.groups.size());
+        uint cluster_base = narrow(data.clusters.size());
+        max_levels = std::max(max_levels, narrow(asset.group_levels.size()));
+
+        for (uint local = 0u; local < asset.groups.size(); ++local) {
+            const auto &group = asset.groups[local];
+            uint parent_offset = narrow(data.parents.size());
+            for (uint parent : asset.parents[local])
+                data.parents.push_back(group_base + parent);
+            data.groups.push_back(u4(
+                asset.page_base + local, parent_offset,
+                narrow(asset.parents[local].size()), uint(group.depth)));
+            data.group_bounds.push_back(f4(
+                group.simplified.center[0], group.simplified.center[1],
+                group.simplified.center[2], group.simplified.radius));
+            data.group_errors.push_back(group.simplified.error);
+        }
+
+        for (const auto &cluster : asset.clusters) {
+            uint group = group_base + cluster.page;
+            uint refined = cluster.refined == INVALID ? INVALID :
+                group_base + cluster.refined;
+            data.clusters.push_back(u4(
+                asset.page_base + cluster.page, cluster.local,
+                group, refined));
+            data.cluster_info.push_back(u4(
+                cluster.triangles, asset.material,
+                uint(asset.groups[cluster.page].depth), 0u));
+            data.cluster_bounds.push_back(f4(
+                cluster.bounds.center[0], cluster.bounds.center[1],
+                cluster.bounds.center[2], cluster.bounds.radius));
+            data.cluster_cones.push_back(cluster.cone);
+        }
+        data.mesh_info.push_back(u4(
+            group_base, narrow(asset.groups.size()),
+            cluster_base, narrow(asset.clusters.size())));
+
+        data.max_clusters_per_mesh = std::max(
+            data.max_clusters_per_mesh, narrow(asset.clusters.size()));
+    }
+
+    data.max_levels = max_levels;
+    for (const auto &asset : scene.assets) {
+        for (uint depth = 0u; depth < max_levels; ++depth) {
+            uint begin = narrow(data.group_order.size());
+            if (depth < asset.group_levels.size()) {
+                for (uint local_group : asset.group_levels[depth])
+                    data.group_order.push_back(local_group);
+            }
+            uint count = narrow(data.group_order.size()) - begin;
+            data.mesh_group_ranges.push_back(u2(begin, count));
+            data.max_groups_per_depth = std::max(
+                data.max_groups_per_depth, count);
+        }
+    }
+
+    for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
+        const auto &chunk = scene.chunks[chunk_id];
+        float4 bounds = f4(0.f, 0.f, 0.f, 0.f);
+        if (chunk.has_bounds) {
+            float3 center = (chunk.lo + chunk.hi) * .5f;
+            float3 extent = (chunk.hi - chunk.lo) * .5f;
+            bounds = f4(center.x, center.y, center.z,
+                std::sqrt(extent.x * extent.x + extent.y * extent.y +
+                          extent.z * extent.z));
+        }
+        data.chunk_bounds.push_back(bounds);
+        ++data.chunk_count;
+    }
+
+    for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
+        const auto &chunk = scene.chunks[chunk_id];
+        for (const auto &instance : chunk.instances) {
+            const auto &asset = scene.assets[instance.mesh];
+            uint active_base = data.active_count;
+            if (asset.groups.size() > INVALID - data.active_count)
+                throw std::runtime_error("Shared active-group count overflow");
+            data.active_count += narrow(asset.groups.size());
+
+            float transform[16];
+            unpack_transform(instance, transform);
+            data.instances.push_back(u4(
+                instance.mesh, active_base,
+                uint(transform_supports_cone_culling(transform)), chunk_id));
+            data.instance_scales.push_back(transform_scale(transform));
+            for (uint row = 0u; row < 3u; ++row)
+                data.transforms.push_back(f4(
+                    transform[row], transform[row + 4u],
+                    transform[row + 8u], transform[row + 12u]));
+            data.colors.push_back(asset.color);
+            ++data.instance_count;
+        }
+    }
+    return data;
+}
 
 static void require(bool condition, const char *message);
 
@@ -1178,234 +1676,84 @@ static void unpack_transform(const ChunkInstance &instance, float m[16])
     m[15] = 1.f;
 }
 
-static bool sphere_in_camera(
-    const nanite_camera &camera, float4 sphere,
-    uint width, uint height)
-{
-    float dx = sphere.x - camera.position[0];
-    float dy = sphere.y - camera.position[1];
-    float dz = sphere.z - camera.position[2];
-    float x = dx * camera.right[0] + dy * camera.right[1] + dz * camera.right[2];
-    float y = dx * camera.up[0] + dy * camera.up[1] + dz * camera.up[2];
-    float z = dx * camera.forward[0] + dy * camera.forward[1] + dz * camera.forward[2];
-    float tan_y = camera.tan_half_fov_y;
-    float tan_x = tan_y * float(width) / float(height);
-    float radius = sphere.w;
-
-    return z + radius >= camera.near_plane &&
-        std::abs(x) <= z * tan_x + radius * std::sqrt(1.f + tan_x * tan_x) &&
-        std::abs(y) <= z * tan_y + radius * std::sqrt(1.f + tan_y * tan_y);
-}
-
-static float projected_error_cpu(
-    float4 sphere, float error, const nanite_camera &camera, uint height)
-{
-    float dx = sphere.x - camera.position[0];
-    float dy = sphere.y - camera.position[1];
-    float dz = sphere.z - camera.position[2];
-    float distance = std::sqrt(dx * dx + dy * dy + dz * dz) - sphere.w;
-    return std::min(error / std::max(distance, camera.near_plane), 1.e30f) *
-           (float(height) * .5f / camera.tan_half_fov_y);
-}
-
-static float projected_radius_cpu(
-    float4 sphere, const nanite_camera &camera, uint height)
-{
-    float dx = sphere.x - camera.position[0];
-    float dy = sphere.y - camera.position[1];
-    float dz = sphere.z - camera.position[2];
-    float z = dx * camera.forward[0] + dy * camera.forward[1] +
-              dz * camera.forward[2];
-    return sphere.w / std::max(z - sphere.w, camera.near_plane) *
-           (float(height) * .5f / camera.tan_half_fov_y);
-}
-
-static void select_shared_clusters(
-    SharedDrawData &draw, std::vector<uint8_t> &active,
-    const Scene &scene, const Residency &pages, const nanite_camera &camera,
-    const nanite_config &config, float streaming_radius, uint capacity)
-{
-    draw.clusters.clear();
-    draw.cluster_info.clear();
-    draw.cluster_bounds.clear();
-    draw.transforms.clear();
-    draw.colors.clear();
-    draw.large.clear();
-    draw.small.clear();
-    draw.selected_clusters.clear();
-    draw.chunk_order.clear();
-    draw.page_requests.assign(scene.pages.size(), 0u);
-    active.clear();
-
-    for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id)
-    {
-        const auto &chunk = scene.chunks[chunk_id];
-        if (!chunk.has_bounds) continue;
-
-        float3 center = (chunk.lo + chunk.hi) * .5f;
-        float3 extent = (chunk.hi - chunk.lo) * .5f;
-        float4 chunk_sphere = f4(
-            center.x, center.y, center.z,
-            std::sqrt(extent.x * extent.x +
-                      extent.y * extent.y +
-                      extent.z * extent.z)
-        );
-
-        if (!sphere_in_camera(camera, chunk_sphere, config.width, config.height))
-            continue;
-
-        float dx = center.x - camera.position[0];
-        float dy = center.y - camera.position[1];
-        float dz = center.z - camera.position[2];
-        float distance_squared = dx * dx + dy * dy + dz * dz;
-        if (streaming_radius > 0.f) {
-            float reach = streaming_radius + chunk_sphere.w;
-            if (distance_squared > reach * reach)
-                continue;
-        }
-        draw.chunk_order.emplace_back(distance_squared, chunk_id);
-    }
-
-    std::sort(draw.chunk_order.begin(), draw.chunk_order.end(),
-        [](const auto &a, const auto &b) {
-            return a.first == b.first ? a.second < b.second : a.first < b.first;
-        });
-
-    for (const auto &[chunk_distance, chunk_id] : draw.chunk_order)
-    {
-        if (draw.clusters.size() == capacity) break;
-        (void)chunk_distance;
-        const auto &chunk = scene.chunks[chunk_id];
-        for (const auto &instance : chunk.instances)
-        {
-            if (draw.clusters.size() == capacity) break;
-            if (!sphere_in_camera(camera, instance.bounds,
-                                  config.width, config.height))
-                continue;
-
-            if (streaming_radius > 0.f) {
-                float dx = instance.bounds.x - camera.position[0];
-                float dy = instance.bounds.y - camera.position[1];
-                float dz = instance.bounds.z - camera.position[2];
-                float reach = streaming_radius + instance.bounds.w;
-                if (dx * dx + dy * dy + dz * dz > reach * reach)
-                    continue;
-            }
-
-            const auto &asset = scene.assets[instance.mesh];
-            float transform[16];
-            unpack_transform(instance, transform);
-            float scale = transform_scale(transform);
-            if (!std::isfinite(scale) || scale <= 0.f) continue;
-
-            active.assign(asset.groups.size(), 0u);
-            for (auto level = asset.group_levels.rbegin();
-                 level != asset.group_levels.rend(); ++level)
-            {
-                for (uint group_id : *level)
-                {
-                    const auto &group = asset.groups[group_id];
-                    float4 bounds = world_sphere(group.simplified, transform, scale);
-                    bool visible = sphere_in_camera(
-                        camera, bounds, config.width, config.height);
-                    float error = world_error(group.simplified.error, scale);
-                    float projected_error = projected_error_cpu(
-                        bounds, error, camera, config.height);
-                    bool want = group.depth == 0u ||
-                        projected_error > config.lod_pixels;
-
-                    for (uint parent : asset.parents[group_id])
-                        if (!active[parent]) {
-                            want = false;
-                            break;
-                        }
-
-                    uint page = asset.page_base + group_id;
-                    bool resident = page < pages.offsets.size() &&
-                        pages.offsets[page] != INVALID;
-                    active[group_id] = uint8_t(want && resident);
-
-                    if (want && visible) {
-                        uint priority = bits(std::max(projected_error, 1.f));
-                        draw.page_requests[page] = std::max(
-                            draw.page_requests[page], priority);
-                    }
-                }
-            }
-
-            size_t remaining = capacity - draw.clusters.size();
-            draw.selected_clusters.clear();
-            bool exceeds_capacity = false;
-            for (uint cluster_id = 0u; cluster_id < asset.clusters.size(); ++cluster_id)
-            {
-                const auto &cluster = asset.clusters[cluster_id];
-                if (!active[cluster.page]) continue;
-                if (cluster.refined != INVALID && active[cluster.refined])
-                    continue;
-
-                float4 bounds = world_sphere(cluster.bounds, transform, scale);
-                if (!sphere_in_camera(camera, bounds, config.width, config.height))
-                    continue;
-
-                draw.selected_clusters.push_back(cluster_id);
-                if (draw.selected_clusters.size() > remaining) {
-                    exceeds_capacity = true;
-                    break;
-                }
-            }
-
-            if (exceeds_capacity) continue;
-
-            uint transform_id = INVALID;
-            for (uint cluster_id : draw.selected_clusters)
-            {
-                const auto &cluster = asset.clusters[cluster_id];
-                float4 bounds = world_sphere(cluster.bounds, transform, scale);
-
-                if (transform_id == INVALID) {
-                    transform_id = narrow(draw.colors.size());
-                    for (int row = 0; row < 3; ++row)
-                        draw.transforms.push_back(f4(
-                            instance.transform[row * 4 + 0],
-                            instance.transform[row * 4 + 1],
-                            instance.transform[row * 4 + 2],
-                            instance.transform[row * 4 + 3]
-                        ));
-                    draw.colors.push_back(asset.color);
-                }
-
-                uint candidate = narrow(draw.clusters.size());
-                draw.clusters.push_back(u4(
-                    asset.page_base + cluster.page,
-                    cluster.local,
-                    INVALID,
-                    INVALID
-                ));
-                draw.cluster_info.push_back(u4(
-                    cluster.triangles,
-                    transform_id,
-                    uint(asset.groups[cluster.page].depth),
-                    asset.material
-                ));
-                draw.cluster_bounds.push_back(bounds);
-
-                if (projected_radius_cpu(bounds, camera, config.height) >= 24.f)
-                    draw.large.push_back(candidate);
-                else
-                    draw.small.push_back(candidate);
-            }
-
-            if (draw.clusters.size() == capacity)
-                break;
-        }
-    }
-}
-
 static bool has_shared_instances(const Scene &scene)
 {
     for (const auto &chunk : scene.chunks)
         if (!chunk.instances.empty()) return true;
     return false;
+}
+
+#if NANITE_DEBUG_TIMING
+static std::shared_ptr<IndexedBenchmarkResources> create_indexed_benchmark(
+    lcompute::Device &gpu, lcompute::Stream &stream,
+    const Scene &scene, const SharedGpuData &shared_data, bool shared,
+    uint width, uint height)
+{
+    using namespace lcompute;
+    auto resources = std::make_shared<IndexedBenchmarkResources>();
+    resources->shader = create_indexed_benchmark_shader(gpu);
+    resources->depth = gpu.create_buffer<uint>(size_t(width) * height);
+    resources->id = gpu.create_buffer<uint>(size_t(width) * height);
+    resources->depth_attachment = gpu.create_depth_buffer(
+        DepthFormat::D32, make_uint2(width, height));
+    const VertexAttribute attributes[] = {
+        {VertexAttributeType::Position, PixelFormat::RGBA32F}};
+    resources->mesh_format.emplace_vertex_stream(attributes);
+
+    const auto &source_transforms = shared ? shared_data.transforms : scene.transforms;
+    resources->transforms = gpu.create_buffer<float4>(
+        std::max<size_t>(3u, source_transforms.size()));
+    if (!source_transforms.empty())
+        stream << resources->transforms.copy_from(source_transforms.data());
+
+    if (shared) {
+        resources->instances.reserve(shared_data.instances.size());
+        for (uint instance = 0u; instance < shared_data.instances.size(); ++instance)
+            resources->instances.push_back({shared_data.instances[instance].x, instance});
+    } else {
+        resources->instances.reserve(scene.benchmark_instances.size());
+        for (auto instance : scene.benchmark_instances)
+            resources->instances.push_back({instance.mesh, instance.instance});
+    }
+    if (resources->instances.empty())
+        throw std::runtime_error("Indexed benchmark has no source mesh instances");
+
+    std::vector<uint8_t> referenced(scene.assets.size(), 0u);
+    for (auto instance : resources->instances) {
+        if (instance.mesh >= scene.assets.size())
+            throw std::runtime_error("Indexed benchmark references an invalid mesh");
+        referenced[instance.mesh] = 1u;
+    }
+
+    resources->positions.resize(scene.assets.size());
+    resources->indices.resize(scene.assets.size());
+    for (uint mesh = 0u; mesh < scene.assets.size(); ++mesh) {
+        if (!referenced[mesh]) continue;
+        const auto &asset = scene.assets[mesh];
+        if (asset.benchmark_positions.empty() || asset.benchmark_indices.empty())
+            throw std::runtime_error(
+                "Indexed benchmark source geometry was not retained; set "
+                "NANITE_DEBUG_INDEXED_BENCHMARK=1 before loading the scene");
+        auto &positions = resources->positions[mesh];
+        positions = gpu.create_buffer<float4>(asset.benchmark_positions.size());
+        stream << positions.copy_from(asset.benchmark_positions.data());
+        auto &indices = resources->indices[mesh];
+        indices = gpu.create_buffer<uint>(asset.benchmark_indices.size());
+        stream << indices.copy_from(asset.benchmark_indices.data());
+    }
+    return resources;
+}
+#endif
+
+static uint shared_instance_count(const Scene &scene)
+{
+    size_t count = 0u;
+    for (const auto &chunk : scene.chunks) {
+        if (chunk.instances.size() > std::numeric_limits<size_t>::max() - count)
+            throw std::runtime_error("Shared instance count overflow");
+        count += chunk.instances.size();
+    }
+    return narrow(count);
 }
 
 static size_t required_root_pool_mib(const Scene &scene)
@@ -1523,12 +1871,15 @@ static auto setup(
     lcompute::Stream &stream,
     const nanite_config &config,
     Residency &pages,
-    Visibility &vis)
+    Visibility &vis
+#if NANITE_DEBUG_TIMING
+    , nanite_debug_timings *timings
+#endif
+)
 {
     using namespace lcompute;
 
     const uint width = config.width, height = config.height;
-    const nanite_config config_value = config;
     const uint pixels = width * height;
 
     uint nc = narrow(scene.clusters.size());
@@ -1536,11 +1887,123 @@ static auto setup(
     uint nn = narrow(scene.nodes.size());
     uint np = narrow(scene.pages.size());
     const bool shared = has_shared_instances(scene);
+    SharedGpuData shared_cpu;
+    if (shared) shared_cpu = build_shared_gpu_data(scene);
+    const uint shared_instance_count_value = shared_cpu.instance_count;
+    const uint shared_chunk_count = shared_cpu.chunk_count;
+    const uint shared_max_levels = shared_cpu.max_levels;
+    const uint shared_group_width = shared_cpu.max_groups_per_depth;
+    const uint shared_cluster_width = shared_cpu.max_clusters_per_mesh;
+    auto shared_work_size = [](uint a, uint b) {
+        uint64_t count = uint64_t(a) * uint64_t(b);
+        if (count > 64ull * 65535ull)
+            throw std::runtime_error("Dispatch capacity exceeded");
+        return static_cast<uint>(count);
+    };
+    const uint shared_group_work = shared_work_size(
+        shared_group_width, shared_instance_count_value);
+    const uint shared_cluster_work = shared_work_size(
+        shared_cluster_width, shared_instance_count_value);
 
-    if (nc > 64u * 65535u)
+    auto raster_shader = create_hardware_raster_shader(gpu);
+    auto depth_attachment = gpu.create_depth_buffer(
+        DepthFormat::D32, make_uint2(width, height));
+    RasterState raster_state{
+        .cull_mode = CullMode::None,
+        .depth_state = DepthState{true, Comparison::Less, true}};
+    MeshFormat mesh_format;
+
+#if NANITE_DEBUG_TIMING
+    std::shared_ptr<IndexedBenchmarkResources> indexed_benchmark;
+    uint64_t indexed_benchmark_clear_handle = 0u;
+    std::function<void(CommandList &, const nanite_camera &)> append_indexed_benchmark;
+    if (indexed_benchmark_requested()) {
+        indexed_benchmark = create_indexed_benchmark(
+            gpu, stream, scene, shared_cpu, shared, width, height);
+        auto benchmark_depth = indexed_benchmark->depth;
+        auto benchmark_id = indexed_benchmark->id;
+        auto benchmark_clear = gpu.compile<1>([=] {
+            UInt i = dispatch_id().x;
+            if_(i < pixels, [&] {
+                benchmark_depth->write(i, FAR_DEPTH);
+                benchmark_id->write(i, INVALID);
+            });
+        });
+        indexed_benchmark_clear_handle = benchmark_clear.handle();
+        append_indexed_benchmark = [
+            indexed_benchmark, benchmark_clear, raster_state,
+            width, height, pixels](CommandList &commands,
+                                   const nanite_camera &camera) mutable {
+            commands << indexed_benchmark->depth_attachment.clear(1.f);
+            commands << benchmark_clear().dispatch(pixels);
+
+            RasterCameraConstants constants{};
+            std::copy_n(camera.position, 3u, constants.eye);
+            constants.eye[3] = camera.near_plane;
+            std::copy_n(camera.forward, 3u, constants.forward);
+            std::copy_n(camera.right, 3u, constants.right);
+            constants.right[3] = camera.tan_half_fov_y *
+                float(width) / float(height);
+            std::copy_n(camera.up, 3u, constants.up);
+            constants.up[3] = camera.tan_half_fov_y;
+            constants.width = width;
+            constants.height = height;
+
+            auto launcher = indexed_benchmark->shader->launcher();
+            auto bindings = indexed_benchmark->shader->bindings();
+            for (uint i = 0u; i < bindings.size(); ++i) {
+                const auto &binding = bindings[i];
+                if (binding.kind == NativeShaderResourceKind::StructuredBuffer) {
+                    if (binding.register_index != 0u)
+                        throw std::runtime_error(
+                            "Unexpected conventional benchmark SRV binding");
+                    launcher.add_buffer_by_index(
+                        i, indexed_benchmark->transforms.view(), Usage::READ);
+                } else if (binding.kind == NativeShaderResourceKind::RWStructuredBuffer) {
+                    switch (binding.register_index) {
+                        case 1u:
+                            launcher.add_buffer_by_index(
+                                i, indexed_benchmark->depth.view(), Usage::READ_WRITE);
+                            break;
+                        case 2u:
+                            launcher.add_buffer_by_index(
+                                i, indexed_benchmark->id.view(), Usage::READ_WRITE);
+                            break;
+                        default:
+                            throw std::runtime_error(
+                                "Unexpected conventional benchmark UAV binding");
+                    }
+                } else {
+                    throw std::runtime_error(
+                        "Unexpected conventional benchmark shader resource type");
+                }
+            }
+            launcher.add_uniform(constants);
+
+            luisa::vector<RasterMesh> scene;
+            scene.reserve(indexed_benchmark->instances.size());
+            for (const auto &instance : indexed_benchmark->instances) {
+                VertexBufferView position_view{
+                    indexed_benchmark->positions[instance.mesh].view()};
+                scene.emplace_back(
+                    luisa::span<VertexBufferView const>{&position_view, 1u},
+                    indexed_benchmark->indices[instance.mesh].view(),
+                    1u, 0u, 0, instance.instance);
+            }
+            commands << std::move(launcher).draw(
+                std::move(scene), indexed_benchmark->mesh_format,
+                Viewport{0u, 0u, width, height}, raster_state,
+                &indexed_benchmark->depth_attachment);
+        };
+    }
+#endif
+
+    if (!shared && nc > 64u * 65535u)
         throw std::runtime_error("Dispatch capacity exceeded");
 
     auto cluster_bounds = vis.cluster_bounds;
+    auto cluster_cones = upload(gpu, stream, scene.cluster_cones);
+    auto transform_cone_valid = upload(gpu, stream, scene.transform_cone_valid);
 
     auto groups = upload(gpu, stream, scene.groups);
     auto group_bounds = upload(gpu, stream, scene.group_bounds);
@@ -1564,14 +2027,47 @@ static auto setup(
     auto node_visible = gpu.create_buffer<uint>(std::max(1u, nn));
     auto group_visible = gpu.create_buffer<uint>(std::max(1u, ng));
     auto active = gpu.create_buffer<uint>(std::max(1u, ng));
+    auto shared_mesh_info = upload_async(gpu, stream, shared_cpu.mesh_info);
+    auto shared_instances = upload_async(gpu, stream, shared_cpu.instances);
+    auto shared_groups = upload_async(gpu, stream, shared_cpu.groups);
+    auto shared_group_bounds = upload_async(gpu, stream, shared_cpu.group_bounds);
+    auto shared_group_errors = upload_async(gpu, stream, shared_cpu.group_errors);
+    auto shared_parents = upload_async(gpu, stream, shared_cpu.parents);
+    auto shared_clusters = upload_async(gpu, stream, shared_cpu.clusters);
+    auto shared_cluster_info = upload_async(gpu, stream, shared_cpu.cluster_info);
+    auto shared_cluster_bounds = upload_async(gpu, stream, shared_cpu.cluster_bounds);
+    auto shared_cluster_cones = upload_async(gpu, stream, shared_cpu.cluster_cones);
+    auto shared_instance_scales = upload_async(gpu, stream, shared_cpu.instance_scales);
+    auto shared_chunk_bounds = upload_async(gpu, stream, shared_cpu.chunk_bounds);
+    auto shared_group_order = upload_async(gpu, stream, shared_cpu.group_order);
+    auto shared_mesh_group_ranges = upload_async(
+        gpu, stream, shared_cpu.mesh_group_ranges);
 
-    auto large = gpu.create_buffer<uint>(vis.capacity);
-    auto small = gpu.create_buffer<uint>(vis.capacity);
+    if (shared) {
+        if (!shared_cpu.transforms.empty())
+            stream << vis.transforms.view(0u, shared_cpu.transforms.size())
+                .copy_from(shared_cpu.transforms.data());
+        if (!shared_cpu.colors.empty())
+            stream << vis.colors.view(0u, shared_cpu.colors.size())
+                .copy_from(shared_cpu.colors.data());
+    }
+    stream << synchronize();
+
+    auto shared_active = gpu.create_buffer<uint>(
+        std::max(1u, shared_cpu.active_count));
+    auto shared_group_visible = gpu.create_buffer<uint>(
+        std::max(1u, shared_cpu.active_count));
+    auto shared_chunk_visible = gpu.create_buffer<uint>(
+        std::max(1u, shared_chunk_count));
+
+    auto selected = gpu.create_buffer<uint>(vis.capacity);
     auto visible = gpu.create_buffer<uint>(vis.capacity);
+    auto recovery = gpu.create_buffer<uint>(vis.capacity);
+    auto visible_flags = gpu.create_buffer<uint>(vis.capacity);
 
-    auto counts = gpu.create_buffer<uint>(3);
-
-    auto indirect = gpu.create_indirect_dispatch_buffer(3);
+    auto counts = vis.counts;
+    auto raster_draw_args = gpu.create_buffer<uint>(8);
+    auto indirect = gpu.create_indirect_dispatch_buffer(1u);
 
     std::vector<uint4> mip_cpu;
 
@@ -1598,7 +2094,8 @@ static auto setup(
     uint mip_count = narrow(mip_cpu.size());
 
     auto mip_info = upload(gpu, stream, mip_cpu);
-    auto hzb = gpu.create_buffer<uint>(offset);
+    auto hzb_previous = gpu.create_buffer<uint>(offset);
+    auto hzb_current = gpu.create_buffer<uint>(offset);
 
     auto clear = gpu.compile<1>([&]() {
         UInt i = dispatch_id().x;
@@ -1612,9 +2109,26 @@ static auto setup(
             pages.requests->write(i, 0u);
         });
 
-        if_(i < 3u, [&] {
+        if_(i < 4u, [&] {
             counts->write(i, 0u);
         });
+    });
+
+    auto cull_shared_chunks = gpu.compile<1>([&](
+        Float4 eye, Float4 fwd, Float4 right, Float4 up,
+        Float streaming_radius)
+    {
+        UInt id = dispatch_id().x;
+        if_(id >= uint(shared_cpu.chunk_bounds.size()), [&] { return_(); });
+        Float4 bounds = shared_chunk_bounds->read(id);
+        Bool visible = in_frustum(bounds, eye, fwd, right, up);
+        if_(streaming_radius > 0.f, [&] {
+            Float distance = length(bounds.xyz() - eye.xyz());
+            if_(distance > streaming_radius + bounds.w, [&] {
+                visible = false;
+            });
+        });
+        shared_chunk_visible->write(id, cast<uint>(visible));
     });
 
     auto traverse = gpu.compile<1>([&](
@@ -1683,384 +2197,377 @@ static auto setup(
         });
     });
 
+    auto select_shared_groups = gpu.compile<1>([&](
+        UInt depth, Float4 eye, Float4 fwd, Float4 right, Float4 up,
+        Float lod_pixels)
+    {
+        UInt width = max(1u, uint(shared_cpu.max_groups_per_depth));
+        UInt work = dispatch_id().x;
+        UInt instance_id = work / width;
+        UInt item = work % width;
+        if_(instance_id >= uint(shared_cpu.instance_count), [&] { return_(); });
+
+        UInt4 instance = shared_instances->read(instance_id);
+        UInt4 mesh = shared_mesh_info->read(instance.x);
+        UInt2 range = shared_mesh_group_ranges->read(
+            instance.x * uint(shared_cpu.max_levels) + depth);
+        if_(item >= range.y, [&] { return_(); });
+
+        UInt local_group = shared_group_order->read(range.x + item);
+        UInt group_id = mesh.x + local_group;
+        UInt4 group = shared_groups->read(group_id);
+        Float4 row0 = vis.transforms->read(instance_id * 3u + 0u);
+        Float4 row1 = vis.transforms->read(instance_id * 3u + 1u);
+        Float4 row2 = vis.transforms->read(instance_id * 3u + 2u);
+        Float scale = shared_instance_scales->read(instance_id);
+        Float4 bounds = transformed_sphere(
+            shared_group_bounds->read(group_id), row0, row1, row2, scale);
+        Bool in_chunk = shared_chunk_visible->read(instance.w) != 0u;
+        Bool visible_group = in_chunk & in_frustum(bounds, eye, fwd, right, up);
+        Float error = projected_error(
+            bounds, shared_group_errors->read(group_id) * scale,
+            eye, up, height);
+
+        Bool want = (group.w == 0u) | (error > lod_pixels);
+        Bool request = want & visible_group;
+        for (auto i : dynamic_range(group.z)) {
+            UInt parent = shared_parents->read(group.y + i);
+            UInt parent_local = parent - mesh.x;
+            if_(shared_active->read(instance.y + parent_local) == 0u, [&] {
+                want = false;
+            });
+        }
+
+        Bool resident = pages.table->read(group.x) != INVALID;
+        shared_active->write(instance.y + local_group,
+                             cast<uint>(want & resident));
+        shared_group_visible->write(instance.y + local_group,
+                                    cast<uint>(visible_group));
+        if_(request, [&] {
+            pages.requests->atomic(group.x).fetch_max(
+                as<uint>(max(error, 1.f)));
+        });
+    });
+
     auto select_clusters = gpu.compile<1>([&](
-        Float4 eye,
-        Float4 fwd,
-        Float4 right,
-        Float4 up)
+        Float4 eye, Float4 fwd, Float4 right, Float4 up)
     {
         UInt id = dispatch_id().x;
-        UInt4 c = vis.clusters->read(id);
-
-        if_(
-            (active->read(c.z) == 0u) |
-            (group_visible->read(c.z) == 0u),
-            [&] { return_(); }
-        );
-
-        if_(c.w != INVALID, [&] {
-            if_(active->read(c.w) != 0u, [&] {
-                return_();
-            });
+        UInt4 cluster = vis.clusters->read(id);
+        if_((active->read(cluster.z) == 0u) |
+            (group_visible->read(cluster.z) == 0u), [&] { return_(); });
+        if_(cluster.w != INVALID, [&] {
+            if_(active->read(cluster.w) != 0u, [&] { return_(); });
         });
 
-        Float4 b = cluster_bounds->read(id);
+        Float4 bounds = cluster_bounds->read(id);
+        if_(!in_frustum(bounds, eye, fwd, right, up), [&] { return_(); });
+        UInt4 info = vis.cluster_info->read(id);
+        Float4 cone = cluster_cones->read(id);
+        Float4 row0 = vis.transforms->read(info.y * 3u + 0u);
+        Float4 row1 = vis.transforms->read(info.y * 3u + 1u);
+        Float4 row2 = vis.transforms->read(info.y * 3u + 2u);
+        Bool cone_culled = backface_cone_culled(
+            bounds, cone, eye.xyz(), transformed_axis(cone.xyz(), row0, row1, row2),
+            transform_cone_valid->read(info.y) != 0u);
+        if_(cone_culled, [&] { return_(); });
 
-        if_(!in_frustum(b, eye, fwd, right, up), [&] {
-            return_();
-        });
-
-        Float3 p = view_point(
-            b.xyz(), eye, fwd, right, up
-        );
-
-        Float projected_pixels =
-            b.w / max(p.z-b.w, eye.w) *
-            (float(height)*.5f / up.w);
-
-        if_(projected_pixels >= 24.f, [&] {
-            UInt i = counts->atomic(0u).fetch_add(1u);
-            large->write(i, id);
+        UInt dst = counts->atomic(0u).fetch_add(1u);
+        if_(dst < uint(vis.capacity), [&] {
+            selected->write(dst, id);
         }).else_([&] {
-            UInt i = counts->atomic(1u).fetch_add(1u);
-            small->write(i, id);
+            counts->atomic(3u).fetch_add(1u);
+        });
+    });
+
+    auto select_shared_clusters = gpu.compile<1>([&](
+        Float4 eye, Float4 fwd, Float4 right, Float4 up)
+    {
+        UInt width = max(1u, uint(shared_cpu.max_clusters_per_mesh));
+        UInt work = dispatch_id().x;
+        UInt instance_id = work / width;
+        UInt local_cluster = work % width;
+        if_(instance_id >= uint(shared_cpu.instance_count), [&] { return_(); });
+
+        UInt4 instance = shared_instances->read(instance_id);
+        UInt4 mesh = shared_mesh_info->read(instance.x);
+        if_(local_cluster >= mesh.w, [&] { return_(); });
+        UInt cluster_id = mesh.z + local_cluster;
+        UInt4 cluster = shared_clusters->read(cluster_id);
+        UInt local_group = cluster.z - mesh.x;
+        UInt active_index = instance.y + local_group;
+        if_((shared_active->read(active_index) == 0u) |
+            (shared_group_visible->read(active_index) == 0u), [&] { return_(); });
+        if_(cluster.w != INVALID, [&] {
+            UInt refined_local = cluster.w - mesh.x;
+            if_(shared_active->read(instance.y + refined_local) != 0u,
+                [&] { return_(); });
+        });
+
+        Float4 row0 = vis.transforms->read(instance_id * 3u + 0u);
+        Float4 row1 = vis.transforms->read(instance_id * 3u + 1u);
+        Float4 row2 = vis.transforms->read(instance_id * 3u + 2u);
+        Float scale = shared_instance_scales->read(instance_id);
+        Float4 bounds = transformed_sphere(
+            shared_cluster_bounds->read(cluster_id), row0, row1, row2, scale);
+        if_(!in_frustum(bounds, eye, fwd, right, up), [&] { return_(); });
+
+        Float4 cone = shared_cluster_cones->read(cluster_id);
+        Float3 axis = transformed_axis(cone.xyz(), row0, row1, row2);
+        Bool cone_culled = backface_cone_culled(
+            bounds, cone, eye.xyz(), axis, instance.z != 0u);
+        if_(cone_culled, [&] { return_(); });
+        if_(pages.table->read(cluster.x) == INVALID, [&] { return_(); });
+
+        UInt dst = counts->atomic(0u).fetch_add(1u);
+        if_(dst < uint(vis.capacity), [&] {
+            UInt4 info = shared_cluster_info->read(cluster_id);
+            vis.clusters->write(dst, cluster);
+            vis.cluster_info->write(dst,
+                make_uint4(info.x, instance_id, info.z, info.y));
+            vis.cluster_bounds->write(dst, bounds);
+            selected->write(dst, dst);
+        }).else_([&] {
+            counts->atomic(3u).fetch_add(1u);
         });
     });
 
     auto args = gpu.compile<1>([&](
-        IndirectDispatchBufferVar args)
+        IndirectDispatchBufferVar dispatch_args, UInt count_index)
     {
-        args.set_dispatch_count(3u);
-
-        for (uint i = 0; i < 3u; ++i)
-        {
-            UInt count = counts->read(i);
-
-            args.set_kernel(
-                i,
-                make_uint3(64u, 1u, 1u),
-                make_uint3(
-                    LANES * 64u,
-                    max((count+63u)/64u, 1u),
-                    1u
-                )
-            );
-        }
+        dispatch_args.set_dispatch_count(1u);
+        UInt count = min(counts->read(count_index), uint(vis.capacity));
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(count, 1u), 1u, 1u));
     });
 
-    auto raster = gpu.compile<2>([&](
-        BufferUInt list,
-        UInt count_index,
-        UInt phase,
-        Float4 eye,
-        Float4 fwd,
-        Float4 right,
-        Float4 up)
+    auto hzb_occludes = [&](auto &pyramid, UInt cid,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up)
     {
-        set_block_size(64u, 1u, 1u);
+        Float4 b = vis.cluster_bounds->read(cid);
+        Float3 p = view_point(b.xyz(), eye, fwd, right, up);
+        Float nearz = p.z - b.w;
+        Float farz = p.z + b.w;
+        Bool hidden = false;
 
-        UInt2 tid = dispatch_id().xy();
+        if_(nearz > eye.w, [&] {
+            Float xmin = p.x - b.w;
+            Float xmax = p.x + b.w;
+            Float ymin = p.y - b.w;
+            Float ymax = p.y + b.w;
+            Float l = min(xmin / nearz, xmin / farz) / right.w;
+            Float r = max(xmax / nearz, xmax / farz) / right.w;
+            Float bottom = min(ymin / nearz, ymin / farz) / up.w;
+            Float top = max(ymax / nearz, ymax / farz) / up.w;
 
-        UInt item = tid.y*64u + tid.x/LANES;
-        UInt tri = tid.x % LANES;
+            Float2 lo = make_float2(
+                (l * .5f + .5f) * float(width),
+                (.5f - top * .5f) * float(height));
+            Float2 hi = make_float2(
+                (r * .5f + .5f) * float(width),
+                (.5f - bottom * .5f) * float(height));
+            UInt2 a = cast<uint2>(clamp(
+                floor(lo) - 1.f, make_float2(0.f),
+                make_float2(float(width - 1u), float(height - 1u))));
+            UInt2 z = cast<uint2>(clamp(
+                ceil(hi) + 1.f, make_float2(0.f),
+                make_float2(float(width - 1u), float(height - 1u))));
 
-        if_(item >= counts->read(count_index), [&] {
-            return_();
-        });
-
-        UInt cid = list.read(item);
-
-        UInt4 c = vis.clusters->read(cid);
-        UInt4 info = vis.cluster_info->read(cid);
-
-        if_(tri >= info.x, [&] {
-            return_();
-        });
-
-        UInt slot = pages.table->read(c.x);
-
-        if_(slot == INVALID, [&] {
-            return_();
-        });
-
-        UInt base = (slot+c.y) * WORDS_PER_CLUSTER;
-        UInt packed = pages.pool->read(base+tri).w;
-
-        Float4 r0 = vis.transforms->read(info.y*3u);
-        Float4 r1 = vis.transforms->read(info.y*3u+1u);
-        Float4 r2 = vis.transforms->read(info.y*3u+2u);
-
-        ArrayFloat3<3> v;
-
-        for (uint i = 0; i < 3u; ++i)
-        {
-            UInt vi = (packed >> (8u*i)) & 255u;
-
-            v[i] = view_point(
-                world_vertex(
-                    pages.pool->read(base+vi),
-                    r0, r1, r2
-                ),
-                eye, fwd, right, up
-            );
-        }
-
-        ArrayFloat3<4> poly;
-        UInt n = 0u;
-
-        for (uint i = 0; i < 3u; ++i)
-        {
-            Float3 a = v[i];
-            Float3 b = v[(i+1u)%3u];
-
-            Bool ina = a.z >= eye.w;
-            Bool inb = b.z >= eye.w;
-
-            if_(ina, [&] {
-                poly[n] = a;
-                n += 1u;
-            });
-
-            if_(ina != inb, [&] {
-                Float t = (eye.w-a.z) / (b.z-a.z);
-
-                Float3 q = a + (b-a)*t;
-
-                q.z = eye.w;
-
-                poly[n] = q;
-                n += 1u;
-            });
-        }
-
-        if_(n < 3u, [&] {
-            return_();
-        });
-
-        for (auto k : dynamic_range(1u, n-1u))
-        {
-            Float3 a = poly[0u];
-            Float3 b = poly[k];
-            Float3 cpos = poly[k+1u];
-
-            Float2 pa = project(a, right, up, width, height);
-            Float2 pb = project(b, right, up, width, height);
-            Float2 pc = project(cpos, right, up, width, height);
-
-            Float area = edge(pa, pb, pc);
-
-            if_(abs(area) > 1.e-12f, [&] {
-                Float2 lo = max(
-                    floor(min(pa, min(pb, pc))),
-                    make_float2(0.f)
-                );
-
-                Float2 hi = min(
-                    ceil(max(pa, max(pb, pc))),
-                    make_float2(float(width), float(height))
-                );
-
-                Int x0 = cast<int>(
-                    clamp(lo.x, 0.f, float(width))
-                );
-
-                Int x1 = cast<int>(
-                    clamp(hi.x, 0.f, float(width))
-                );
-
-                Int y0 = cast<int>(
-                    clamp(lo.y, 0.f, float(height))
-                );
-
-                Int y1 = cast<int>(
-                    clamp(hi.y, 0.f, float(height))
-                );
-
-                for (auto y : dynamic_range(y0, y1))
-                {
-                    for (auto x : dynamic_range(x0, x1))
-                    {
-                        Float2 p = make_float2(
-                            cast<float>(x)+.5f,
-                            cast<float>(y)+.5f
-                        );
-
-                        Float wa = edge(pb, pc, p) / area;
-                        Float wb = edge(pc, pa, p) / area;
-                        Float wc = edge(pa, pb, p) / area;
-
-                        if_(
-                            (wa >= 0.f) &
-                            (wb >= 0.f) &
-                            (wc >= 0.f),
-                            [&]
-                        {
-                            Float inv =
-                                wa/a.z + wb/b.z + wc/cpos.z;
-
-                            if_(inv > 0.f, [&] {
-                                UInt d = as<uint>(1.f/inv);
-
-                                UInt pixel =
-                                    cast<uint>(y)*width +
-                                    cast<uint>(x);
-
-                                if_(phase == 0u, [&] {
-                                    vis.depth->atomic(pixel)
-                                        .fetch_min(d);
-                                }).else_([&] {
-                                    if_(d == vis.depth->read(pixel), [&] {
-                                        vis.id->atomic(pixel).fetch_min(
-                                            cid*LANES + tri
-                                        );
-                                    });
-                                });
-                            });
-                        });
-                    }
+            UInt extent = max(z.x - a.x, z.y - a.y) + 1u;
+            UInt level = 0u;
+            for (auto j : dynamic_range(1u, mip_count)) {
+                if_(mip_info->read(level).w < extent, [&] { level = j; });
+            }
+            UInt4 mip = mip_info->read(level);
+            UInt2 lo_mip = a / mip.w;
+            UInt2 hi_mip = z / mip.w;
+            UInt farthest = 0u;
+            for (auto y : dynamic_range(lo_mip.y, hi_mip.y + 1u)) {
+                for (auto x : dynamic_range(lo_mip.x, hi_mip.x + 1u)) {
+                    farthest = max(farthest,
+                        pyramid->read(mip.x + y * mip.y + x));
                 }
-            });
-        }
+            }
+
+            Float margin = max(nearz * 1.e-4f, eye.w * 1.e-3f);
+            hidden = nearz > as<float>(farthest) + margin;
+        });
+        return hidden;
+    };
+
+    auto build_raster_draw_args = gpu.compile<1>([&]() {
+        UInt record = dispatch_id().x;
+        if_(record < 2u, [&] {
+            UInt base = record * 4u;
+            raster_draw_args->write(base + 0u, LANES * 3u);
+            raster_draw_args->write(base + 1u,
+                min(counts->read(record + 1u), uint(vis.capacity)));
+            raster_draw_args->write(base + 2u, 0u);
+            raster_draw_args->write(base + 3u, 0u);
+        });
     });
 
     auto hzb_base = gpu.compile<1>([&]() {
         UInt i = dispatch_id().x;
-
-        hzb->write(i, vis.depth->read(i));
+        hzb_current->write(i, vis.depth->read(i));
     });
 
     auto hzb_reduce = gpu.compile<2>([&](UInt level) {
-        UInt4 src = mip_info->read(level-1u);
+        UInt4 src = mip_info->read(level - 1u);
         UInt4 dst = mip_info->read(level);
-
         UInt2 xy = dispatch_id().xy();
-
         UInt value = 0u;
 
-        for (uint y = 0; y < 2u; ++y)
-        {
-            for (uint x = 0; x < 2u; ++x)
-            {
-                UInt2 p = xy*2u + make_uint2(x, y);
-
+        for (uint y = 0u; y < 2u; ++y) {
+            for (uint x = 0u; x < 2u; ++x) {
+                UInt2 p = xy * 2u + make_uint2(x, y);
                 if_((p.x < src.y) & (p.y < src.z), [&] {
-                    value = max(
-                        value,
-                        hzb->read(src.x+p.y*src.y+p.x)
-                    );
+                    value = max(value,
+                        hzb_current->read(src.x + p.y * src.y + p.x));
                 });
             }
         }
-
-        hzb->write(
-            dst.x+xy.y*dst.y+xy.x,
-            value
-        );
+        hzb_current->write(dst.x + xy.y * dst.y + xy.x, value);
     });
 
-    auto occlusion = gpu.compile<1>([&](
-        Float4 eye,
-        Float4 fwd,
-        Float4 right,
-        Float4 up)
+    auto hzb_cull = gpu.compile<1>([&](
+        Bool has_previous, Float4 eye, Float4 fwd, Float4 right, Float4 up)
     {
         UInt i = dispatch_id().x;
-
-        if_(i >= counts->read(1u), [&] {
-            return_();
-        });
-
-        UInt cid = small->read(i);
-
-        Float4 b = cluster_bounds->read(cid);
-        Float3 p = view_point(b.xyz(), eye, fwd, right, up);
-
-        Float nearz = p.z-b.w;
-        Float farz = p.z+b.w;
-
+        if_(i >= min(counts->read(0u), uint(vis.capacity)), [&] { return_(); });
+        UInt cid = selected->read(i);
         Bool hidden = false;
-
-        if_(nearz > eye.w, [&] {
-            Float xmin = p.x-b.w;
-            Float xmax = p.x+b.w;
-
-            Float ymin = p.y-b.w;
-            Float ymax = p.y+b.w;
-
-            Float l = min(xmin/nearz, xmin/farz)/right.w;
-            Float r = max(xmax/nearz, xmax/farz)/right.w;
-
-            Float bottom = min(ymin/nearz, ymin/farz)/up.w;
-            Float top = max(ymax/nearz, ymax/farz)/up.w;
-
-            Float2 lo = make_float2(
-                (l*.5f+.5f)*float(width),
-                (.5f-top*.5f)*float(height)
-            );
-
-            Float2 hi = make_float2(
-                (r*.5f+.5f)*float(width),
-                (.5f-bottom*.5f)*float(height)
-            );
-
-            UInt2 a = cast<uint2>(clamp(
-                floor(lo)-1.f,
-                make_float2(0.f),
-                make_float2(float(width-1), float(height-1))
-            ));
-
-            UInt2 z = cast<uint2>(clamp(
-                ceil(hi)+1.f,
-                make_float2(0.f),
-                make_float2(float(width-1), float(height-1))
-            ));
-
-            UInt extent = max(z.x-a.x, z.y-a.y)+1u;
-
-            UInt level = 0u;
-
-            for (auto j : dynamic_range(1u, mip_count))
-            {
-                if_(mip_info->read(level).w < extent, [&] {
-                    level = j;
-                });
-            }
-
-            UInt4 m = mip_info->read(level);
-
-            UInt2 x = a/m.w;
-            UInt2 y = z/m.w;
-
-            UInt farthest = 0u;
-
-            for (auto yy : dynamic_range(x.y, y.y+1u))
-            {
-                for (auto xx : dynamic_range(x.x, y.x+1u))
-                {
-                    farthest = max(
-                        farthest,
-                        hzb->read(m.x+yy*m.y+xx)
-                    );
-                }
-            }
-
-            Float margin = max(
-                nearz*1.e-4f,
-                eye.w*1.e-3f
-            );
-
-            hidden = nearz > as<float>(farthest)+margin;
+        if_(has_previous, [&] {
+            hidden = hzb_occludes(hzb_previous, cid, eye, fwd, right, up);
         });
-
+        visible_flags->write(i, cast<uint>(hidden));
         if_(!hidden, [&] {
-            UInt dst = counts->atomic(2u).fetch_add(1u);
-
+            UInt dst = counts->atomic(1u).fetch_add(1u);
             visible->write(dst, cid);
         });
     });
 
+    auto hzb_recovery = gpu.compile<1>([&](
+        Float4 eye, Float4 fwd, Float4 right, Float4 up)
+    {
+        UInt i = dispatch_id().x;
+        if_(i >= min(counts->read(0u), uint(vis.capacity)), [&] { return_(); });
+        if_(visible_flags->read(i) == 0u, [&] { return_(); });
+        UInt cid = selected->read(i);
+        Bool hidden = hzb_occludes(hzb_current, cid, eye, fwd, right, up);
+        if_(!hidden, [&] {
+            UInt dst = counts->atomic(2u).fetch_add(1u);
+            recovery->write(dst, cid);
+        });
+    });
+
+    auto make_hardware_draw = [
+        raster_shader, &pages, &vis, raster_draw_args,
+        depth_attachment, mesh_format, raster_state, width, height
+    ](const Buffer<uint> &list, uint args_record,
+      const nanite_camera &camera) mutable {
+        RasterCameraConstants constants{};
+        std::copy_n(camera.position, 3u, constants.eye);
+        constants.eye[3] = camera.near_plane;
+        std::copy_n(camera.forward, 3u, constants.forward);
+        std::copy_n(camera.right, 3u, constants.right);
+        constants.right[3] = camera.tan_half_fov_y *
+            float(width) / float(height);
+        std::copy_n(camera.up, 3u, constants.up);
+        constants.up[3] = camera.tan_half_fov_y;
+        constants.width = width;
+        constants.height = height;
+
+        auto launcher = raster_shader->launcher();
+        auto bindings = raster_shader->bindings();
+        for (uint i = 0u; i < bindings.size(); ++i) {
+            const auto &binding = bindings[i];
+            if (binding.kind == NativeShaderResourceKind::StructuredBuffer) {
+                switch (binding.register_index) {
+                    case 0u:
+                        launcher.add_buffer_by_index(i, list.view(), Usage::READ);
+                        break;
+                    case 1u:
+                        launcher.add_buffer_by_index(i, vis.clusters.view(), Usage::READ);
+                        break;
+                    case 2u:
+                        launcher.add_buffer_by_index(i, vis.cluster_info.view(), Usage::READ);
+                        break;
+                    case 3u:
+                        launcher.add_buffer_by_index(i, pages.table.view(), Usage::READ);
+                        break;
+                    case 4u:
+                        launcher.add_buffer_by_index(i, pages.pool.view(), Usage::READ);
+                        break;
+                    case 5u:
+                        launcher.add_buffer_by_index(i, vis.transforms.view(), Usage::READ);
+                        break;
+                    default:
+                        throw std::runtime_error(
+                            "Unexpected Nanite hardware raster SRV binding");
+                }
+            } else if (binding.kind == NativeShaderResourceKind::RWStructuredBuffer) {
+                switch (binding.register_index) {
+                    case 6u:
+                        launcher.add_buffer_by_index(i, vis.depth.view(), Usage::READ_WRITE);
+                        break;
+                    case 7u:
+                        launcher.add_buffer_by_index(i, vis.id.view(), Usage::READ_WRITE);
+                        break;
+                    default:
+                        throw std::runtime_error(
+                            "Unexpected Nanite hardware raster UAV binding");
+                }
+            } else {
+                throw std::runtime_error(
+                    "Unexpected resource type in Nanite hardware raster shader");
+            }
+        }
+        launcher.add_uniform(constants);
+
+        luisa::vector<RasterMesh> scene;
+        scene.emplace_back(
+            luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
+        return std::move(launcher).draw_indirect(
+            std::move(scene), raster_draw_args.view(size_t(args_record) * 4u, 4u),
+            mesh_format, Viewport{0u, 0u, width, height}, raster_state,
+            &depth_attachment);
+    };
+
+#if NANITE_DEBUG_TIMING
+    auto label_shader = [&](const char *name, uint64_t handle) {
+        std::string query = "vk_timeline_label:shader:" +
+            std::to_string(handle) + ":" + name;
+        (void)gpu.query(luisa::string_view{query});
+    };
+    label_shader("NaniteClear", clear.handle());
+    label_shader("NaniteCullChunks", cull_shared_chunks.handle());
+    label_shader("NaniteTraverse", traverse.handle());
+    label_shader("NaniteSelectGroups", select_groups.handle());
+    label_shader("NaniteSelectClusters", select_clusters.handle());
+    label_shader("NaniteSelectSharedGroups", select_shared_groups.handle());
+    label_shader("NaniteSelectSharedClusters", select_shared_clusters.handle());
+    label_shader("NaniteArgs", args.handle());
+    label_shader("NaniteRasterDrawArgs", build_raster_draw_args.handle());
+    label_shader("NaniteHardwareRaster", raster_shader->handle());
+#if NANITE_DEBUG_TIMING
+    if (indexed_benchmark) {
+        label_shader("ConventionalIndexedBenchmark",
+                     indexed_benchmark->shader->handle());
+        label_shader("ConventionalIndexedBenchmarkClear",
+                     indexed_benchmark_clear_handle);
+    }
+#endif
+    label_shader("NaniteHzbBase", hzb_base.handle());
+    label_shader("NaniteHzbReduce", hzb_reduce.handle());
+    label_shader("NaniteHZBCull", hzb_cull.handle());
+    label_shader("NaniteHZBRecovery", hzb_recovery.handle());
+#endif
+
     auto keep_alive = std::tuple{
         cluster_bounds,
+        cluster_cones,
+        transform_cone_valid,
         groups,
         group_bounds,
         group_errors,
@@ -2072,17 +2579,41 @@ static auto setup(
         node_visible,
         group_visible,
         active,
-        large,
-        small,
+        shared_mesh_info,
+        shared_instances,
+        shared_groups,
+        shared_group_bounds,
+        shared_group_errors,
+        shared_parents,
+        shared_clusters,
+        shared_cluster_info,
+        shared_cluster_bounds,
+        shared_cluster_cones,
+        shared_instance_scales,
+        shared_chunk_bounds,
+        shared_group_order,
+        shared_mesh_group_ranges,
+        shared_active,
+        shared_group_visible,
+        shared_chunk_visible,
+        selected,
         visible,
+        recovery,
+        visible_flags,
         counts,
+        raster_draw_args,
+        indirect,
         mip_info,
-        hzb
+        hzb_previous,
+        hzb_current
+#if NANITE_DEBUG_TIMING
+        , indexed_benchmark,
+        append_indexed_benchmark
+#endif
     };
 
     return [=, &stream, &scene, &pages, &vis,
-            shared_draw = SharedDrawData{},
-            shared_active = std::vector<uint8_t>{}](
+            history_valid = false](
         const nanite_camera &camera, float lod_pixels, float streaming_radius) mutable {
         (void)keep_alive;
 
@@ -2092,48 +2623,31 @@ static auto setup(
                         camera.tan_half_fov_y * float(width) / float(height));
         auto up = f4(camera.up[0], camera.up[1], camera.up[2], camera.tan_half_fov_y);
 
-        uint occlusion_count = nc;
-        uint frame_counts[3] = {};
-        if (shared) {
-            select_shared_clusters(
-                shared_draw, shared_active, scene, pages, camera,
-                config_value, streaming_radius, vis.capacity);
-            frame_counts[0] = narrow(shared_draw.large.size());
-            frame_counts[1] = narrow(shared_draw.small.size());
-            occlusion_count = std::max(1u, frame_counts[1]);
-        }
-
+#if NANITE_DEBUG_TIMING
+        const auto command_build_begin = debug_clock::now();
+#endif
         CommandList commands;
 
+        commands << depth_attachment.clear(1.f);
         commands << clear().dispatch(
-            std::max({pixels, np, 3u})
+            std::max({pixels, np, 4u})
         );
 
         if (shared) {
-            if (!shared_draw.clusters.empty()) {
-                size_t count = shared_draw.clusters.size();
-                commands << vis.clusters.view(0u, count).copy_from(
-                    shared_draw.clusters.data());
-                commands << vis.cluster_info.view(0u, count).copy_from(
-                    shared_draw.cluster_info.data());
-                commands << vis.cluster_bounds.view(0u, count).copy_from(
-                    shared_draw.cluster_bounds.data());
+            if (shared_chunk_count)
+                commands << cull_shared_chunks(
+                    eye, fwd, right, up, streaming_radius
+                ).dispatch(shared_chunk_count);
+            for (uint depth = shared_max_levels; depth > 0u; --depth) {
+                if (shared_group_work)
+                    commands << select_shared_groups(
+                        depth - 1u, eye, fwd, right, up, lod_pixels
+                    ).dispatch(shared_group_work);
             }
-            if (!shared_draw.transforms.empty())
-                commands << vis.transforms.view(0u, shared_draw.transforms.size()).copy_from(
-                    shared_draw.transforms.data());
-            if (!shared_draw.colors.empty())
-                commands << vis.colors.view(0u, shared_draw.colors.size()).copy_from(
-                    shared_draw.colors.data());
-            if (!shared_draw.large.empty())
-                commands << large.view(0u, shared_draw.large.size()).copy_from(
-                    shared_draw.large.data());
-            if (!shared_draw.small.empty())
-                commands << small.view(0u, shared_draw.small.size()).copy_from(
-                    shared_draw.small.data());
-
-            commands << counts.copy_from(frame_counts);
-            commands << pages.requests.copy_from(shared_draw.page_requests.data());
+            if (shared_cluster_work)
+                commands << select_shared_clusters(
+                    eye, fwd, right, up
+                ).dispatch(shared_cluster_work);
         } else {
             for (auto range : node_ranges)
             {
@@ -2157,14 +2671,13 @@ static auto setup(
             ).dispatch(nc);
         }
 
-        commands << args(indirect).dispatch(1u);
-
-        commands << raster(
-            large, 0u, 0u, eye, fwd, right, up
+        commands << args(indirect, 0u).dispatch(1u);
+        commands << hzb_cull(
+            history_valid, eye, fwd, right, up
         ).dispatch(indirect, 0u, 1u);
-
+        commands << build_raster_draw_args().dispatch(2u);
+        commands << make_hardware_draw(visible, 0u, camera);
         commands << hzb_base().dispatch(pixels);
-
         for (uint i = 1; i < mip_count; ++i)
         {
             commands << hzb_reduce(i).dispatch(
@@ -2172,25 +2685,29 @@ static auto setup(
             );
         }
 
-        commands << occlusion(
+        commands << args(indirect, 0u).dispatch(1u);
+        commands << hzb_recovery(
             eye, fwd, right, up
-        ).dispatch(occlusion_count);
-
-        commands << args(indirect).dispatch(1u);
-
-        commands << raster(
-            visible, 2u, 0u, eye, fwd, right, up
-        ).dispatch(indirect, 2u, 1u);
-
-        commands << raster(
-            large, 0u, 1u, eye, fwd, right, up
         ).dispatch(indirect, 0u, 1u);
+        commands << build_raster_draw_args().dispatch(2u);
+        commands << make_hardware_draw(recovery, 1u, camera);
+        commands << hzb_previous.copy_from(hzb_current.view());
+#if NANITE_DEBUG_TIMING
+        if (append_indexed_benchmark)
+            append_indexed_benchmark(commands, camera);
+#endif
 
-        commands << raster(
-            visible, 2u, 1u, eye, fwd, right, up
-        ).dispatch(indirect, 2u, 1u);
-
+#if NANITE_DEBUG_TIMING
+        if (timings)
+            timings->cpu_command_build_ms = debug_elapsed_ms(command_build_begin);
+        const auto stream_submit_begin = debug_clock::now();
+#endif
         stream << commands.commit();
+        history_valid = true;
+#if NANITE_DEBUG_TIMING
+        if (timings)
+            timings->cpu_stream_submit_ms = debug_elapsed_ms(stream_submit_begin);
+#endif
     };
 }
 
@@ -2229,6 +2746,11 @@ struct nanite_renderer {
     nanite_config config;
     nanite_detail::Residency pages;
     nanite_detail::Visibility vis;
+#if NANITE_DEBUG_TIMING
+    nanite_debug_timings debug_timings{};
+    uint32_t indexed_reference_draws{};
+    uint64_t indexed_reference_triangles{};
+#endif
     std::function<void(const nanite_camera &, float, float)> dispatch;
     bool rendered = false;
 
@@ -2238,9 +2760,33 @@ struct nanite_renderer {
         : scene(std::move(s)), stream(st), config(c),
           pages(*scene, gpu, st, c.page_pool_mib),
           vis(*scene, gpu, st, c.width * c.height,
-              shared ? c.visible_cluster_capacity : 0u),
-          dispatch(nanite_detail::setup(*scene, gpu, st, c, pages, vis))
-    {}
+              shared ? c.visible_cluster_capacity : 0u,
+              shared ? nanite_detail::shared_instance_count(*scene) : 0u),
+          dispatch(nanite_detail::setup(*scene, gpu, st, c, pages, vis
+#if NANITE_DEBUG_TIMING
+              , &debug_timings
+#endif
+          ))
+    {
+#if NANITE_DEBUG_TIMING
+        if (nanite_detail::indexed_benchmark_requested()) {
+            auto account_instance = [&](uint32_t mesh) {
+                if (mesh >= scene->assets.size()) return;
+                ++indexed_reference_draws;
+                indexed_reference_triangles +=
+                    scene->assets[mesh].benchmark_indices.size() / 3u;
+            };
+            if (shared) {
+                for (const auto &chunk : scene->chunks)
+                    for (const auto &instance : chunk.instances)
+                        account_instance(instance.mesh);
+            } else {
+                for (const auto &instance : scene->benchmark_instances)
+                    account_instance(instance.mesh);
+            }
+        }
+#endif
+    }
 };
 
 extern "C" {
@@ -2287,7 +2833,15 @@ int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float trans
                 require(std::isfinite(transform[i]), "Nonfinite transform");
             require(transform[3] == 0.f && transform[7] == 0.f &&
                     transform[11] == 0.f && transform[15] == 1.f, "Expected affine transform");
+            size_t transform_count = scene->data->transforms.size();
             instance(*scene->data, scene->data->assets[mesh_id], transform);
+#if NANITE_DEBUG_TIMING
+            if (indexed_benchmark_requested() &&
+                scene->data->transforms.size() != transform_count) {
+                scene->data->benchmark_instances.push_back({
+                    mesh_id, narrow(transform_count / 3u)});
+            }
+#endif
             require(scene->data->clusters.size() < size_t(INVALID) / LANES, "Visibility ID capacity exceeded");
             return 1;
         } catch (...) {
@@ -2460,6 +3014,16 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
     using namespace nanite_detail;
     return checked<int>(0, [&] {
         require(renderer && camera, "Invalid renderer or camera");
+#if NANITE_DEBUG_TIMING
+        const auto render_begin = debug_clock::now();
+        const uint64_t frame = renderer->debug_timings.frame + 1u;
+        renderer->debug_timings = {};
+        renderer->debug_timings.frame = frame;
+        renderer->debug_timings.indexed_reference_draws =
+            renderer->indexed_reference_draws;
+        renderer->debug_timings.indexed_reference_triangles =
+            renderer->indexed_reference_triangles;
+#endif
         require(std::isfinite(camera->near_plane) && camera->near_plane > 0.f &&
                 std::isfinite(camera->tan_half_fov_y) && camera->tan_half_fov_y > 0.f,
                 "Invalid projection");
@@ -2468,6 +3032,10 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
         renderer->dispatch(*camera, renderer->config.lod_pixels,
                            renderer->config.streaming_radius);
+#if NANITE_DEBUG_TIMING
+        renderer->debug_timings.cpu_render_api_ms =
+            debug_elapsed_ms(render_begin);
+#endif
         renderer->rendered = true;
         return 1;
     });
@@ -2478,7 +3046,24 @@ int nanite_service(nanite_renderer *renderer)
     using namespace nanite_detail;
     return checked<int>(0, [&] {
         require(renderer && renderer->rendered, "Render before servicing pages");
+#if NANITE_DEBUG_TIMING
+        const auto service_begin = debug_clock::now();
+        std::array<uint, 4> gpu_counts{};
+        renderer->pages.service(&renderer->vis.counts, gpu_counts.data());
+        renderer->debug_timings.selected_clusters = std::min(
+            gpu_counts[0], renderer->vis.capacity);
+        renderer->debug_timings.initial_visible_clusters = gpu_counts[1];
+        renderer->debug_timings.recovered_clusters = gpu_counts[2];
+        renderer->debug_timings.cluster_overflow = gpu_counts[3];
+        renderer->debug_timings.requested_pages = static_cast<uint32_t>(
+            std::count_if(renderer->pages.priority.begin(),
+                          renderer->pages.priority.end(),
+                          [](uint priority) { return priority != 0u; }));
+        renderer->debug_timings.cpu_page_service_ms =
+            debug_elapsed_ms(service_begin);
+#else
         renderer->pages.service();
+#endif
         renderer->rendered = false;
         return 1;
     });
@@ -2491,6 +3076,19 @@ nanite_buffers nanite_get_buffers(nanite_renderer *r)
             &r->vis.transforms, &r->vis.colors, &r->pages.pool, &r->pages.table,
             r->config.width, r->config.height};
 }
+
+#if NANITE_DEBUG_TIMING
+int nanite_get_debug_timings(const nanite_renderer *renderer,
+                             nanite_debug_timings *timings)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(renderer && timings, "Invalid renderer or timing output");
+        *timings = renderer->debug_timings;
+        return 1;
+    });
+}
+#endif
 
 } // extern "C"
 #endif /* NANITE_IMPLEMENTATION */
