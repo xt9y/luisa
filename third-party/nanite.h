@@ -13396,7 +13396,7 @@ static auto setup(
         DepthFormat::D32, make_uint2(width, height));
     RasterState raster_state{
         .cull_mode = CullMode::None,
-        .depth_state = DepthState{true, Comparison::Less, true}};
+        .depth_state = DepthState{true, Comparison::LessEqual, true}};
     MeshFormat mesh_format;
 
 #if NANITE_DEBUG_TIMING
