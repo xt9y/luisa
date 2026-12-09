@@ -391,8 +391,18 @@ namespace openusd
                 const uint32_t count = static_cast<uint32_t>(faceCounts[face]);
                 if (!holes.contains(face))
                 {
-                    auto triangles = triangulate_polygon(
-                        points, faceVertices, faceCornerOffset, count);
+                    std::vector<std::array<uint32_t, 3>> triangles;
+                    try
+                    {
+                        triangles = triangulate_polygon(
+                            points, faceVertices, faceCornerOffset, count);
+                    }
+                    catch (const std::exception &error)
+                    {
+                        throw std::runtime_error(
+                            "USD mesh " + path + " face " +
+                            std::to_string(face) + ": " + error.what());
+                    }
                     auto &builder = builders[faceMaterials[face]];
                     builder.mesh.material_id = faceMaterials[face];
                     for (auto triangle : triangles)
