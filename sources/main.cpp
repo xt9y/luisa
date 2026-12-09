@@ -65,8 +65,7 @@ namespace init
     luisa::compute::ImGuiWindow *WINDOW;
 
     
-    //const char* MODEL_PATH = "JungleRuins/Blender/JungleRuins_Main.glb";
-    const char* MODEL_PATH = "../sponza.glb";
+    const char* MODEL_PATH = "../sponza.usdc";
     const int MAX_SHADER_COUNT = 8;
 
     Shader SHADERS[init::MAX_SHADER_COUNT];
@@ -259,6 +258,7 @@ int main(int, char **argv)
 #endif
         init::luisa(argv);
         init::imgui();
+        model::register_usd_plugins(argv[0]);
         init::renderer(); 
 
         auto buffers = nanite_get_buffers(init::NANITE->renderer);

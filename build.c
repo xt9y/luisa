@@ -8,6 +8,8 @@ void build(C_Build *b)
     // c_generate also registers its output as a compilation input.
     c_generate(app, "build/luisa-sdk/ready.cpp", "third-party/luisa.cmake",
                "cmake -P third-party/luisa.cmake");
+    c_generate(app, "build/openusd-sdk/ready.cpp", "third-party/openusd.cmake",
+               "cmake -P third-party/openusd.cmake");
     
     c_sources(app, "third-party/meshoptimizer/src/*.cpp");
     c_include(app, "third-party/meshoptimizer/src");
@@ -26,6 +28,8 @@ void build(C_Build *b)
     c_include(app, "build/luisa-sdk/include");
     c_include(app, "build/luisa-sdk/include/luisa/ext");
     c_include(app, "build/luisa-sdk/include/luisa/ext/xxHash");
+    c_include(app, "build/openusd-sdk/include");
+    c_include(app, "build/openusd-deps/include");
 
     const char *defines[] = {
         "LUISA_ENABLE_DSL=1", "LUISA_ENABLE_XIR=1", "LUISA_USE_SYSTEM_STL=1",
@@ -55,6 +59,19 @@ void build(C_Build *b)
         snprintf(path, sizeof(path), "build/luisa-sdk/lib/%s.lib", libs[i]);
         c_link_flag(app, path);
     }
+    const char *usd_libs[] = {
+        "usd_usdShade", "usd_usdGeom", "usd_usd", "usd_sdf", "usd_pcp",
+        "usd_kind", "usd_ar", "usd_plug", "usd_js", "usd_gf", "usd_vt",
+        "usd_tf", "usd_trace", "usd_work", "usd_ts"
+    };
+    for (size_t i = 0; i < sizeof(usd_libs) / sizeof(*usd_libs); ++i)
+    {
+        char path[160];
+        snprintf(path, sizeof(path), "build/openusd-sdk/lib/%s.lib", usd_libs[i]);
+        c_link_flag(app, path);
+    }
+    c_link_flag(app, "build/openusd-deps/lib/tbb.lib");
+    c_link_flag(app, "build/openusd-deps/lib/tbbmalloc.lib");
 #else
     c_define(app, "LUISA_PLATFORM_UNIX=1");
 #ifdef __APPLE__
@@ -67,14 +84,32 @@ void build(C_Build *b)
         snprintf(flag, sizeof(flag), "-l%s", libs[i]);
         c_link_flag(app, flag);
     }
+    c_link_flag(app, "-Lbuild/openusd-sdk/lib");
+    c_link_flag(app, "-Lbuild/openusd-deps/lib");
+    const char *usd_libs[] = {
+        "usd_usdShade", "usd_usdGeom", "usd_usd", "usd_sdf", "usd_pcp",
+        "usd_kind", "usd_ar", "usd_plug", "usd_js", "usd_gf", "usd_vt",
+        "usd_tf", "usd_trace", "usd_work", "usd_ts"
+    };
+    for (size_t i = 0; i < sizeof(usd_libs) / sizeof(*usd_libs); ++i)
+    {
+        char flag[160];
+        snprintf(flag, sizeof(flag), "-l%s", usd_libs[i]);
+        c_link_flag(app, flag);
+    }
+    c_link_flag(app, "-ltbb");
+    c_link_flag(app, "-ltbbmalloc");
     // The native cbuild Unix linker uses CC, not necessarily a C++ driver.
 #ifdef __APPLE__
     c_link_flag(app, "-lc++");
     c_link_flag(app, "-Wl,-rpath,@loader_path");
+    c_link_flag(app, "-Wl,-rpath,@loader_path/../openusd-sdk/lib");
 #else
     c_link_flag(app, "-lstdc++");
     c_link_flag(app, "-Wl,-rpath,$ORIGIN");
     c_link_flag(app, "-Wl,-rpath-link,build/luisa-sdk/lib");
+    c_link_flag(app, "-Wl,-rpath,$ORIGIN/../openusd-sdk/lib");
+    c_link_flag(app, "-Wl,-rpath-link,build/openusd-sdk/lib");
     c_link_flag(app, "-pthread");
     c_link_flag(app, "-ldl");
 #endif

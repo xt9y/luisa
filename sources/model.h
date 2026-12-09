@@ -1,413 +1,704 @@
 #pragma once
-#include "sources/init.h"
-#include <luisa/gui/imgui_window.h>
-#include <imgui.h>
+
+#include "sources/scene.h"
+
+#include <pxr/pxr.h>
+#include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/rotation.h>
+#include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec3d.h>
+#include <pxr/base/gf/vec3f.h>
+#include <pxr/base/gf/vec4f.h>
+#include <pxr/base/plug/registry.h>
+#include <pxr/base/tf/token.h>
+#include <pxr/base/vt/array.h>
+#include <pxr/base/vt/value.h>
+#include <pxr/usd/sdf/path.h>
+#include <pxr/usd/usd/primRange.h>
+#include <pxr/usd/usd/stage.h>
+#include <pxr/usd/usdGeom/metrics.h>
+#include <pxr/usd/usdGeom/mesh.h>
+#include <pxr/usd/usdGeom/pointInstancer.h>
+#include <pxr/usd/usdGeom/primvarsAPI.h>
+#include <pxr/usd/usdGeom/subset.h>
+#include <pxr/usd/usdGeom/tokens.h>
+#include <pxr/usd/usdGeom/xformCache.h>
+#include <pxr/usd/usdShade/materialBindingAPI.h>
+#include <pxr/usd/usdShade/shader.h>
+
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
-#include <cstring>
-#include <exception>
 #include <cstdint>
-#include <memory>
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include <luisa/luisa-compute.h>
-#define CGLTF_IMPLEMENTATION
-#include <cgltf/cgltf.h>
-#undef CGLTF_IMPLEMENTATION
 #define NANITE_IMPLEMENTATION
 #include <nanite.h>
 #undef NANITE_IMPLEMENTATION
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#endif
+PXR_NAMESPACE_USING_DIRECTIVE
 
 namespace model
 {
-    // Memory-mapped GLB input
-    static cgltf_result map(
-        const cgltf_memory_options *,
-        const cgltf_file_options *,
-        const char *path,
-        cgltf_size *size,
-        void **data)
-    {
-#ifdef _WIN32
-        HANDLE file = CreateFileA(
-            path, GENERIC_READ, FILE_SHARE_READ,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
-        );
-
-        if (file == INVALID_HANDLE_VALUE)
-            return cgltf_result_file_not_found;
-
-        LARGE_INTEGER info{};
-
-        if (!GetFileSizeEx(file, &info) || info.QuadPart <= 0) {
-            CloseHandle(file);
-            return cgltf_result_io_error;
-        }
-
-        *size = static_cast<cgltf_size>(info.QuadPart);
-
-        HANDLE mapping = CreateFileMappingA(
-            file, nullptr, PAGE_READONLY, 0, 0, nullptr
-        );
-
-        CloseHandle(file);
-
-        if (!mapping)
-            return cgltf_result_io_error;
-
-        *data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-
-        CloseHandle(mapping);
-
-        if (!*data)
-        return cgltf_result_io_error;
-#else
-        int fd = open(path, O_RDONLY);
-
-        if (fd < 0) return cgltf_result_file_not_found;
-
-        struct stat info{};
-
-        if (fstat(fd, &info) != 0 || info.st_size <= 0) {
-            close(fd);
-            return cgltf_result_io_error;
-        }
-
-        *size = static_cast<cgltf_size>(info.st_size);
-
-        *data = mmap(
-            nullptr, *size, PROT_READ, MAP_PRIVATE, fd, 0
-        );
-
-        close(fd);
-
-        if (*data == MAP_FAILED) return cgltf_result_io_error;
-#endif
-
-        return cgltf_result_success;
-    }
-
-    static void unmap(
-        const cgltf_memory_options *,
-        const cgltf_file_options *,
-        void *data,
-        cgltf_size size)
-    {
-        if (!data) return;
-
-#ifdef _WIN32
-        UnmapViewOfFile(data);
-#else
-        munmap(data, size);
-#endif
-    }
-
-    using GLB = std::unique_ptr<cgltf_data, decltype(&cgltf_free)>;
-
-    static GLB load(const char *path)
-    {
-        cgltf_options options{};
-        options.type = cgltf_file_type_glb;
-        options.file.read = map;
-        options.file.release = unmap;
-
-        cgltf_data *raw = nullptr;
-
-        if (cgltf_parse_file(&options, path, &raw) != cgltf_result_success) 
-            throw std::runtime_error("GLB parsing failed");
-
-        GLB scene(raw, cgltf_free);
-
-        if (scene->buffers_count != 1 || scene->buffers[0].uri != nullptr || scene->bin == nullptr)
-            throw std::runtime_error("Expected embedded GLB buffer");
-
-        if (cgltf_load_buffers(&options, scene.get(), nullptr) != cgltf_result_success)
-            throw std::runtime_error("GLB buffer loading failed");
-
-        return scene;
-    }
-
-    using Scene = std::unique_ptr<nanite_scene, decltype(&nanite_scene_destroy)>;
+    using NaniteScene = std::unique_ptr<nanite_scene, decltype(&nanite_scene_destroy)>;
 
     static void check(int ok)
     {
         if (!ok) throw std::runtime_error(nanite_error());
     }
 
-    static std::vector<float> unpack(const cgltf_accessor *a, size_t n, size_t components)
+    class Scene
     {
-        if (!a) return {};
-        if (a->count != n || cgltf_num_components(a->type) != components 
-            || (a->buffer_view && a->buffer_view->has_meshopt_compression) 
-            || n > std::numeric_limits<size_t>::max() / components)
-            throw std::runtime_error("Unsupported GLB attribute");
+    private:
+        scene::Data _source;
+        NaniteScene _nanite{nullptr, nanite_scene_destroy};
 
-        std::vector<float> data(n * components);
-
-        if (cgltf_accessor_unpack_floats(a, data.data(), data.size()) != data.size())
-            throw std::runtime_error("Attribute unpack failed");
-
-        return data;
-    }
-
-    static uint add_mesh(nanite_scene *scene, const cgltf_data &model, const cgltf_primitive &p)
-    {
-        auto *pos = cgltf_find_accessor(&p, cgltf_attribute_type_position, 0);
-
-        if (!pos 
-            || !pos->count 
-            || pos->type != cgltf_type_vec3 
-            || p.has_draco_mesh_compression 
-            || p.targets_count 
-            || (p.indices && p.indices->buffer_view && p.indices->buffer_view->has_meshopt_compression))
-            throw std::runtime_error("Unsupported GLB primitive");
-
-        auto positions = unpack(pos, pos->count, 3);
-        auto normals = unpack(cgltf_find_accessor(&p, cgltf_attribute_type_normal, 0), pos->count, 3);
-        auto uvs = unpack(cgltf_find_accessor(&p, cgltf_attribute_type_texcoord, 0), pos->count, 2);
-        std::vector<uint32_t> indices;
-
-        if (p.indices) 
+        void _build_nanite()
         {
-            if (!p.indices->count) throw std::runtime_error("Empty index accessor");
+            if (_nanite) return;
+            if (_source.meshes.empty() || _source.instances.empty())
+                throw std::runtime_error("USD scene contains no supported mesh instances");
 
-            indices.resize(p.indices->count);
+            NaniteScene built(nanite_scene_create(), nanite_scene_destroy);
+            check(bool(built));
 
-            if (cgltf_accessor_unpack_indices(p.indices, indices.data(), sizeof(uint32_t), indices.size()) != indices.size())
-                throw std::runtime_error("Index unpack failed");
+            std::vector<uint32_t> meshIds;
+            meshIds.reserve(_source.meshes.size());
+            for (const auto &source : _source.meshes)
+            {
+                nanite_mesh mesh{};
+                mesh.vertex_count = source.positions.size() / 3u;
+                mesh.positions = source.positions.data();
+                mesh.normals = source.normals.empty() ? nullptr : source.normals.data();
+                mesh.uvs = source.uvs.empty() ? nullptr : source.uvs.data();
+                mesh.index_count = source.indices.size();
+                mesh.indices = source.indices.empty() ? nullptr : source.indices.data();
+                mesh.material_id = source.material_id;
+
+                const scene::Material *material = source.material_id < _source.materials.size()
+                    ? &_source.materials[source.material_id]
+                    : nullptr;
+                if (material)
+                    std::copy(material->base_color.begin(), material->base_color.end(),
+                              mesh.base_color);
+                else {
+                    mesh.base_color[0] = mesh.base_color[1] = mesh.base_color[2] = 0.7f;
+                    mesh.base_color[3] = 1.0f;
+                }
+
+                uint32_t id = nanite_add_mesh(built.get(), &mesh);
+                check(id != NANITE_INVALID_ID);
+                meshIds.push_back(id);
+            }
+
+            for (const auto &instance : _source.instances)
+            {
+                if (instance.mesh_id >= meshIds.size())
+                    throw std::runtime_error("USD importer produced an invalid mesh reference");
+                check(nanite_add_spatial_instance(
+                    built.get(), meshIds[instance.mesh_id], instance.transform.data(),
+                    instance.chunk_size));
+            }
+            _nanite = std::move(built);
         }
 
-        nanite_mesh mesh{};
-        mesh.vertex_count = pos->count;
-        mesh.positions = positions.data();
-        mesh.normals = normals.empty() ? nullptr : normals.data();
-        mesh.uvs = uvs.empty() ? nullptr : uvs.data();
-        mesh.index_count = indices.size();
-        mesh.indices = indices.empty() ? nullptr : indices.data();
-        mesh.material_id = p.material ? uint(p.material - model.materials) : NANITE_INVALID_ID;
-        
-        mesh.base_color[0] = mesh.base_color[1] = mesh.base_color[2] = .7f;
-        mesh.base_color[3] = 1.f;
+    public:
+        explicit Scene(scene::Data source) : _source(std::move(source)) {}
+        Scene(Scene &&) noexcept = default;
+        Scene &operator=(Scene &&) noexcept = default;
+        Scene(const Scene &) = delete;
+        Scene &operator=(const Scene &) = delete;
 
-        if (p.material && p.material->has_pbr_metallic_roughness) 
+        nanite_scene *get()
         {
-            std::copy_n(p.material->pbr_metallic_roughness.base_color_factor, 3, mesh.base_color);
+            _build_nanite();
+            return _nanite.get();
         }
 
-        uint id = nanite_add_mesh(scene, &mesh);
-        check(id != NANITE_INVALID_ID);
-        return id;
-    }
+        void reset()
+        {
+            _nanite.reset();
+            _source = {};
+        }
+    };
 
-    template<typename F>
-    static void visit_scene_nodes(const cgltf_data &model, F &&visitor)
+    namespace usd_detail
     {
-        auto visit = [&](auto &&self, const cgltf_node *node) -> void {
-            visitor(node);
-            for (size_t i = 0; i < node->children_count; ++i)
-                self(self, node->children[i]);
+        constexpr uint32_t no_attribute = std::numeric_limits<uint32_t>::max();
+
+        struct Vec2
+        {
+            double x, y;
         };
 
-        auto *active = model.scene ? model.scene :
-            (model.scenes_count ? model.scenes : nullptr);
+        struct VertexKey
+        {
+            uint32_t point, normal, uv, color;
+            bool operator==(const VertexKey &) const = default;
+        };
 
-        if (active) {
-            for (size_t i = 0; i < active->nodes_count; ++i)
-                visit(visit, active->nodes[i]);
-        } else {
-            for (size_t i = 0; i < model.nodes_count; ++i)
-                if (!model.nodes[i].parent)
-                    visit(visit, &model.nodes[i]);
-        }
-    }
-
-    static const cgltf_accessor *instance_attribute(
-        const cgltf_node &node, const char *name)
-    {
-        if (!node.has_mesh_gpu_instancing) return nullptr;
-
-        for (size_t i = 0; i < node.mesh_gpu_instancing.attributes_count; ++i) {
-            const auto &attribute = node.mesh_gpu_instancing.attributes[i];
-            if (attribute.name && std::strcmp(attribute.name, name) == 0)
-                return attribute.data;
-        }
-        return nullptr;
-    }
-
-    static size_t instance_count(const cgltf_node &node)
-    {
-        if (!node.has_mesh_gpu_instancing) return 1;
-
-        size_t count = 0;
-        bool have_count = false;
-        for (size_t i = 0; i < node.mesh_gpu_instancing.attributes_count; ++i) {
-            const auto &attribute = node.mesh_gpu_instancing.attributes[i];
-            if (!attribute.name || !attribute.data)
-                throw std::runtime_error("Invalid EXT_mesh_gpu_instancing attribute");
-
-            if (std::strcmp(attribute.name, "TRANSLATION") != 0 &&
-                std::strcmp(attribute.name, "ROTATION") != 0 &&
-                std::strcmp(attribute.name, "SCALE") != 0)
-                throw std::runtime_error(
-                    "Unsupported EXT_mesh_gpu_instancing attribute");
-
-            if (have_count && attribute.data->count != count)
-                throw std::runtime_error(
-                    "EXT_mesh_gpu_instancing attribute counts do not match");
-            count = attribute.data->count;
-            have_count = true;
-        }
-
-        if (!node.mesh_gpu_instancing.attributes_count)
-            throw std::runtime_error(
-                "EXT_mesh_gpu_instancing has no transform attributes");
-        return count;
-    }
-
-    static uint64_t mesh_triangle_count(const cgltf_mesh &mesh)
-    {
-        uint64_t triangles = 0;
-        for (size_t i = 0; i < mesh.primitives_count; ++i) {
-            const auto &primitive = mesh.primitives[i];
-            if (primitive.type != cgltf_primitive_type_triangles) continue;
-
-            auto *positions = cgltf_find_accessor(
-                &primitive, cgltf_attribute_type_position, 0);
-            uint64_t count = primitive.indices ? primitive.indices->count :
-                (positions ? positions->count : 0);
-            triangles += count / 3;
-        }
-        return triangles;
-    }
-
-    static void check_scene_size(const cgltf_data &model)
-    {
-        constexpr uint64_t max_instances = 20'000'000;
-        constexpr uint64_t max_unique_triangles = 50'000'000;
-        constexpr uint64_t max_value = std::numeric_limits<uint64_t>::max();
-
-        uint64_t instances = 0;
-        uint64_t unique_triangles = 0;
-        std::vector<uint8_t> counted_meshes(model.meshes_count, 0u);
-        visit_scene_nodes(model, [&](const cgltf_node *node) {
-            if (node->skin)
-                throw std::runtime_error(
-                    "Nanite import does not support skinned nodes");
-            if (!node->mesh) return;
-
-            uint64_t count = instance_count(*node);
-            instances = count > max_value - instances ? max_value : instances + count;
-            size_t mesh_id = size_t(node->mesh - model.meshes);
-            if (!counted_meshes[mesh_id]) {
-                uint64_t mesh_triangles = mesh_triangle_count(*node->mesh);
-                unique_triangles = mesh_triangles > max_value - unique_triangles
-                    ? max_value : unique_triangles + mesh_triangles;
-                counted_meshes[mesh_id] = 1u;
+        struct VertexKeyHash
+        {
+            size_t operator()(const VertexKey &v) const noexcept
+            {
+                size_t h = v.point;
+                h = (h * 16777619u) ^ v.normal;
+                h = (h * 16777619u) ^ v.uv;
+                h = (h * 16777619u) ^ v.color;
+                return h;
             }
-        });
+        };
 
-        if (instances > max_instances || unique_triangles > max_unique_triangles) {
+        struct MeshBuilder
+        {
+            scene::Mesh mesh;
+            std::unordered_map<VertexKey, uint32_t, VertexKeyHash> vertices;
+        };
+
+        static uint32_t attribute_index(
+            const TfToken &interpolation, uint32_t face, uint32_t point,
+            uint32_t face_vertex)
+        {
+            if (interpolation == UsdGeomTokens->constant) return 0u;
+            if (interpolation == UsdGeomTokens->uniform) return face;
+            if (interpolation == UsdGeomTokens->vertex ||
+                interpolation == UsdGeomTokens->varying) return point;
+            if (interpolation == UsdGeomTokens->faceVarying) return face_vertex;
             throw std::runtime_error(
-                "GLB exceeds the shared Nanite import limits: " +
-                std::to_string(instances) + " placements and " +
-                std::to_string(unique_triangles) + " unique source triangles "
-                "(limits: " + std::to_string(max_instances) +
-                " placements and " + std::to_string(max_unique_triangles) +
-                " unique source triangles).");
+                "USD mesh uses an unsupported attribute interpolation: " +
+                interpolation.GetString());
         }
-    }
 
-    static Scene build(const cgltf_data &model)
-    {
-        check_scene_size(model);
+        static std::vector<std::array<uint32_t, 3>> triangulate_polygon(
+            const VtVec3fArray &points, const VtIntArray &face_vertices,
+            uint32_t begin, uint32_t count)
+        {
+            if (count < 3u)
+                throw std::runtime_error("USD mesh contains a face with fewer than three vertices");
+            std::vector<std::array<uint32_t, 3>> result;
+            result.reserve(count - 2u);
+            if (count == 3u)
+            {
+                result.push_back({begin, begin + 1u, begin + 2u});
+                return result;
+            }
 
-        Scene scene(nanite_scene_create(), nanite_scene_destroy);
-        check(bool(scene));
-        std::vector<std::vector<uint>> ids(model.meshes_count);
-        for (size_t i = 0; i < model.meshes_count; ++i)
-            ids[i].resize(model.meshes[i].primitives_count, NANITE_INVALID_ID);
+            GfVec3d normal(0.0);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const auto &a = points[face_vertices[begin + i]];
+                const auto &b = points[face_vertices[begin + (i + 1u) % count]];
+                normal[0] += (double(a[1]) - b[1]) * (double(a[2]) + b[2]);
+                normal[1] += (double(a[2]) - b[2]) * (double(a[0]) + b[0]);
+                normal[2] += (double(a[0]) - b[0]) * (double(a[1]) + b[1]);
+            }
+            int dropAxis = 0;
+            if (std::abs(normal[1]) > std::abs(normal[dropAxis])) dropAxis = 1;
+            if (std::abs(normal[2]) > std::abs(normal[dropAxis])) dropAxis = 2;
+            if (std::abs(normal[dropAxis]) < 1.e-12)
+                throw std::runtime_error("USD mesh contains a degenerate polygon");
 
-        visit_scene_nodes(model, [&](const cgltf_node *node) {
-            if (!node->mesh) return;
+            std::vector<Vec2> projected(count);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const auto &p = points[face_vertices[begin + i]];
+                if (dropAxis == 0) projected[i] = {p[1], p[2]};
+                else if (dropAxis == 1) projected[i] = {p[0], p[2]};
+                else projected[i] = {p[0], p[1]};
+            }
 
-            float world[16];
-            cgltf_node_transform_world(node, world);
-            auto &mesh_ids = ids[node->mesh - model.meshes];
+            auto cross = [](Vec2 a, Vec2 b, Vec2 c) {
+                return (b.x - a.x) * (c.y - a.y) -
+                       (b.y - a.y) * (c.x - a.x);
+            };
+            double area = 0.0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const auto &a = projected[i];
+                const auto &b = projected[(i + 1u) % count];
+                area += a.x * b.y - b.x * a.y;
+            }
+            if (std::abs(area) < 1.e-12)
+                throw std::runtime_error("USD mesh contains a zero-area polygon");
+            const double winding = area > 0.0 ? 1.0 : -1.0;
 
-            auto add_transformed_mesh = [&](const float *transform) {
-                for (size_t j = 0; j < node->mesh->primitives_count; ++j) {
-                    const auto &primitive = node->mesh->primitives[j];
-                    if (primitive.type != cgltf_primitive_type_triangles) continue;
-
-                    uint &id = mesh_ids[j];
-                    if (id == NANITE_INVALID_ID)
-                        id = add_mesh(scene.get(), model, primitive);
-                    check(nanite_add_spatial_instance(
-                        scene.get(), id, transform, 64.f));
-                }
+            std::vector<uint32_t> remaining(count);
+            for (uint32_t i = 0; i < count; ++i) remaining[i] = i;
+            auto inside_triangle = [&](Vec2 p, Vec2 a, Vec2 b, Vec2 c) {
+                constexpr double epsilon = 1.e-10;
+                const double ab = winding * cross(a, b, p);
+                const double bc = winding * cross(b, c, p);
+                const double ca = winding * cross(c, a, p);
+                return ab >= -epsilon && bc >= -epsilon && ca >= -epsilon;
             };
 
-            if (!node->has_mesh_gpu_instancing) {
-                add_transformed_mesh(world);
-                return;
+            while (remaining.size() > 3u)
+            {
+                bool clipped = false;
+                for (size_t i = 0; i < remaining.size(); ++i)
+                {
+                    const uint32_t prev = remaining[(i + remaining.size() - 1u) % remaining.size()];
+                    const uint32_t curr = remaining[i];
+                    const uint32_t next = remaining[(i + 1u) % remaining.size()];
+                    if (winding * cross(projected[prev], projected[curr], projected[next]) <= 1.e-10)
+                        continue;
+
+                    bool containsVertex = false;
+                    for (uint32_t candidate : remaining)
+                    {
+                        if (candidate == prev || candidate == curr || candidate == next) continue;
+                        if (inside_triangle(projected[candidate], projected[prev],
+                                            projected[curr], projected[next]))
+                        {
+                            containsVertex = true;
+                            break;
+                        }
+                    }
+                    if (containsVertex) continue;
+
+                    result.push_back({begin + prev, begin + curr, begin + next});
+                    remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(i));
+                    clipped = true;
+                    break;
+                }
+                if (!clipped)
+                    throw std::runtime_error(
+                        "USD polygon cannot be triangulated (it may be self-intersecting)");
+            }
+            result.push_back({begin + remaining[0], begin + remaining[1], begin + remaining[2]});
+            return result;
+        }
+
+        static uint32_t material_id(
+            const UsdShadeMaterial &material, scene::Data &data,
+            std::unordered_map<std::string, uint32_t> &cache)
+        {
+            if (!material) return 0u;
+            const std::string path = material.GetPath().GetString();
+            if (auto found = cache.find(path); found != cache.end()) return found->second;
+
+            scene::Material imported;
+            imported.name = material.GetPrim().GetName().GetString();
+            for (const UsdPrim &child : material.GetPrim().GetChildren())
+            {
+                UsdShadeShader shader(child);
+                if (!shader) continue;
+                TfToken shaderId;
+                if (!shader.GetIdAttr().Get(&shaderId) ||
+                    shaderId != TfToken("UsdPreviewSurface")) continue;
+
+                GfVec3f color;
+                auto diffuse = shader.GetInput(TfToken("diffuseColor"));
+                if (diffuse && diffuse.Get(&color))
+                {
+                    imported.base_color[0] = color[0];
+                    imported.base_color[1] = color[1];
+                    imported.base_color[2] = color[2];
+                }
+                float opacity = 1.0f;
+                auto opacityInput = shader.GetInput(TfToken("opacity"));
+                if (opacityInput) opacityInput.Get(&opacity);
+                imported.base_color[3] = opacity;
+                auto metallic = shader.GetInput(TfToken("metallic"));
+                if (metallic) metallic.Get(&imported.metallic);
+                auto roughness = shader.GetInput(TfToken("roughness"));
+                if (roughness) roughness.Get(&imported.roughness);
+                break;
             }
 
-            size_t count = instance_count(*node);
-            auto *translation_accessor = instance_attribute(*node, "TRANSLATION");
-            auto *rotation_accessor = instance_attribute(*node, "ROTATION");
-            auto *scale_accessor = instance_attribute(*node, "SCALE");
-            auto translations = unpack(translation_accessor, count, 3);
-            auto rotations = unpack(rotation_accessor, count, 4);
-            auto scales = unpack(scale_accessor, count, 3);
+            const uint32_t id = static_cast<uint32_t>(data.materials.size());
+            data.materials.emplace_back(std::move(imported));
+            cache.emplace(path, id);
+            return id;
+        }
 
-            cgltf_node instance{};
-            instance.rotation[3] = 1.f;
-            instance.scale[0] = instance.scale[1] = instance.scale[2] = 1.f;
+        static uint32_t append_vertex(
+            MeshBuilder &builder, const VertexKey &key,
+            const VtVec3fArray &points, const VtVec3fArray &normals,
+            const VtVec2fArray &uvs, const VtValue &colors,
+            bool color3, bool color4)
+        {
+            if (auto found = builder.vertices.find(key); found != builder.vertices.end())
+                return found->second;
 
-            for (size_t i = 0; i < count; ++i) {
-                if (translation_accessor)
-                    std::copy_n(translations.data() + i * 3, 3,
-                                instance.translation);
-                if (rotation_accessor)
-                    std::copy_n(rotations.data() + i * 4, 4,
-                                instance.rotation);
-                if (scale_accessor)
-                    std::copy_n(scales.data() + i * 3, 3,
-                                instance.scale);
+            const uint32_t id = static_cast<uint32_t>(builder.mesh.positions.size() / 3u);
+            const auto &position = points[key.point];
+            builder.mesh.positions.insert(builder.mesh.positions.end(),
+                {position[0], position[1], position[2]});
+            if (!normals.empty())
+            {
+                const auto &normal = normals[key.normal];
+                builder.mesh.normals.insert(builder.mesh.normals.end(),
+                    {normal[0], normal[1], normal[2]});
+            }
+            if (!uvs.empty())
+            {
+                const auto &uv = uvs[key.uv];
+                builder.mesh.uvs.insert(builder.mesh.uvs.end(), {uv[0], uv[1]});
+            }
+            if (color3)
+            {
+                const auto &values = colors.UncheckedGet<VtVec3fArray>();
+                const auto &color = values[key.color];
+                builder.mesh.colors.insert(builder.mesh.colors.end(),
+                    {color[0], color[1], color[2], 1.0f});
+            }
+            else if (color4)
+            {
+                const auto &values = colors.UncheckedGet<VtVec4fArray>();
+                const auto &color = values[key.color];
+                builder.mesh.colors.insert(builder.mesh.colors.end(),
+                    {color[0], color[1], color[2], color[3]});
+            }
+            builder.vertices.emplace(key, id);
+            return id;
+        }
 
-                float local[16];
-                float transform[16];
-                cgltf_node_transform_local(&instance, local);
-                for (size_t column = 0; column < 4; ++column) {
-                    for (size_t row = 0; row < 4; ++row) {
-                        transform[column * 4 + row] = 0.f;
-                        for (size_t k = 0; k < 4; ++k)
-                            transform[column * 4 + row] +=
-                                world[k * 4 + row] * local[column * 4 + k];
+        static std::vector<uint32_t> import_mesh(
+            const UsdGeomMesh &mesh, scene::Data &data,
+            std::unordered_map<std::string, uint32_t> &materials,
+            std::unordered_map<std::string, std::vector<uint32_t>> &meshCache)
+        {
+            const std::string path = mesh.GetPath().GetString();
+            if (auto found = meshCache.find(path); found != meshCache.end())
+                return found->second;
+
+            TfToken subdivision;
+            mesh.GetSubdivisionSchemeAttr().Get(&subdivision);
+            if (!subdivision.IsEmpty() && subdivision != UsdGeomTokens->none)
+                throw std::runtime_error(
+                    "USD subdivision surfaces need to be tessellated before Nanite import: " + path);
+
+            VtVec3fArray points;
+            VtIntArray faceCounts, faceVertices;
+            if (!mesh.GetPointsAttr().Get(&points, UsdTimeCode::Default()) || points.empty() ||
+                !mesh.GetFaceVertexCountsAttr().Get(&faceCounts, UsdTimeCode::Default()) ||
+                !mesh.GetFaceVertexIndicesAttr().Get(&faceVertices, UsdTimeCode::Default()))
+                throw std::runtime_error("USD mesh is missing points or topology: " + path);
+
+            size_t cornerCount = 0u;
+            for (int count : faceCounts)
+            {
+                if (count < 3) throw std::runtime_error("USD mesh face has fewer than three corners: " + path);
+                cornerCount += static_cast<size_t>(count);
+            }
+            if (cornerCount != faceVertices.size())
+                throw std::runtime_error("USD mesh face topology has mismatched counts: " + path);
+
+            VtIntArray holeIndices;
+            mesh.GetHoleIndicesAttr().Get(&holeIndices, UsdTimeCode::Default());
+            std::unordered_set<uint32_t> holes;
+            for (int hole : holeIndices)
+            {
+                if (hole < 0 || static_cast<size_t>(hole) >= faceCounts.size())
+                    throw std::runtime_error("USD mesh hole index is out of range: " + path);
+                holes.insert(static_cast<uint32_t>(hole));
+            }
+
+            VtVec3fArray normals;
+            mesh.GetNormalsAttr().Get(&normals, UsdTimeCode::Default());
+            const TfToken normalInterpolation = mesh.GetNormalsInterpolation();
+            UsdGeomPrimvarsAPI primvars(mesh.GetPrim());
+            UsdGeomPrimvar st = primvars.GetPrimvar(TfToken("st"));
+            UsdGeomPrimvar displayColor = primvars.GetPrimvar(TfToken("displayColor"));
+            VtVec2fArray uvs;
+            if (st && !st.ComputeFlattened(&uvs, UsdTimeCode::Default()))
+                throw std::runtime_error("Could not flatten USD st primvar: " + path);
+
+            VtValue colors;
+            bool color3 = false, color4 = false;
+            if (displayColor)
+                displayColor.ComputeFlattened(&colors, UsdTimeCode::Default());
+            if (colors.IsHolding<VtVec3fArray>()) color3 = true;
+            else if (colors.IsHolding<VtVec4fArray>()) color4 = true;
+            else if (!colors.IsEmpty())
+                throw std::runtime_error("USD displayColor must contain float3 or float4 values: " + path);
+
+            uint32_t defaultMaterial = material_id(
+                UsdShadeMaterialBindingAPI(mesh.GetPrim()).ComputeBoundMaterial(),
+                data, materials);
+            std::vector<uint32_t> faceMaterials(faceCounts.size(), defaultMaterial);
+            std::vector<uint8_t> assigned(faceCounts.size(), 0u);
+            for (const UsdPrim &child : mesh.GetPrim().GetChildren())
+            {
+                UsdGeomSubset subset(child);
+                if (!subset) continue;
+                TfToken family, elementType;
+                subset.GetFamilyNameAttr().Get(&family);
+                subset.GetElementTypeAttr().Get(&elementType);
+                if (family != UsdShadeTokens->materialBind || elementType != UsdGeomTokens->face)
+                    continue;
+                const uint32_t subsetMaterial = material_id(
+                    UsdShadeMaterialBindingAPI(child).ComputeBoundMaterial(), data, materials);
+                VtIntArray faces;
+                if (!subset.GetIndicesAttr().Get(&faces, UsdTimeCode::Default()))
+                    continue;
+                for (int face : faces)
+                {
+                    if (face < 0 || static_cast<size_t>(face) >= faceCounts.size())
+                        throw std::runtime_error("USD material subset face is out of range: " + path);
+                    if (assigned[static_cast<size_t>(face)])
+                        throw std::runtime_error("USD material face subsets overlap: " + path);
+                    assigned[static_cast<size_t>(face)] = 1u;
+                    faceMaterials[static_cast<size_t>(face)] = subsetMaterial;
+                }
+            }
+
+            TfToken orientation;
+            mesh.GetOrientationAttr().Get(&orientation);
+            const bool flipWinding = orientation == UsdGeomTokens->leftHanded;
+            std::unordered_map<uint32_t, MeshBuilder> builders;
+            uint32_t faceCornerOffset = 0u;
+            for (uint32_t face = 0; face < faceCounts.size(); ++face)
+            {
+                const uint32_t count = static_cast<uint32_t>(faceCounts[face]);
+                if (!holes.contains(face))
+                {
+                    auto triangles = triangulate_polygon(
+                        points, faceVertices, faceCornerOffset, count);
+                    auto &builder = builders[faceMaterials[face]];
+                    builder.mesh.material_id = faceMaterials[face];
+                    for (auto triangle : triangles)
+                    {
+                        if (flipWinding) std::swap(triangle[1], triangle[2]);
+                        for (uint32_t corner : triangle)
+                        {
+                            const int point = faceVertices[corner];
+                            if (point < 0 || static_cast<size_t>(point) >= points.size())
+                                throw std::runtime_error("USD mesh point index is out of range: " + path);
+                            const uint32_t pointIndex = static_cast<uint32_t>(point);
+                            const uint32_t normalIndex = normals.empty() ? no_attribute :
+                                attribute_index(normalInterpolation, face, pointIndex, corner);
+                            const uint32_t uvIndex = uvs.empty() ? no_attribute :
+                                attribute_index(st.GetInterpolation(), face, pointIndex, corner);
+                            const uint32_t colorIndex = (!color3 && !color4) ? no_attribute :
+                                attribute_index(displayColor.GetInterpolation(), face, pointIndex, corner);
+                            if (normalIndex != no_attribute && normalIndex >= normals.size())
+                                throw std::runtime_error("USD normal index is out of range: " + path);
+                            if (uvIndex != no_attribute && uvIndex >= uvs.size())
+                                throw std::runtime_error("USD st index is out of range: " + path);
+                            const size_t colorCount = color3
+                                ? colors.UncheckedGet<VtVec3fArray>().size()
+                                : color4 ? colors.UncheckedGet<VtVec4fArray>().size() : 0u;
+                            if (colorIndex != no_attribute && colorIndex >= colorCount)
+                                throw std::runtime_error("USD displayColor index is out of range: " + path);
+                            builder.mesh.indices.push_back(append_vertex(
+                                builder,
+                                {pointIndex, normalIndex, uvIndex, colorIndex},
+                                points, normals, uvs, colors, color3, color4));
+                        }
                     }
                 }
-                add_transformed_mesh(transform);
+                faceCornerOffset += count;
             }
-        });
-        return scene;
+
+            std::vector<uint32_t> meshIds;
+            for (auto &[id, builder] : builders)
+            {
+                if (builder.mesh.indices.empty()) continue;
+                meshIds.push_back(static_cast<uint32_t>(data.meshes.size()));
+                data.meshes.emplace_back(std::move(builder.mesh));
+            }
+            meshCache.emplace(path, meshIds);
+            return meshIds;
+        }
+
+        static std::array<float, 16> to_nanite_matrix(const GfMatrix4d &matrix)
+        {
+            std::array<float, 16> result{};
+            for (size_t column = 0; column < 4u; ++column)
+                for (size_t row = 0; row < 4u; ++row)
+                    result[column * 4u + row] = static_cast<float>(matrix[column][row]);
+            return result;
+        }
+
+        static GfMatrix4d scene_conversion(const UsdStageRefPtr &stage)
+        {
+            const double meters = UsdGeomGetStageMetersPerUnit(stage);
+            if (!std::isfinite(meters) || meters <= 0.0)
+                throw std::runtime_error("USD stage has an invalid metersPerUnit value");
+            GfMatrix4d unit(1.0);
+            unit.SetScale(meters);
+            GfMatrix4d basis(1.0);
+            const TfToken up = UsdGeomGetStageUpAxis(stage);
+            if (up == UsdGeomTokens->z)
+                basis.SetRotate(GfRotation(GfVec3d(1.0, 0.0, 0.0), -90.0));
+            else if (up == UsdGeomTokens->x)
+                basis.SetRotate(GfRotation(GfVec3d(0.0, 0.0, 1.0), 90.0));
+            else if (up != UsdGeomTokens->y)
+                throw std::runtime_error("USD stage has an unsupported upAxis: " + up.GetString());
+            return unit * basis;
+        }
+
+        static void add_instance(
+            scene::Data &data, const std::vector<uint32_t> &meshIds,
+            const GfMatrix4d &transform)
+        {
+            const auto packed = to_nanite_matrix(transform);
+            for (uint32_t meshId : meshIds)
+                data.instances.push_back({meshId, packed, 64.0f});
+        }
+
+        static scene::Data import_stage(const UsdStageRefPtr &stage)
+        {
+            scene::Data data;
+            data.materials.emplace_back(); // Stable fallback material at index zero.
+            std::unordered_map<std::string, uint32_t> materialCache;
+            materialCache.emplace(std::string{}, 0u);
+            std::unordered_map<std::string, std::vector<uint32_t>> meshCache;
+            const GfMatrix4d conversion = scene_conversion(stage);
+            UsdGeomXformCache xforms(UsdTimeCode::Default());
+
+            std::vector<UsdGeomPointInstancer> pointInstancers;
+            std::unordered_set<std::string> pointPrototypeRoots;
+            for (const UsdPrim &prim : UsdPrimRange(
+                     stage->GetPseudoRoot(), UsdTraverseInstanceProxies()))
+            {
+                UsdGeomPointInstancer instancer(prim);
+                if (!instancer) continue;
+                pointInstancers.emplace_back(instancer);
+                SdfPathVector prototypes;
+                instancer.GetPrototypesRel().GetTargets(&prototypes);
+                for (const auto &path : prototypes)
+                    pointPrototypeRoots.insert(path.GetString());
+            }
+
+            for (const UsdPrim &prim : UsdPrimRange(
+                     stage->GetPseudoRoot(), UsdTraverseInstanceProxies()))
+            {
+                UsdGeomMesh mesh(prim);
+                if (!mesh) continue;
+                bool isPointPrototype = false;
+                for (const auto &root : pointPrototypeRoots)
+                {
+                    if (prim.GetPath().HasPrefix(SdfPath(root)))
+                    {
+                        isPointPrototype = true;
+                        break;
+                    }
+                }
+                if (isPointPrototype) continue;
+
+                UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
+                UsdGeomMesh sourceMesh(sourcePrim);
+                if (!sourceMesh)
+                    throw std::runtime_error("USD instance proxy has no source mesh: " +
+                                             prim.GetPath().GetString());
+                auto meshIds = import_mesh(sourceMesh, data, materialCache, meshCache);
+                add_instance(data, meshIds,
+                    xforms.GetLocalToWorldTransform(prim) * conversion);
+            }
+
+            for (const auto &instancer : pointInstancers)
+            {
+                VtIntArray protoIndices;
+                if (!instancer.GetProtoIndicesAttr().Get(
+                        &protoIndices, UsdTimeCode::Default()))
+                    throw std::runtime_error("USD PointInstancer is missing protoIndices: " +
+                                             instancer.GetPath().GetString());
+                VtArray<GfMatrix4d> instanceTransforms;
+                if (!instancer.ComputeInstanceTransformsAtTime(
+                        &instanceTransforms, UsdTimeCode::Default(), UsdTimeCode::Default(),
+                        UsdGeomPointInstancer::IncludeProtoXform,
+                        UsdGeomPointInstancer::IgnoreMask))
+                    throw std::runtime_error("Could not evaluate USD PointInstancer transforms: " +
+                                             instancer.GetPath().GetString());
+                if (instanceTransforms.size() != protoIndices.size())
+                    throw std::runtime_error("USD PointInstancer transform count mismatch: " +
+                                             instancer.GetPath().GetString());
+                const auto mask = instancer.ComputeMaskAtTime(UsdTimeCode::Default());
+                if (!mask.empty() && mask.size() != protoIndices.size())
+                    throw std::runtime_error("USD PointInstancer mask count mismatch: " +
+                                             instancer.GetPath().GetString());
+                SdfPathVector prototypePaths;
+                instancer.GetPrototypesRel().GetTargets(&prototypePaths);
+                std::vector<std::vector<std::pair<std::vector<uint32_t>, GfMatrix4d>>> prototypes;
+                prototypes.resize(prototypePaths.size());
+                for (size_t prototypeIndex = 0; prototypeIndex < prototypePaths.size(); ++prototypeIndex)
+                {
+                    UsdPrim root = stage->GetPrimAtPath(prototypePaths[prototypeIndex]);
+                    if (!root)
+                        throw std::runtime_error("USD PointInstancer prototype is missing: " +
+                                                 prototypePaths[prototypeIndex].GetString());
+                    for (const UsdPrim &prim : UsdPrimRange(root, UsdTraverseInstanceProxies()))
+                    {
+                        UsdGeomMesh mesh(prim);
+                        if (!mesh) continue;
+                        UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
+                        UsdGeomMesh sourceMesh(sourcePrim);
+                        auto meshIds = import_mesh(sourceMesh, data, materialCache, meshCache);
+                        bool resets = false;
+                        GfMatrix4d relative = xforms.ComputeRelativeTransform(prim, root, &resets);
+                        prototypes[prototypeIndex].emplace_back(std::move(meshIds), relative);
+                    }
+                }
+
+                const GfMatrix4d instancerWorld =
+                    xforms.GetLocalToWorldTransform(instancer.GetPrim());
+                for (size_t i = 0; i < protoIndices.size(); ++i)
+                {
+                    if (!mask.empty() && !mask[i]) continue;
+                    const int prototypeIndex = protoIndices[i];
+                    if (prototypeIndex < 0 ||
+                        static_cast<size_t>(prototypeIndex) >= prototypes.size())
+                        throw std::runtime_error("USD PointInstancer protoIndex is out of range: " +
+                                                 instancer.GetPath().GetString());
+                    for (const auto &[meshIds, relative] : prototypes[prototypeIndex])
+                        add_instance(data, meshIds,
+                            relative * instanceTransforms[i] * instancerWorld * conversion);
+                }
+            }
+
+            if (data.meshes.empty() || data.instances.empty())
+                throw std::runtime_error("USD stage contains no supported UsdGeomMesh instances");
+            return data;
+        }
+    }
+
+    static void register_usd_plugins(const char *executable)
+    {
+        namespace fs = std::filesystem;
+        if (!executable || !*executable)
+            throw std::runtime_error("Cannot locate the USD runtime plugin directory");
+        const fs::path directory = fs::absolute(executable).parent_path() / "usd";
+        if (!fs::is_directory(directory))
+            throw std::runtime_error("USD plugin directory is missing: " + directory.string());
+
+        auto &registry = PlugRegistry::GetInstance();
+        for (const auto &entry : fs::recursive_directory_iterator(directory))
+        {
+            if (entry.is_regular_file() && entry.path().filename() == "plugInfo.json")
+                registry.RegisterPlugins(entry.path().string());
+        }
     }
 
     static Scene load_scene(const char *path)
     {
-        auto model = load(path);
-        return build(*model);
+        if (!path || !*path) throw std::runtime_error("A USD scene path is required");
+        const std::filesystem::path file(path);
+        std::string extension = file.extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (extension == ".glb" || extension == ".gltf")
+            throw std::runtime_error(
+                "GLB is an interchange format. Convert the scene to USD before runtime loading.");
+
+        // This first importer intentionally loads the composed stage in full;
+        // Nanite's geometry pages then stream from CPU storage to GPU residency.
+        // USD payload-to-Nanite asynchronous streaming is a separate follow-up.
+        UsdStageRefPtr stage = UsdStage::Open(
+            std::filesystem::absolute(file).string(), UsdStage::LoadAll);
+        if (!stage)
+            throw std::runtime_error("OpenUSD could not open scene: " + file.string());
+        return Scene(usd_detail::import_stage(stage));
     }
 }
