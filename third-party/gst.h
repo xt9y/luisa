@@ -230,8 +230,10 @@ struct Transport {
                 uint32_t k=0;
                 for(uint32_t j=0;j<n;++j){
                     if(k&&std::abs(double(h[j].z)-h[k-1].z)<t.cell*1.e-7&&
-                       h[j].key==h[k-1].key&&h[j].material==h[k-1].material&&
-                       h[j].front==h[k-1].front)continue;
+                       (h[j].key&0x3ffffu)==(h[k-1].key&0x3ffffu)&&
+                       h[j].material==h[k-1].material&&
+                       std::abs(double(h[j].nx)*h[k-1].nx+double(h[j].ny)*h[k-1].ny+
+                                double(h[j].nz)*h[k-1].nz)>.99999)continue;
                     h[k++]=h[j];
                 }
                 n=k;
@@ -242,7 +244,9 @@ struct Transport {
                     V world=p.center+p.u*x+p.v*y+p.d*double(h[j].z);
                     V normal{h[j].nx,h[j].ny,h[j].nz};
                     if(!h[j].front)normal=normal*(-1.);
-                    const uint32_t forward_key=t.key(world,axis(normal));
+                    // Reuse the FP64 raster classification, avoiding cell-boundary
+                    // rounding changes when depth is recovered from FP32.
+                    const uint32_t forward_key=h[j].front?h[j].key:(h[j].key^(1u<<18u));
                     const uint32_t backward_key=forward_key^(1u<<18u);
                     positive[j]=get_patch(forward_key,h[j].material);
                     negative[j]=get_patch(backward_key,h[j].material);
@@ -264,6 +268,11 @@ struct Transport {
             ++t.stats.directions;
             std::fprintf(stderr,"GST: projected direction %u/%u, %zu patches\n",t.stats.directions,direction_count,t.patches.size());
         }
+        // The large per-direction scratch is no longer needed during shadow
+        // construction. Do not retain both peak allocations.
+        std::vector<Hit>().swap(hits);
+        std::vector<uint8_t>().swap(counts);
+        std::vector<uint8_t>().swap(overflow);
         // One independent light-direction depth sweep provides direct shadows.
         // The same nearest-surface samples inject the sunlight into GST.
         t.shadow_projection=t.projection(sun_direction(),config.shadow);
@@ -284,6 +293,7 @@ struct Transport {
                 if(top[i]!=invalid)t.patches[top[i]].sun+=sp.dx*sp.dy/pi;
                 else ++t.stats.unmapped_sun_samples;
             }
+        std::vector<uint32_t>().swap(top);
         if(t.patches.empty()){
             // A geometry/coverage failure must not masquerade as working GI.
             throw std::runtime_error("GST: no resolved surface footprints in imported scene");
@@ -291,6 +301,8 @@ struct Transport {
         const uint32_t n=uint32_t(t.patches.size());
         t.row.assign(size_t(n)+1,0);
         std::vector<std::pair<uint64_t,double>> sorted(edges.begin(),edges.end());
+        std::unordered_map<uint64_t,double>().swap(edges);
+        std::unordered_map<uint64_t,uint32_t>().swap(ids);
         std::sort(sorted.begin(),sorted.end(),[](auto &a,auto &b){return a.first<b.first;});
         for(auto [k,w]:sorted){uint32_t a=uint32_t(k>>32),b=uint32_t(k);++t.row[a+1];if(a!=b)++t.row[b+1];}
         for(uint32_t i=0;i<n;++i)t.row[i+1]+=t.row[i];
