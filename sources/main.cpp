@@ -263,6 +263,8 @@ int main(int, char **argv)
 
         auto buffers = nanite_get_buffers(init::NANITE->renderer);
         auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
+        auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
+            buffers.clusters);
 
         init::SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image) {
             image.write(
@@ -281,8 +283,10 @@ int main(int, char **argv)
 
             if_(id != NANITE_INVALID_ID, [&]
             {
-                luisa::compute::UInt cluster = id / NANITE_CLUSTER_TRIANGLES;
-                luisa::compute::UInt hash = cluster + 1u;
+                luisa::compute::UInt cluster_index = id / NANITE_CLUSTER_TRIANGLES;
+                luisa::compute::UInt4 cluster = clusters->read(cluster_index);
+                luisa::compute::UInt hash =
+                    cluster.x * 0x9e3779b9u + cluster.y + 1u;
 
                 hash ^= hash >> 16u;
                 hash *= 0x7feb352du;

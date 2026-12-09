@@ -13634,7 +13634,6 @@ static auto setup(
             eye, up, height);
 
         Bool want = (group.w == 0u) | (error > lod_pixels);
-        Bool request = want & visible_group;
         for (auto i : dynamic_range(group.z)) {
             UInt parent = shared_parents->read(group.y + i);
             UInt parent_local = parent - mesh.x;
@@ -13643,6 +13642,10 @@ static auto setup(
             });
         }
 
+        // Request only the groups that survive the hierarchy selection. Asking
+        // for every independently desirable level floods the page pool with
+        // pages that cannot be drawn while their parent is inactive.
+        Bool request = want & visible_group;
         Bool resident = pages.table->read(group.x) != INVALID;
         shared_active->write(instance.y + local_group,
                              cast<uint>(want & resident));
