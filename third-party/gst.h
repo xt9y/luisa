@@ -754,9 +754,25 @@ public:
         }
         return result;
     }
-    struct Sample { lc::Float3 indirect;lc::Float sky,weight; };
-    Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,
-                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky) const {
+    struct Sample {
+        lc::Float3 indirect;
+        lc::Float sky,weight,unresolved;
+        lc::Bool gathered;
+    };
+    lc::Float3 radiance(lc::UInt patch,lc::UInt material,lc::Float3 sun,lc::Float3 sky,
+                        bool outgoing) const {
+        using namespace lc;
+        Float3 r=response_[0]->read(patch).xyz()*sun+
+            response_[1]->read(patch).xyz()*sky+response_[2]->read(patch).xyz();
+        if(outgoing){
+            Float2 f=injection_->read(patch);
+            r+=material_rho(material)*(sun*f.x+sky*f.y)+material_emission(material);
+        }
+        return r;
+    }
+    Sample sample_field(lc::Float3 p,lc::Float3 n,lc::UInt material,
+                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky,
+                  bool outgoing=false,bool check_visibility=true) const {
         using namespace lc;
         Float4 origin=lo_;
         Float3 local=p-origin.xyz();
@@ -791,10 +807,13 @@ public:
                                 *clamp((nd-.65f)/.35f,0.f,1.f)
                                 *clamp(1.f-plane/.35f,0.f,1.f);
                             if_(weight>1.e-8f,[&]{
-                                if(read_bounce) result+=(response_[0]->read(patch).xyz()*sun+
-                                    response_[1]->read(patch).xyz()*sky+response_[2]->read(patch).xyz())*weight;
-                                if(read_sky)env+=injection_->read(patch).y*weight;
-                                total+=weight;
+                                Bool visible=true;
+                                if(check_visibility)visible=support_visible(local,n,patch);
+                                if_(visible,[&]{
+                                    if(read_bounce)result+=radiance(patch,material,sun,sky,outgoing)*weight;
+                                    if(read_sky)env+=injection_->read(patch).y*weight;
+                                    total+=weight;
+                                });
                             });
                         });
                     });
@@ -827,26 +846,106 @@ public:
                             Float distance=dot(delta,delta);
                             Float score=distance+4.f*plane*plane+2.f*(1.f-nd);
                             if_((nd>.65f)&(plane<.35f)&(distance<2.25f)&(score<best),[&]{
-                                best=score;nearest=patch;
+                                Bool visible=true;
+                                if(check_visibility)visible=support_visible(local,n,patch);
+                                if_(visible,[&]{best=score;nearest=patch;});
                             });
                         });
                     });
                 }
             }
             if_(nearest!=invalid,[&]{
-                if(read_bounce)result=response_[0]->read(nearest).xyz()*sun+
-                    response_[1]->read(nearest).xyz()*sky+response_[2]->read(nearest).xyz();
+                if(read_bounce)result=radiance(nearest,material,sun,sky,outgoing);
                 if(read_sky)env=injection_->read(nearest).y;
                 total=1.f;
             });
         }).else_([&]{result/=total;env/=total;});
-        return {result,env,total};
+        return {result,env,total,lc::Float(0.f),lc::Bool(false)};
+    }
+
+    // Deterministic final gathering of the already-solved GST field. A ray is
+    // only a geometric visibility query, never a stochastic bounce solver.
+    // Missing source radiance is counted as unresolved, not as open sky.
+    Sample gather(lc::Float3 p,lc::Float3 n,lc::UInt material,
+                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky) const {
+        using namespace lc;
+        Float3 result=lc::make_float3(0.f);
+        Float env=0.f,total=0.f,missing=0.f;
+        if(exact_visibility_){
+            Float4 origin=lo_;
+            Float3 local=p-origin.xyz();
+            // The same cubed-hemisphere quadrature family as construction.
+            // Use 3x3 Gauss samples on each positive chart, orient to receiver.
+            for(auto j:lc::dynamic_range(27u)){
+                UInt chart=j/9u,ia=(j/3u)%3u,ib=j%3u;
+                Float a=(cast<float>(ia)-1.f)*.7745966692f;
+                Float b=(cast<float>(ib)-1.f)*.7745966692f;
+                Float wa=5.f/9.f,wb=5.f/9.f;
+                if_(ia==1u,[&]{wa=8.f/9.f;});if_(ib==1u,[&]{wb=8.f/9.f;});
+                Float3 d=lc::make_float3(1.f,a,b);
+                if_(chart==1u,[&]{d=lc::make_float3(a,1.f,b);});
+                if_(chart==2u,[&]{d=lc::make_float3(a,b,1.f);});
+                Float length2=dot(d,d);
+                d/=sqrt(length2);
+                Float cosine=dot(d,n);
+                if_(cosine<0.f,[&]{d=-d;cosine=-cosine;});
+                Float w=wa*wb*cosine/(float(pi)*length2*sqrt(length2));
+                if_(w>1.e-7f,[&]{
+                    total+=w;
+                    auto hit=trace(local+n*(epsilon_*3.f),d,trace_distance_,
+                        0u,lc::make_float3(0.f),false);
+                    if_(hit.hit,[&]{
+                        if(read_bounce){
+                            Float3 point=p+n*(epsilon_*3.f)+d*hit.t;
+                            auto source=sample_field(point,hit.normal,hit.material,sun,sky,
+                                true,false,true,true);
+                            if_(source.weight>1.e-8f,[&]{
+                                result+=source.indirect*w;
+                            }).else_([&]{missing+=w;});
+                        }
+                    }).else_([&]{
+                        if(read_sky)env+=w;
+                    });
+                });
+            }
+            if_(total>1.e-8f,[&]{
+                result=material_rho(material)*result/total;
+                env/=total;missing/=total;
+            });
+        }
+        return {result,env,total,missing,lc::Bool(true)};
+    }
+    Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,
+                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky) const {
+        using namespace lc;
+        auto out=sample_field(p,n,material,sun,sky,read_bounce,read_sky);
+        if(exact_visibility_){
+            if_(out.weight<=1.e-8f,[&]{
+                auto g=gather(p,n,material,sun,sky,read_bounce,read_sky);
+                out.indirect=g.indirect;out.sky=g.sky;out.unresolved=g.unresolved;
+                out.gathered=true;
+                // Full failure remains missing. Partial coverage is separately
+                // visible in diagnostics, not silently reported as a pass.
+                if_(g.unresolved<.999f,[&]{out.weight=g.weight;});
+            });
+        }
+        return out;
     }
     lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
     lc::Float3 material_emission(lc::UInt m) const{return source_emission_->read(lc::min(m,materials_-1u)).xyz();}
     lc::Float shadow_visibility(lc::Float3 p,lc::Float3 normal) const {
         using namespace lc;
         Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
+        if(exact_visibility_){
+            Float vis=0.f;
+            if_(dot(normal,d.xyz())>1.e-4f,[&]{
+                Float4 origin=lo_;
+                auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),d.xyz(),
+                    trace_distance_,0u,lc::make_float3(0.f),false);
+                if_(!h.hit,[&]{vis=1.f;});
+            });
+            return vis;
+        }
         Float3 q=p-center.xyz();
         Float x=(dot(q,u.xyz())-rect.x)*rect.z;
         Float y=(dot(q,v.xyz())-rect.y)*rect.w;
