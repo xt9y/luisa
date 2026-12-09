@@ -49,7 +49,7 @@ struct Triangle { V a,b,c; uint32_t material=invalid; };
 struct Config {
     uint32_t cells=48, footprint=160, shadow=2048, layers=48;
     uint32_t max_patches=131072, max_pairs=1500000;
-    uint32_t angular_order=3;
+    uint32_t angular_order=4;
 };
 struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
@@ -166,7 +166,7 @@ struct Transport {
         if(config.cells<2||config.cells>64||config.footprint<8||config.footprint>256||
            config.shadow<8||config.shadow>4096||config.layers<2||config.layers>64||
            config.max_patches<1||config.max_patches>262144||config.max_pairs<1||
-           config.max_pairs>2000000||(config.angular_order!=2&&config.angular_order!=3))
+           config.max_pairs>2000000||(config.angular_order<2||config.angular_order>4))
             throw std::runtime_error("GST invalid transport limits");
         t.cell=std::max({high.x-low.x,high.y-low.y,high.z-low.z,1.e-4})/config.cells;
         t.materials=std::move(mats);t.materials.emplace_back();
@@ -198,9 +198,13 @@ struct Transport {
         std::vector<Hit> hits(pixels*config.layers);
         std::vector<uint8_t> counts(pixels),overflow(pixels);
         const double q=1./std::sqrt(3.);
-        const std::vector<std::pair<double,double>> quadrature=config.angular_order==3
-            ?std::vector<std::pair<double,double>>{{-std::sqrt(3./5.),5./9.},{0.,8./9.},{std::sqrt(3./5.),5./9.}}
-            :std::vector<std::pair<double,double>>{{-q,1.},{q,1.}};
+        const std::vector<std::pair<double,double>> quadrature=config.angular_order==4
+            ?std::vector<std::pair<double,double>>{
+                {-.8611363115940526,.3478548451374538},{-.3399810435848563,.6521451548625461},
+                { .3399810435848563,.6521451548625461},{ .8611363115940526,.3478548451374538}}
+            :config.angular_order==3
+                ?std::vector<std::pair<double,double>>{{-std::sqrt(3./5.),5./9.},{0.,8./9.},{std::sqrt(3./5.),5./9.}}
+                :std::vector<std::pair<double,double>>{{-q,1.},{q,1.}};
         const uint32_t direction_count=3u*config.angular_order*config.angular_order;
         // Integrate an unoriented family of lines. Each opaque sheet has two
         // distinct sides; no energy passes through it. This matches Nanite's
@@ -518,7 +522,45 @@ public:
                 }
             });
         }
-        if_(total>1.e-8f,[&]{result/=total;env/=total;});
+        // A very thin or curved source surface can miss the eight primary
+        // footprint supports. Try nearby supports ONLY in the same source
+        // mesh, with a compatible oriented plane, rather than invent ambient
+        // light or copy coefficients across unrelated geometry.
+        if_(total<=1.e-8f,[&]{
+            Float best=1.e30f;UInt nearest=invalid;
+            Float3 base_cell=floor(clamp(local*origin.w,lc::make_float3(0.f),
+                lc::make_float3(float(cells_-1))));
+            for(auto j:lc::dynamic_range(27u)){
+                Float3 offset=lc::make_float3(cast<float>(j%3u)-1.f,
+                    cast<float>((j/3u)%3u)-1.f,cast<float>(j/9u)-1.f);
+                Float3 q=clamp(base_cell+offset,lc::make_float3(0.f),lc::make_float3(float(cells_-1)));
+                UInt3 c=lc::make_uint3(cast<uint32_t>(q.x),cast<uint32_t>(q.y),cast<uint32_t>(q.z));
+                for(auto axis_id:lc::dynamic_range(3u)){
+                    Float component=n[axis_id];
+                    if_(abs(component)>.35f,[&]{
+                        UInt face=axis_id*2u;
+                        if_(component<0.f,[&]{face+=1u;});
+                        UInt patch=lookup_key(c.x|(c.y<<6u)|(c.z<<12u)|(face<<18u),material);
+                        if_(patch!=invalid,[&]{
+                            Float3 pn=normals_->read(patch).xyz();
+                            Float3 delta=(local-centroids_->read(patch).xyz())*origin.w;
+                            Float plane=abs(dot(delta,pn)),nd=dot(n,pn);
+                            Float distance=dot(delta,delta);
+                            Float score=distance+4.f*plane*plane+2.f*(1.f-nd);
+                            if_((nd>.65f)&(plane<.35f)&(distance<2.25f)&(score<best),[&]{
+                                best=score;nearest=patch;
+                            });
+                        });
+                    });
+                }
+            }
+            if_(nearest!=invalid,[&]{
+                if(read_bounce)result=response_[0]->read(nearest).xyz()*sun+
+                    response_[1]->read(nearest).xyz()*sky+response_[2]->read(nearest).xyz();
+                if(read_sky)env=injection_->read(nearest).y;
+                total=1.f;
+            });
+        }).else_([&]{result/=total;env/=total;});
         return {result,env,total};
     }
     lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
