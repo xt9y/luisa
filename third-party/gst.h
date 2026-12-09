@@ -51,7 +51,7 @@ struct Config {
     uint32_t cells=56, footprint=192, shadow=2048, layers=64;
     uint32_t max_patches=393216, max_pairs=3000000;
     uint32_t angular_order=4;
-    uint32_t visibility_budget_mib=128;
+    uint32_t visibility_budget_mib=512;
 };
 struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
@@ -132,8 +132,16 @@ struct Visibility {
     bool reserve(uint64_t vertex_count,uint64_t triangle_count,size_t budget){
         // Balanced leaves contain 8..16 triangles. A conservative upper bound
         // is 8 bytes of BVH nodes per triangle, plus 16-byte vertex/index records.
-        const uint64_t node_words=(triangle_count/4u+2u)*2u;
+        // Count the exact balanced tree size without allocating any geometry.
+        auto count_nodes=[](auto &&self,uint64_t n)->uint64_t{
+            if(n<=16u)return 1u;
+            return 1u+self(self,n/2u)+self(self,n-n/2u);
+        };
+        const uint64_t node_words=triangle_count?count_nodes(count_nodes,triangle_count)*2u:0u;
         const uint64_t bytes=vertex_count*sizeof(float4)+triangle_count*sizeof(uint4)+node_words*sizeof(float4);
+        std::fprintf(stderr,"GST: original visibility requires %.2f MiB (budget %.2f MiB), %llu vertices, %llu triangles\n",
+            double(bytes)/1048576.,double(budget)/1048576.,
+            (unsigned long long)vertex_count,(unsigned long long)triangle_count);
         if(!vertex_count||!triangle_count||vertex_count>UINT32_MAX||
            triangle_count>16777215u||bytes>budget)return false;
         vertices.reserve(size_t(vertex_count));
@@ -1058,6 +1066,63 @@ public:
             });
         }
         return out;
+    }
+    // Independent diffuse path tracer. No GST coefficients, interpolation,
+    // receiver mapping, or Nanite visibility are consulted.
+    static lc::UInt random_bits(lc::UInt x) {
+        x^=x>>16u;x*=0x7feb352du;x^=x>>15u;x*=0x846ca68bu;x^=x>>16u;
+        return x;
+    }
+    static lc::Float random(lc::UInt &state) {
+        using namespace lc;
+        state=state*747796405u+2891336453u;
+        return cast<float>(random_bits(state)>>8u)*(1.f/16777216.f);
+    }
+    lc::Float3 reference_path(lc::Float3 eye,lc::Float3 direction,lc::Float3 sun,
+                              lc::UInt seed,lc::UInt max_bounces) const {
+        using namespace lc;
+        Float3 radiance=lc::make_float3(0.f);
+        if(exact_visibility_){
+            Float4 origin=lo_,sd=shadow_d_,su=shadow_u_,sv=shadow_v_;
+            Float3 o=eye-origin.xyz(),d=normalize(direction);
+            Float3 throughput=lc::make_float3(1.f);
+            for(auto bounce:lc::dynamic_range(max_bounces)){
+                auto hit=trace(o,d,1.e30f,0u,lc::make_float3(0.f),false);
+                if_(!hit.hit,[&]{break_();});
+                Float3 n=hit.normal,p=o+d*hit.t;
+                Float3 rho=material_rho(hit.material);
+                radiance+=throughput*material_emission(hit.material);
+                // One uniformly chosen sample from the same four solar
+                // directions as GST; unbiased for that discrete light model.
+                UInt light=cast<uint32_t>(random(seed)*4.f);
+                Float sx=-1.f,sy=-1.f;
+                if_((light&1u)!=0u,[&]{sx=1.f;});
+                if_((light&2u)!=0u,[&]{sy=1.f;});
+                Float3 wi=normalize(sd.xyz()+(su.xyz()*sx+sv.xyz()*sy)*.0023213f);
+                Float cosine=dot(n,wi);
+                if_(cosine>0.f,[&]{
+                    auto blocker=trace(p+n*(epsilon_*3.f),wi,trace_distance_,
+                        0u,lc::make_float3(0.f),false,true);
+                    if_(!blocker.hit,[&]{radiance+=throughput*rho*sun*(cosine*float(1./pi));});
+                });
+                throughput*=rho;
+                if_(max(throughput.x,max(throughput.y,throughput.z))<=0.f,[&]{break_();});
+                if_(bounce>=3u,[&]{
+                    Float survival=clamp(max(throughput.x,max(throughput.y,throughput.z)),.05f,.95f);
+                    if_(random(seed)>=survival,[&]{break_();});
+                    throughput/=survival;
+                });
+                // Cosine-weighted Lambertian sampling cancels BRDF*cos/pdf.
+                Float r2=random(seed),phi=2.f*float(pi)*random(seed);
+                Float3 axis=lc::make_float3(0.f,1.f,0.f);
+                if_(abs(n.y)>.9f,[&]{axis=lc::make_float3(1.f,0.f,0.f);});
+                Float3 tangent=normalize(cross(axis,n)),bitangent=cross(n,tangent);
+                Float r=sqrt(r2);
+                d=normalize(tangent*(r*cos(phi))+bitangent*(r*sin(phi))+n*sqrt(max(0.f,1.f-r2)));
+                o=p+n*(epsilon_*3.f);
+            }
+        }
+        return radiance;
     }
     lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
     lc::Float3 material_emission(lc::UInt m) const{return source_emission_->read(lc::min(m,materials_-1u)).xyz();}
