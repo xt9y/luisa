@@ -77,7 +77,8 @@ namespace init
     // Debug pipelines and textures are created only after Begin() returns true.
     Shader SHADERS[] = {
         {"Direct", 1u}, {"Indirect (GST)", 2u}, {"Normals", 3u},
-        {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u}
+        {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u},
+        {"Sun visibility", 7u}, {"Depth consistency", 8u}
     };
     Nanite *NANITE;
 
@@ -163,9 +164,12 @@ namespace renderer
     {
         const auto &data = SCENE->source();
         std::vector<gst::Material> materials;
-        materials.reserve(data.materials.size());
-        for (const auto &m : data.materials)
+        materials.reserve(data.meshes.size());
+        const scene::Material default_material{};
+        for (const auto &mesh : data.meshes)
         {
+            const auto &m = mesh.material_id < data.materials.size()
+                ? data.materials[mesh.material_id] : default_material;
             auto safe = [](float v, float hi) {
                 return std::isfinite(v) ? std::clamp(v, 0.f, hi) : 0.f;
             };
@@ -201,7 +205,7 @@ namespace renderer
                 auto index = [&](size_t i) { return m.indices.empty() ? i : size_t(m.indices[i]); };
                 for (size_t i=0; i+2<count; i+=3)
                     emit(gst::Triangle{position(index(i)), position(index(i+1)),
-                                       position(index(i+2)), m.material_id});
+                                       position(index(i+2)), inst.mesh_id});
             }
         };
         gst::V lo{SCENE_INFO.bounds_min[0], SCENE_INFO.bounds_min[1], SCENE_INFO.bounds_min[2]};
@@ -270,10 +274,13 @@ namespace renderer
                             Float4 r0 = transforms->read(meta.y*3u);
                             Float4 r1 = transforms->read(meta.y*3u+1u);
                             Float4 r2 = transforms->read(meta.y*3u+2u);
+                            auto vertex_index = [&](uint32_t corner)
+                            {
+                                return (packed >> (corner*8u)) & 255u;
+                            };
                             auto position = [&](uint32_t corner)
                             {
-                                UInt vi = (packed >> (corner*8u)) & 255u;
-                                UInt4 v = pool->read(base + vi);
+                                UInt4 v = pool->read(base + vertex_index(corner));
                                 Float3 p = lc::make_float3(as<float>(v.x),as<float>(v.y),as<float>(v.z));
                                 return lc::make_float3(dot(r0.xyz(),p)+r0.w,
                                     dot(r1.xyz(),p)+r1.w,dot(r2.xyz(),p)+r2.w);
@@ -283,38 +290,90 @@ namespace renderer
                             Float n2 = dot(cross_n,cross_n);
                             if_(n2 > 1.e-24f, [&]
                             {
-                                Float3 n = cross_n / sqrt(n2);
-                                if (mode == 3u) color = n*.5f+.5f;
-                                else if (mode == 6u) color = gi.material_rho(meta.w);
-                                else
-                                {
-                                    // Nanite depth is camera-space z, not ray distance.
-                                    Float sx = 2.f*(cast<float>(vxy.x)+.5f)/float(vis.width)-1.f;
-                                    Float sy = 1.f-2.f*(cast<float>(vxy.y)+.5f)/float(vis.height);
-                                    Float3 ray = fwd.xyz()+right.xyz()*(sx*right.w)+up.xyz()*(sy*up.w);
-                                    Float3 p = eye.xyz()+ray*z;
-                                    // The key depends on a world-space surface cell, normal
-                                    // orientation and original material, not a transient LOD ID.
-                                    UInt patch = gi.lookup(p,n,meta.w);
-                                    if (mode == 5u)
-                                    {
-                                        color = lc::make_float3(.8f,.04f,.6f);
-                                        if_(patch != gst::invalid,[&]{color=lc::make_float3(.08f,.75f,.2f);});
-                                    }
-                                    else
-                                    {
-                                        color = lc::make_float3(0.f);
-                                        if_(dot(n,ray)<0.f,[&]
-                                        {
-                                            if (mode == 0u || mode == 1u)
-                                                color += gi.direct(p,n,meta.w,patch,sun.xyz(),sky.xyz());
-                                            if (mode == 0u || mode == 2u)
-                                                color += gi.indirect(patch,sun.xyz(),sky.xyz());
-                                            if (mode == 0u) color += gi.material_emission(meta.w);
+                                // The ID buffer already identifies the actual visible
+                                // triangle. Reconstruct the point on that triangle,
+                                // not on a potentially mismatched depth sample.
+                                Float sx = 2.f*(cast<float>(vxy.x)+.5f)/float(vis.width)-1.f;
+                                Float sy = 1.f-2.f*(cast<float>(vxy.y)+.5f)/float(vis.height);
+                                Float3 ray = fwd.xyz()+right.xyz()*(sx*right.w)+up.xyz()*(sy*up.w);
+                                Float3 geometric = cross_n / sqrt(n2);
+                                Float denom = dot(geometric,ray);
+                                Float hit_z = z;
+                                if_(abs(denom)>1.e-7f,[&]{
+                                    Float t=dot(geometric,a-eye.xyz())/denom;
+                                    if_((t>0.f)&(t<1.e20f),[&]{hit_z=t;});
+                                });
+                                Float3 p = eye.xyz()+ray*hit_z;
+                                // Rasterization has no face culling. Transport now
+                                // represents both opaque sides independently.
+                                if_(dot(geometric,ray)>0.f,[&]{geometric=-geometric;});
+                                Float3 shading=geometric;
+                                // Interpolate stored octahedral vertex normals in
+                                // the actual triangle's barycentric coordinates.
+                                // Transform normals with the inverse-transpose
+                                // (cofactor matrix; orientation aligned below).
+                                UInt4 na=pool->read(base+NANITE_CLUSTER_TRIANGLES+vertex_index(0u));
+                                UInt4 nb=pool->read(base+NANITE_CLUSTER_TRIANGLES+vertex_index(1u));
+                                UInt4 nc=pool->read(base+NANITE_CLUSTER_TRIANGLES+vertex_index(2u));
+                                if_(((na.w&nb.w&nc.w)&1u)!=0u,[&]{
+                                    auto decode=[&](UInt bits){
+                                        Float x=cast<float>(bits&65535u)*(2.f/65535.f)-1.f;
+                                        Float y=cast<float>(bits>>16u)*(2.f/65535.f)-1.f;
+                                        Float zz=1.f-abs(x)-abs(y);
+                                        if_(zz<0.f,[&]{
+                                            Float ox=x,oy=y;
+                                            x=1.f-abs(oy);y=1.f-abs(ox);
+                                            if_(ox<0.f,[&]{x=-x;});
+                                            if_(oy<0.f,[&]{y=-y;});
                                         });
-                                        // Linear radiance -> simple display transform.
-                                        color = max(color,lc::make_float3(0.f));
-                                        color = pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
+                                        return lc::make_float3(x,y,zz);
+                                    };
+                                    Float3 ab=b-a,ac=c-a,ap=p-a;
+                                    // Cross-product barycentrics avoid subtracting
+                                    // nearly equal Gram-matrix determinants.
+                                    Float u=clamp(dot(cross(ap,ac),cross_n)/n2,0.f,1.f);
+                                    Float v=clamp(dot(cross(ab,ap),cross_n)/n2,0.f,1.f);
+                                    Float w=max(0.f,1.f-u-v);
+                                    Float3 local=decode(na.x)*w+decode(nb.x)*u+decode(nc.x)*v;
+                                    Float3 world=lc::make_float3(
+                                        dot(cross(r1.xyz(),r2.xyz()),local),
+                                        dot(cross(r2.xyz(),r0.xyz()),local),
+                                        dot(cross(r0.xyz(),r1.xyz()),local));
+                                    Float len=dot(world,world);
+                                    if_(len>1.e-20f,[&]{
+                                        world/=sqrt(len);
+                                        if_(dot(world,geometric)<0.f,[&]{world=-world;});
+                                        // Do not allow a malformed imported normal
+                                        // to point through the receiver.
+                                        if_(dot(world,geometric)>.05f,[&]{shading=world;});
+                                    });
+                                });
+                                if (mode == 3u) color = shading*.5f+.5f;
+                                else if (mode == 6u) color = gi.material_rho(meta.w);
+                                else if (mode == 7u) {
+                                    Float shadow=gi.shadow_visibility(p,geometric);
+                                    color=lc::make_float3(shadow);
+                                }
+                                else if (mode == 8u) {
+                                    Float error=abs(hit_z-z)/max(abs(z),1.e-5f);
+                                    color=lc::make_float3(clamp(error*1000.f,0.f,1.f),
+                                        1.f-clamp(error*1000.f,0.f,1.f),0.f);
+                                }
+                                else {
+                                    auto sample=gi.sample(p,geometric,meta.w,sun.xyz(),sky.xyz(),
+                                        mode==0u||mode==2u,mode==0u||mode==1u);
+                                    if (mode == 5u) {
+                                        color=lc::make_float3(.8f,.04f,.6f);
+                                        if_(sample.weight>1.e-8f,[&]{color=lc::make_float3(.08f,.75f,.2f);});
+                                    }
+                                    else {
+                                        color=lc::make_float3(0.f);
+                                        if (mode==0u||mode==1u)
+                                            color+=gi.direct(p,geometric,shading,meta.w,sample.sky,sun.xyz(),sky.xyz());
+                                        if (mode==0u||mode==2u) color+=sample.indirect;
+                                        if (mode==0u) color+=gi.material_emission(meta.w);
+                                        color=max(color,lc::make_float3(0.f));
+                                        color=pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
                                     }
                                 }
                             });
@@ -382,7 +441,8 @@ namespace renderer
             ImGui::Text("%.1f FPS",ImGui::GetIO().Framerate);
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
-            ImGui::Text("Footprint approximation / static geometry");
+            ImGui::Text("GST: %u directions / two-sided static transport",GI->stats.directions);
+            ImGui::Text("Unmapped sun samples: %llu",(unsigned long long)GI->stats.unmapped_sun_samples);
             ImGui::Text("Unresolved columns: %llu",(unsigned long long)GI->stats.overflow_columns);
             ImGui::Text("Dropped pairs/patches: %llu / %llu",
                 (unsigned long long)GI->stats.dropped_pairs,(unsigned long long)GI->stats.dropped_patches);
