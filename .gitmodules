@@ -1,9 +1,6 @@
 [submodule "third-party/LuisaCompute"]
 	path = third-party/LuisaCompute
 	url = https://github.com/LuisaGroup/LuisaCompute.git
-[submodule "third-party/meshoptimizer"]
-	path = third-party/meshoptimizer
-	url = https://github.com/zeux/meshoptimizer.git
 [submodule "third-party/OpenUSD"]
 	path = third-party/OpenUSD
 	url = https://github.com/PixarAnimationStudios/OpenUSD.git

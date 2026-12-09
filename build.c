@@ -11,9 +11,6 @@ void build(C_Build *b)
     c_generate(app, "build/openusd-sdk/ready.cpp", "third-party/openusd.cmake",
                "cmake -P third-party/openusd.cmake");
     
-    c_sources(app, "third-party/meshoptimizer/src/*.cpp");
-    c_include(app, "third-party/meshoptimizer/src");
-
     c_sources(app, "sources/main.cpp");
     c_flag(app, "-std=c++20");
     c_flag(app, "-O3");
