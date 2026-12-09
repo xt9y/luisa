@@ -212,7 +212,44 @@ namespace renderer
         };
         gst::V lo{SCENE_INFO.bounds_min[0], SCENE_INFO.bounds_min[1], SCENE_INFO.bounds_min[2]};
         gst::V hi{SCENE_INFO.bounds_max[0], SCENE_INFO.bounds_max[1], SCENE_INFO.bounds_max[2]};
-        const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit);
+        auto build_visibility = [&](gst::Visibility &visibility, gst::V origin,
+                                    double cell, size_t budget)
+        {
+            uint64_t vertices=0,triangles=0;
+            for(const auto &inst:data.instances){
+                const auto &mesh=data.meshes.at(inst.mesh_id);
+                const size_t count=mesh.positions.size()/3u;
+                vertices+=count;
+                triangles+=(mesh.indices.empty()?count:mesh.indices.size())/3u;
+            }
+            if(!visibility.reserve(vertices,triangles,budget))return false;
+            for(const auto &inst:data.instances){
+                const auto &mesh=data.meshes.at(inst.mesh_id);
+                const size_t count=mesh.positions.size()/3u;
+                const uint32_t base=uint32_t(visibility.vertices.size());
+                const auto &a=inst.transform;
+                for(size_t i=0;i<count;++i){
+                    const float *p=mesh.positions.data()+3u*i;
+                    gst::V q{
+                        double(a[0])*p[0]+double(a[4])*p[1]+double(a[8])*p[2]+a[12],
+                        double(a[1])*p[0]+double(a[5])*p[1]+double(a[9])*p[2]+a[13],
+                        double(a[2])*p[0]+double(a[6])*p[1]+double(a[10])*p[2]+a[14]};
+                    if(!gst::finite(q))throw std::runtime_error("GST nonfinite visibility vertex");
+                    visibility.vertices.push_back(gst::vec4(q-origin));
+                }
+                const size_t indices=mesh.indices.empty()?count:mesh.indices.size();
+                auto index=[&](size_t i){
+                    const size_t k=mesh.indices.empty()?i:size_t(mesh.indices[i]);
+                    if(k>=count)throw std::runtime_error("GST invalid visibility index");
+                    return base+uint32_t(k);
+                };
+                for(size_t i=0;i+2<indices;i+=3)
+                    visibility.triangles.push_back(luisa::make_uint4(
+                        index(i),index(i+1u),index(i+2u),inst.mesh_id));
+            }
+            return visibility.finish(cell);
+        };
+        const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit, build_visibility);
         GI = std::make_unique<gst::Gpu>(init::GPU, init::STREAM, transport);
         std::fprintf(stderr, "GST: %.2f MiB device payload (approximate diffuse footprint transport)\n",
                      double(GI->device_bytes()) / 1048576.);
