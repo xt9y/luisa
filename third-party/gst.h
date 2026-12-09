@@ -684,24 +684,19 @@ public:
                     Float4 origin=lo_;
                     Float3 p=anchors_->read(i).xyz()+origin.xyz(),n=anchor_normals_->read(i).xyz();
                     UInt domain=seed_domains_->read(j);
-                    auto dark=sample_field(p,n,domain,lc::make_float3(0.f),false,true);
-                    auto lit=sample_field(p,n,domain,lc::make_float3(1.f),false,true);
-                    if_(lit.weight<=1.e-7f,[&]{
-                        auto a=sample_field(p,n,domain,lc::make_float3(0.f),false,true,true);
-                        auto b=sample_field(p,n,domain,lc::make_float3(1.f),false,true,true);
-                        dark.indirect=a.indirect;dark.weight=a.weight;
-                        lit.indirect=b.indirect;lit.weight=b.weight;
+                    auto r=sample_field(p,n,domain,lc::make_float3(1.f),false,true);
+                    if_(r.weight<=1.e-7f,[&]{
+                        auto wide=sample_field(p,n,domain,lc::make_float3(1.f),false,true,true);
+                        r.solar=wide.solar;r.emissive=wide.emissive;r.weight=wide.weight;
                     });
-                    if_(lit.weight<=1.e-7f,[&]{
-                        auto a=gather(p,n,domain,lc::make_float3(0.f));
-                        auto b=gather(p,n,domain,lc::make_float3(1.f));
-                        dark.indirect=a.indirect;dark.weight=a.weight;dark.unresolved=a.unresolved;
-                        lit.indirect=b.indirect;lit.weight=b.weight;lit.unresolved=b.unresolved;
+                    if_(r.weight<=1.e-7f,[&]{
+                        auto g=gather(p,n,domain,lc::make_float3(1.f));
+                        r.solar=g.solar;r.emissive=g.emissive;r.weight=g.weight;r.unresolved=g.unresolved;
                     });
-                    response_[0]->write(i,lc::make_float4(max(lit.indirect-dark.indirect,lc::make_float3(0.f)),0.f));
-                    response_[1]->write(i,lc::make_float4(dark.indirect,0.f));
-                    Float error=max(lit.unresolved,dark.unresolved);
-                    if_((lit.weight<=1.e-7f)|(dark.weight<=1.e-7f),[&]{error=1.f;});
+                    response_[0]->write(i,lc::make_float4(max(r.solar,lc::make_float3(0.f)),0.f));
+                    response_[1]->write(i,lc::make_float4(max(r.emissive,lc::make_float3(0.f)),0.f));
+                    Float error=r.unresolved;
+                    if_(r.weight<=1.e-7f,[&]{error=1.f;});
                     seed_quality_->write(j,error);
                     // Source radiance of a seed is used only for rendering,
                     // not in the primary transport solve or another seed gather.
@@ -858,15 +853,19 @@ public:
         return result;
     }
     struct Sample {
-        lc::Float3 indirect;
+        lc::Float3 indirect,solar,emissive;
         lc::Float weight,unresolved;
         lc::Bool gathered,repaired;
     };
-    lc::Float3 radiance(lc::UInt patch,lc::UInt material,lc::Float3 sun,bool outgoing) const {
+    struct Responses { lc::Float3 solar,emissive; };
+    Responses radiance(lc::UInt patch,lc::UInt material,bool outgoing) const {
         using namespace lc;
-        Float3 r=response_[0]->read(patch).xyz()*sun+response_[1]->read(patch).xyz();
-        if(outgoing)r+=material_rho(material)*(sun*injection_->read(patch))+material_emission(material);
-        return r;
+        Float3 solar=response_[0]->read(patch).xyz(),emissive=response_[1]->read(patch).xyz();
+        if(outgoing){
+            solar+=material_rho(material)*injection_->read(patch);
+            emissive+=material_emission(material);
+        }
+        return {solar,emissive};
     }
     // Compact C1 radial kernel in tangent space. Nonnegative normalized
     // reconstruction cannot overshoot the accepted radiance values.
@@ -876,16 +875,20 @@ public:
         Float4 origin=lo_;
         Float3 local=p-origin.xyz(),g=local*origin.w;
         Float3 base=floor(clamp(g,lc::make_float3(0.f),lc::make_float3(float(cells_-1))));
-        Float3 result=lc::make_float3(0.f);
+        Float3 solar=lc::make_float3(0.f),emissive=lc::make_float3(0.f);
         Float total=0.f,missing=0.f,seed_weight=0.f;
-        const uint32_t side=wide?5u:3u;
+        // Include all cells touched by the compact kernel, even at grid
+        // boundaries. Prune cells by their lower distance bound.
+        const uint32_t side=wide?7u:5u;
         const float radius=wide?2.75f:1.55f;
         const float plane_limit=wide?.17f:.12f;
         for(auto j:lc::dynamic_range(side*side*side)){
             Float3 c=base+lc::make_float3(cast<float>(j%side)-float(side/2u),
                 cast<float>((j/side)%side)-float(side/2u),cast<float>(j/(side*side))-float(side/2u));
+            Float3 nearest=max(max(c-g,g-(c+1.f)),lc::make_float3(0.f));
             if_((c.x>=0.f)&(c.y>=0.f)&(c.z>=0.f)&
-                (c.x<float(cells_))&(c.y<float(cells_))&(c.z<float(cells_)),[&]{
+                (c.x<float(cells_))&(c.y<float(cells_))&(c.z<float(cells_))&
+                (dot(nearest,nearest)<radius*radius+plane_limit*plane_limit),[&]{
                 UInt key=cast<uint32_t>(c.x)|(cast<uint32_t>(c.y)<<6u)|(cast<uint32_t>(c.z)<<12u);
                 UInt4 range=lookup_cell(key,material);
                 for(auto k:lc::dynamic_range(range.w)){
@@ -908,7 +911,8 @@ public:
                             if(!native_only)if_(patch>=native_,[&]{w*=.7f*(1.f-quality);});
                             if_(w>1.e-7f,[&]{
                                 if_(support_visible(local,n,patch),[&]{
-                                    result+=radiance(patch,material,sun,outgoing)*w;
+                                    auto r=radiance(patch,material,outgoing);
+                                    solar+=r.solar*w;emissive+=r.emissive*w;
                                     total+=w;missing+=quality*w;
                                     if_(patch>=native_,[&]{seed_weight+=w;});
                                 });
@@ -918,15 +922,15 @@ public:
                 }
             });
         }
-        if_(total>1.e-7f,[&]{result/=total;missing/=total;});
-        return {result,total,missing,lc::Bool(false),seed_weight>0.f};
+        if_(total>1.e-7f,[&]{solar/=total;emissive/=total;missing/=total;});
+        return {solar*sun+emissive,solar,emissive,total,missing,lc::Bool(false),seed_weight>0.f};
     }
     // All ray misses are black. At a hit with missing source support, evaluate
     // its actual emission and sun visibility; the unknown higher-order part
     // remains explicitly counted as unresolved, never invented as ambient.
     Sample gather(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun) const {
         using namespace lc;
-        Float3 result=lc::make_float3(0.f);
+        Float3 solar=lc::make_float3(0.f),emissive=lc::make_float3(0.f);
         Float total=0.f,missing=0.f;
         if(exact_visibility_){
             Float4 origin=lo_;Float3 local=p-origin.xyz();
@@ -955,28 +959,38 @@ public:
                         auto source=sample_field(point,hit.normal,hit.material,sun,true,true);
                         if_(source.weight<=1.e-7f,[&]{
                             auto wide=sample_field(point,hit.normal,hit.material,sun,true,true,true);
-                            source.indirect=wide.indirect;source.weight=wide.weight;
+                            source.solar=wide.solar;source.emissive=wide.emissive;source.weight=wide.weight;
                         });
-                        if_(source.weight>1.e-7f,[&]{result+=source.indirect*w;})
-                        .else_([&]{
-                            result+=(direct(point,hit.normal,hit.normal,hit.material,sun)
-                                +material_emission(hit.material))*w;
+                        if_(source.weight>1.e-7f,[&]{
+                            solar+=source.solar*w;emissive+=source.emissive*w;
+                        }).else_([&]{
+                            solar+=direct(point,hit.normal,hit.normal,hit.material,lc::make_float3(1.f))*w;
+                            emissive+=material_emission(hit.material)*w;
                             missing+=w;
                         });
                     });
                 });
             }
-            if_(total>1.e-7f,[&]{result=material_rho(material)*result/total;missing/=total;});
+            if_(total>1.e-7f,[&]{
+                Float3 rho=material_rho(material);
+                solar=rho*solar/total;emissive=rho*emissive/total;missing/=total;
+            });
         }
-        return {result,total,missing,lc::Bool(true),lc::Bool(false)};
+        return {solar*sun+emissive,solar,emissive,total,missing,lc::Bool(true),lc::Bool(false)};
     }
     Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun) const {
         using namespace lc;
         auto out=sample_field(p,n,material,sun);
-        if_(out.weight<=1.e-7f,[&]{
+        if_(out.weight<.2f,[&]{
             auto wide=sample_field(p,n,material,sun,false,false,true);
-            out.indirect=wide.indirect;out.weight=wide.weight;out.unresolved=wide.unresolved;
-            out.repaired=wide.weight>1.e-7f;
+            if_(wide.weight>1.e-7f,[&]{
+                Float t=clamp(out.weight/.2f,0.f,1.f);
+                t=t*t*(3.f-2.f*t);
+                out.indirect=out.indirect*t+wide.indirect*(1.f-t);
+                out.unresolved=out.unresolved*t+wide.unresolved*(1.f-t);
+                out.weight=max(out.weight,wide.weight);
+                out.repaired=true;
+            });
         });
         if(exact_visibility_){
             if_(out.weight<=1.e-7f,[&]{
