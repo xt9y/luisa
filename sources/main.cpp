@@ -157,6 +157,7 @@ namespace renderer
     std::unique_ptr<gst::Gpu> GI;
 
     float sun_intensity = 4.f, sky_intensity = .45f;
+    bool strict_sky_visibility = false;
     std::array<float, 3> sun_color{1.f, .95f, .85f};
     std::array<float, 3> sky_color{.72f, .83f, 1.f};
 
@@ -416,6 +417,13 @@ namespace renderer
                                     auto sample=gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz(),sky.xyz(),
                                         mode==0u||mode==2u||mode==5u||mode==10u||mode==11u,
                                         mode==0u||mode==1u||mode==9u);
+                                    if (mode == 0u || mode == 1u || mode == 9u) {
+                                        if (gi.exact_visibility()) {
+                                            if_(sky.w>.5f,[&]{
+                                                sample.sky=gi.sky_visibility(receiver.position,receiver.normal,meta.w);
+                                            });
+                                        }
+                                    }
                                     if (mode == 5u) {
                                         color=lc::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{
@@ -476,7 +484,7 @@ namespace renderer
                                       camera.tan_half_fov_y*float(vis.width)/float(vis.height));
         auto up = luisa::make_float4(camera.up[0],camera.up[1],camera.up[2],camera.tan_half_fov_y);
         auto sun = luisa::make_float4(sun_color[0]*sun_intensity,sun_color[1]*sun_intensity,sun_color[2]*sun_intensity,0.f);
-        auto sky = luisa::make_float4(sky_color[0]*sky_intensity,sky_color[1]*sky_intensity,sky_color[2]*sky_intensity,0.f);
+        auto sky = luisa::make_float4(sky_color[0]*sky_intensity,sky_color[1]*sky_intensity,sky_color[2]*sky_intensity,strict_sky_visibility?1.f:0.f);
         auto extent = image.size();
         if (extent.x && extent.y)
             init::STREAM << shader(image,eye,forward,right,up,sun,sky,extent).dispatch(extent);
@@ -540,6 +548,7 @@ namespace renderer
             ImGui::ColorEdit3("Sun color",sun_color.data());
             ImGui::SliderFloat("Sky",&sky_intensity,0.f,4.f);
             ImGui::ColorEdit3("Sky color",sky_color.data());
+            if (GI->exact_visibility()) ImGui::Checkbox("Strict sky visibility (slow)",&strict_sky_visibility);
         }
         ImGui::End();
     }
