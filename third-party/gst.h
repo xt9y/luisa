@@ -47,13 +47,14 @@ struct Material {
 };
 struct Triangle { V a,b,c; uint32_t material=invalid; };
 struct Config {
-    uint32_t cells=32, footprint=96, shadow=256, layers=32;
-    uint32_t max_patches=24576, max_pairs=600000;
-    uint32_t angular_order=2;
+    uint32_t cells=48, footprint=160, shadow=2048, layers=48;
+    uint32_t max_patches=131072, max_pairs=1500000;
+    uint32_t angular_order=3;
 };
 struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
-    uint32_t directions=0, patches=0, coefficients=0;
+    uint32_t directions=0, patches=0, coefficients=0, max_probe=1;
+    uint64_t unmapped_sun_samples=0;
     double max_row=0.;
 };
 inline uint32_t hash(uint32_t key,uint32_t material) {
@@ -74,7 +75,11 @@ struct Projection {
         p=p-center; return {dot(p,u),dot(p,v),dot(p,d)};
     }
 };
-struct Patch { uint32_t key,material; double area=0.,sky=0.,sun=0.; };
+struct Patch {
+    uint32_t key,material;
+    double area=0.,sky=0.,sun=0.;
+    V position_sum{},normal_sum{};
+};
 
 struct Transport {
     Config cfg;
@@ -86,7 +91,7 @@ struct Transport {
     std::vector<uint4> table;
     std::vector<uint32_t> row,col;
     std::vector<float> value;
-    std::vector<float4> rho,emission,source_rho,source_emission;
+    std::vector<float4> rho,emission,source_rho,source_emission,centroids,normals;
     std::vector<float2> injection;
     std::vector<float> shadow_depth;
     Projection shadow_projection;
@@ -149,7 +154,7 @@ struct Transport {
                 if(u<-1.e-9||v<-1.e-9||u+v>1.+1.e-9)continue;
                 double z=a.z+u*(b.z-a.z)+v*(c.z-a.z);
                 V world=p.center+p.u*px+p.v*py+p.d*z;
-                hit(uint32_t(y)*p.size+uint32_t(x),float(z),key(world,f),t.material,facing>0.);
+                hit(uint32_t(y)*p.size+uint32_t(x),float(z),key(world,f),t.material,facing>0.,n,world);
             }
         });
     }
@@ -159,9 +164,9 @@ struct Transport {
         if(!finite(low)||!finite(high)||high.x<low.x||high.y<low.y||high.z<low.z)
             throw std::runtime_error("GST invalid scene bounds");
         if(config.cells<2||config.cells>64||config.footprint<8||config.footprint>256||
-           config.shadow<8||config.shadow>1024||config.layers<2||config.layers>64||
-           config.max_patches<1||config.max_patches>65535||config.max_pairs<1||
-           config.max_pairs>2000000||config.angular_order!=2)
+           config.shadow<8||config.shadow>4096||config.layers<2||config.layers>64||
+           config.max_patches<1||config.max_patches>262144||config.max_pairs<1||
+           config.max_pairs>2000000||(config.angular_order!=2&&config.angular_order!=3))
             throw std::runtime_error("GST invalid transport limits");
         t.cell=std::max({high.x-low.x,high.y-low.y,high.z-low.z,1.e-4})/config.cells;
         t.materials=std::move(mats);t.materials.emplace_back();
@@ -188,23 +193,28 @@ struct Transport {
             it->second+=a==b?2.*w:w;
         };
         visit([&](const Triangle &){++t.stats.triangles;});
-        struct Hit {float z;uint32_t key,material;bool front;};
+        struct Hit {float z,nx,ny,nz;uint32_t key,material;bool front;};
         size_t pixels=size_t(config.footprint)*config.footprint;
         std::vector<Hit> hits(pixels*config.layers);
         std::vector<uint8_t> counts(pixels),overflow(pixels);
         const double q=1./std::sqrt(3.);
-        // Three positive cube charts cover the unoriented hemisphere. Two-point
-        // Gauss quadrature per slope; the Jacobian maps slope to solid angle.
-        for(int chart=0;chart<3;++chart)for(double a:{-q,q})for(double b:{-q,q}){
+        const std::vector<std::pair<double,double>> quadrature=config.angular_order==3
+            ?std::vector<std::pair<double,double>>{{-std::sqrt(3./5.),5./9.},{0.,8./9.},{std::sqrt(3./5.),5./9.}}
+            :std::vector<std::pair<double,double>>{{-q,1.},{q,1.}};
+        const uint32_t direction_count=3u*config.angular_order*config.angular_order;
+        // Integrate an unoriented family of lines. Each opaque sheet has two
+        // distinct sides; no energy passes through it. This matches Nanite's
+        // two-sided rasterization even for reversed or inconsistent winding.
+        for(int chart=0;chart<3;++chart)for(auto [a,wa]:quadrature)for(auto [b,wb]:quadrature){
             V d=chart==0?V{1,a,b}:chart==1?V{a,1,b}:V{a,b,1};
             auto p=t.projection(d,config.footprint);
-            const double w=p.dx*p.dy/(pi*std::pow(1.+a*a+b*b,1.5));
+            const double w=wa*wb*p.dx*p.dy/(pi*std::pow(1.+a*a+b*b,1.5));
             std::fill(counts.begin(),counts.end(),0);std::fill(overflow.begin(),overflow.end(),0);
-            t.raster(p,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f){
+            t.raster(p,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V normal,V){
                 if(overflow[px])return;
                 auto &n=counts[px];
                 if(n==config.layers){overflow[px]=1;return;}
-                hits[size_t(px)*config.layers+n++]={z,key,m,f};
+                hits[size_t(px)*config.layers+n++]={z,float(normal.x),float(normal.y),float(normal.z),key,m,f};
             });
             for(size_t px=0;px<pixels;++px){
                 if(overflow[px]){++t.stats.overflow_columns;continue;}
@@ -225,20 +235,34 @@ struct Transport {
                     h[k++]=h[j];
                 }
                 n=k;
-                std::array<uint32_t,64> patch{};
+                std::array<uint32_t,64> positive{},negative{};
+                const double x=p.x0+(double(px%p.size)+.5)*p.dx;
+                const double y=p.y0+(double(px/p.size)+.5)*p.dy;
                 for(uint32_t j=0;j<n;++j){
-                    patch[j]=get_patch(h[j].key,h[j].material);
-                    if(patch[j]!=invalid)t.patches[patch[j]].area+=w;
+                    V world=p.center+p.u*x+p.v*y+p.d*double(h[j].z);
+                    V normal{h[j].nx,h[j].ny,h[j].nz};
+                    if(!h[j].front)normal=normal*(-1.);
+                    const uint32_t forward_key=t.key(world,axis(normal));
+                    const uint32_t backward_key=forward_key^(1u<<18u);
+                    positive[j]=get_patch(forward_key,h[j].material);
+                    negative[j]=get_patch(backward_key,h[j].material);
+                    auto add=[&](uint32_t index,V nn){
+                        if(index==invalid)return;
+                        auto &patch=t.patches[index];
+                        patch.area+=w;patch.position_sum=patch.position_sum+(world-t.lo)*w;
+                        patch.normal_sum=patch.normal_sum+nn*w;
+                    };
+                    add(positive[j],normal);add(negative[j],normal*(-1.));
                     ++t.stats.samples;
                 }
                 for(uint32_t j=0;j+1<n;++j)
-                    if(h[j].front&&!h[j+1].front&&double(h[j+1].z)-h[j].z>t.cell*1.e-7)
-                        exchange(patch[j],patch[j+1],w);
-                if(!h[0].front&&patch[0]!=invalid)t.patches[patch[0]].sky+=w;
-                if(h[n-1].front&&patch[n-1]!=invalid)t.patches[patch[n-1]].sky+=w;
+                    if(double(h[j+1].z)-h[j].z>t.cell*1.e-7)
+                        exchange(positive[j],negative[j+1],w);
+                if(negative[0]!=invalid)t.patches[negative[0]].sky+=w;
+                if(positive[n-1]!=invalid)t.patches[positive[n-1]].sky+=w;
             }
             ++t.stats.directions;
-            std::fprintf(stderr,"GST: projected direction %u/12, %zu patches\n",t.stats.directions,t.patches.size());
+            std::fprintf(stderr,"GST: projected direction %u/%u, %zu patches\n",t.stats.directions,direction_count,t.patches.size());
         }
         // One independent light-direction depth sweep provides direct shadows.
         // The same nearest-surface samples inject the sunlight into GST.
@@ -246,16 +270,19 @@ struct Transport {
         auto &sp=t.shadow_projection;
         const size_t sn=size_t(sp.size)*sp.size;
         t.shadow_depth.assign(sn,-std::numeric_limits<float>::max());
-        std::vector<Hit> top(sn);
-        t.raster(sp,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f){
+        // Only retain the winning receiver ID, not a second full Hit buffer.
+        std::vector<uint32_t> top(sn,invalid);
+        t.raster(sp,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V,V){
             if(z>t.shadow_depth[px]){
-                t.shadow_depth[px]=z;top[px]={z,key,m,f};
+                t.shadow_depth[px]=z;
+                auto it=ids.find((uint64_t(m)<<32)|(f?key:key^(1u<<18u)));
+                top[px]=it==ids.end()?invalid:it->second;
             }
         });
         for(size_t i=0;i<sn;++i)
-            if(t.shadow_depth[i]>-std::numeric_limits<float>::max()&&top[i].front){
-                auto it=ids.find((uint64_t(top[i].material)<<32)|top[i].key);
-                if(it!=ids.end())t.patches[it->second].sun+=sp.dx*sp.dy/pi;
+            if(t.shadow_depth[i]>-std::numeric_limits<float>::max()){
+                if(top[i]!=invalid)t.patches[top[i]].sun+=sp.dx*sp.dy/pi;
+                else ++t.stats.unmapped_sun_samples;
             }
         if(t.patches.empty()){
             // A geometry/coverage failure must not masquerade as working GI.
@@ -275,6 +302,8 @@ struct Transport {
         for(uint32_t i=0;i<n;++i){
             const auto &p=t.patches[i];const auto &m=t.material(p.material);
             t.rho.push_back(m.rho);t.emission.push_back(m.emission);
+            t.centroids.push_back(vec4(p.position_sum*(1./std::max(p.area,1.e-30))));
+            t.normals.push_back(vec4(unit(p.normal_sum)));
             double sky=std::clamp(p.sky/std::max(p.area,1.e-30),0.,1.);
             double sun=std::clamp(p.sun/std::max(p.area,1.e-30),0.,1./pi);
             double sum=sky;for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=t.value[j];
@@ -287,7 +316,9 @@ struct Transport {
         t.table.assign(size,make_uint4(0u));
         for(uint32_t i=0;i<n;++i){
             auto &p=t.patches[i];uint32_t j=hash(p.key,p.material)&(size-1);
-            while(t.table[j].z)j=(j+1)&(size-1);
+            uint32_t probes=1;
+            while(t.table[j].z){j=(j+1)&(size-1);++probes;}
+            t.stats.max_probe=std::max(t.stats.max_probe,probes+1u);
             t.table[j]=make_uint4(p.key,p.material,i+1,0u);
         }
         t.stats.patches=n;t.stats.coefficients=t.row.back();
@@ -301,7 +332,7 @@ struct Transport {
 
 class Gpu {
     lc::Device &gpu_;lc::Stream &stream_;
-    uint32_t n_,mask_,cells_,materials_,shadow_size_;
+    uint32_t n_,mask_,cells_,materials_,shadow_size_,max_probe_;
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
     float shadow_bias_;
     size_t bytes_=0;
@@ -309,7 +340,7 @@ class Gpu {
     lc::Buffer<uint32_t> row_,col_;
     lc::Buffer<float> value_,shadow_;
     lc::Buffer<float2> injection_;
-    lc::Buffer<float4> rho_,emission_,source_rho_,source_emission_,b_[2],response_[3];
+    lc::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[3];
     template<class T> lc::Buffer<T> upload(const std::vector<T> &src){
         auto b=gpu_.create_buffer<T>(std::max<size_t>(1,src.size()));
         bytes_+=std::max<size_t>(1,src.size())*sizeof(T);
@@ -334,18 +365,19 @@ public:
     Stats stats;
     Gpu(lc::Device &gpu,lc::Stream &stream,const Transport &t)
         :gpu_(gpu),stream_(stream),n_(t.stats.patches),mask_(uint32_t(t.table.size()-1)),
-         cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),
+         cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),max_probe_(t.stats.max_probe),
          lo_(vec4(t.lo,float(1./t.cell))),
          shadow_center_(vec4(t.shadow_projection.center)),shadow_u_(vec4(t.shadow_projection.u)),
          shadow_v_(vec4(t.shadow_projection.v)),shadow_d_(vec4(t.shadow_projection.d)),
          shadow_rect_(make_float4(float(t.shadow_projection.x0),float(t.shadow_projection.y0),
             float(1./t.shadow_projection.dx),float(1./t.shadow_projection.dy))),
-         shadow_bias_(float(std::max(t.shadow_projection.dx,t.shadow_projection.dy)*.035)),
+         shadow_bias_(float(std::max(t.shadow_projection.dx,t.shadow_projection.dy)*.12)),
          stats(t.stats) {
         using namespace lc;
         table_=upload(t.table);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
+        centroids_=upload(t.centroids);normals_=upload(t.normals);
         for(auto &b:b_)b=alloc<float4>(n_);
         for(auto &b:response_)b=alloc<float4>(n_);
         // The P0 nonnegative basis has diagonal area mass. For fixed reflectance
@@ -415,37 +447,71 @@ public:
         for(auto &b:b_)release(b);
     }
     size_t device_bytes() const{return bytes_;}
-    lc::UInt lookup(lc::Float3 p,lc::Float3 n,lc::UInt material) const {
+    lc::UInt lookup_key(lc::UInt key,lc::UInt material) const {
         using namespace lc;
-        Float4 origin=lo_;
-        Float3 v=clamp((p-origin.xyz())*origin.w,lc::make_float3(0.f),lc::make_float3(float(cells_-1)));
-        UInt x=cast<uint32_t>(v.x),y=cast<uint32_t>(v.y),z=cast<uint32_t>(v.z);
-        Float3 a=abs(n);UInt face=4u;
-        if_(n.z<0.f,[&]{face=5u;});
-        if_((a.y>=a.x)&(a.y>=a.z),[&]{face=2u;if_(n.y<0.f,[&]{face=3u;});});
-        if_((a.x>=a.y)&(a.x>=a.z),[&]{face=0u;if_(n.x<0.f,[&]{face=1u;});});
-        UInt key=x|(y<<6u)|(z<<12u)|(face<<18u);
         UInt h=key^(material*0x9e3779b9u);h^=h>>16u;h*=0x7feb352du;
         h^=h>>15u;h*=0x846ca68bu;h^=h>>16u;
         UInt result=invalid;
-        for(auto k:lc::dynamic_range(mask_+1u)){
+        for(auto k:lc::dynamic_range(max_probe_)){
             UInt4 e=table_->read((h+k)&mask_);
             if_(e.z==0u,[&]{break_();});
             if_((e.x==key)&(e.y==material),[&]{result=e.z-1u;break_();});
         }
         return result;
     }
+    struct Sample { lc::Float3 indirect;lc::Float sky,weight; };
+    Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,
+                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky) const {
+        using namespace lc;
+        Float4 origin=lo_;
+        Float3 local=p-origin.xyz();
+        Float3 grid=clamp(local*origin.w-.5f,lc::make_float3(0.f),lc::make_float3(float(cells_-1)));
+        Float3 lower=floor(grid),f=grid-lower;
+        UInt3 cell0=lc::make_uint3(cast<uint32_t>(lower.x),cast<uint32_t>(lower.y),cast<uint32_t>(lower.z));
+        Float3 result=lc::make_float3(0.f);Float env=0.f,total=0.f;
+        Float3 absn=abs(n);
+        // Reconstruct from adjacent surface supports rather than sampling a
+        // nearest P0 voxel. Reject different meshes, opposite normals and
+        // separated planes; interpolation is in world space, not screen space.
+        for(auto j:lc::dynamic_range(8u)){
+            UInt bx=j&1u,by=(j>>1u)&1u,bz=(j>>2u)&1u;
+            UInt3 c=min(cell0+lc::make_uint3(bx,by,bz),lc::make_uint3(cells_-1));
+            Float wx=1.f-f.x,wy=1.f-f.y,wz=1.f-f.z;
+            if_(bx!=0u,[&]{wx=f.x;});if_(by!=0u,[&]{wy=f.y;});if_(bz!=0u,[&]{wz=f.z;});
+            Float spatial=wx*wy*wz;
+            if_(spatial>1.e-6f,[&]{
+                for(auto axis_id:lc::dynamic_range(3u)){
+                    Float component=n[axis_id],strength=absn[axis_id];
+                    if_(strength>.35f,[&]{
+                        UInt face=axis_id*2u;
+                        if_(component<0.f,[&]{face+=1u;});
+                        UInt key=c.x|(c.y<<6u)|(c.z<<12u)|(face<<18u);
+                        UInt patch=lookup_key(key,material);
+                        if_(patch!=invalid,[&]{
+                            Float3 pn=normals_->read(patch).xyz();
+                            Float3 delta=local-centroids_->read(patch).xyz();
+                            Float nd=dot(n,pn);
+                            Float plane=abs(dot(delta,pn))*origin.w;
+                            Float weight=spatial*max(strength-.35f,0.f)
+                                *clamp((nd-.65f)/.35f,0.f,1.f)
+                                *clamp(1.f-plane/.35f,0.f,1.f);
+                            if_(weight>1.e-8f,[&]{
+                                if(read_bounce) result+=(response_[0]->read(patch).xyz()*sun+
+                                    response_[1]->read(patch).xyz()*sky+response_[2]->read(patch).xyz())*weight;
+                                if(read_sky)env+=injection_->read(patch).y*weight;
+                                total+=weight;
+                            });
+                        });
+                    });
+                }
+            });
+        }
+        if_(total>1.e-8f,[&]{result/=total;env/=total;});
+        return {result,env,total};
+    }
     lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
     lc::Float3 material_emission(lc::UInt m) const{return source_emission_->read(lc::min(m,materials_-1u)).xyz();}
-    lc::Float3 indirect(lc::UInt patch,lc::Float3 sun,lc::Float3 sky) const {
-        using namespace lc;
-        Float3 r=lc::make_float3(0.f);
-        if_(patch!=invalid,[&]{
-            r=response_[0]->read(patch).xyz()*sun+response_[1]->read(patch).xyz()*sky+response_[2]->read(patch).xyz();
-        });return r;
-    }
-    lc::Float3 direct(lc::Float3 p,lc::Float3 normal,lc::UInt material,lc::UInt patch,
-                      lc::Float3 sun,lc::Float3 sky) const {
+    lc::Float shadow_visibility(lc::Float3 p,lc::Float3 normal) const {
         using namespace lc;
         Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
         Float3 q=p-center.xyz();
@@ -455,18 +521,33 @@ public:
         Float cosine=dot(normal,d.xyz());
         Float vis=0.f;
         if_((x>=0.f)&(y>=0.f)&(x<float(shadow_size_))&(y<float(shadow_size_))&(cosine>1.e-4f),[&]{
-            UInt ix=cast<uint32_t>(x),iy=cast<uint32_t>(y);
-            UInt i=iy*shadow_size_+ix;
-            // Compare receiver and occluder at the SAME shadow sample center.
-            // This avoids much of the self-shadowing on sloped planar receivers.
-            Float du=(x-cast<float>(ix)-.5f)/rect.z;
-            Float dv=(y-cast<float>(iy)-.5f)/rect.w;
-            Float receiver=depth+(dot(normal,u.xyz())*du+dot(normal,v.xyz())*dv)/cosine;
-            if_(receiver+shadow_bias_>=shadow_->read(i),[&]{vis=1.f;});
+            // Bilinear reconstruction of four independent, receiver-plane
+            // corrected visibility samples. No large blur kernel or history.
+            Float fx=x-.5f,fy=y-.5f;
+            Float lx=floor(fx),ly=floor(fy);
+            Float tx=fx-lx,ty=fy-ly;
+            for(auto j:lc::dynamic_range(4u)){
+                UInt bx=j&1u,by=(j>>1u)&1u;
+                Float xx=lx+cast<float>(bx),yy=ly+cast<float>(by);
+                UInt ix=cast<uint32_t>(clamp(xx,0.f,float(shadow_size_-1)));
+                UInt iy=cast<uint32_t>(clamp(yy,0.f,float(shadow_size_-1)));
+                Float du=(x-cast<float>(ix)-.5f)/rect.z;
+                Float dv=(y-cast<float>(iy)-.5f)/rect.w;
+                Float receiver=depth+(dot(normal,u.xyz())*du+dot(normal,v.xyz())*dv)/cosine;
+                Float wx=1.f-tx,wy=1.f-ty;
+                if_(bx!=0u,[&]{wx=tx;});if_(by!=0u,[&]{wy=ty;});
+                if_(receiver+shadow_bias_>=shadow_->read(iy*shadow_size_+ix),[&]{vis+=wx*wy;});
+            }
         });
-        Float3 irradiance=sun*(vis*max(0.f,cosine)*float(1./pi));
-        if_(patch!=invalid,[&]{irradiance+=sky*injection_->read(patch).y;});
-        return material_rho(material)*irradiance;
+        return vis;
+    }
+    lc::Float3 direct(lc::Float3 p,lc::Float3 geometric_normal,lc::Float3 shading_normal,
+                      lc::UInt material,lc::Float sky_factor,lc::Float3 sun,lc::Float3 sky) const {
+        using namespace lc;
+        Float4 d=shadow_d_;
+        Float vis=shadow_visibility(p,geometric_normal);
+        Float3 irradiance=sun*(vis*max(0.f,dot(shading_normal,d.xyz()))*float(1./pi));
+        return material_rho(material)*(irradiance+sky*sky_factor);
     }
 };
 } // namespace gst
