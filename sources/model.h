@@ -51,7 +51,9 @@ namespace model
                 mesh.uvs = source.uvs.empty() ? nullptr : source.uvs.data();
                 mesh.index_count = source.indices.size();
                 mesh.indices = source.indices.empty() ? nullptr : source.indices.data();
-                mesh.material_id = source.material_id;
+                // GST surface domain: stable source mesh index, not transient cluster ID.
+                // The original material is still used for the base color below.
+                mesh.material_id = static_cast<uint32_t>(meshIds.size());
 
                 const scene::Material *material = source.material_id < _source.materials.size()
                     ? &_source.materials[source.material_id]
