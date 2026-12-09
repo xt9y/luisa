@@ -112,61 +112,163 @@ namespace openusd
         {
             if (count < 3u)
                 throw std::runtime_error("USD mesh contains a face with fewer than three vertices");
+
+            // Some authored faces contain repeated consecutive points, which
+            // create zero-length edges. Keep one original face-corner index
+            // for each position before ear clipping; this preserves the
+            // remaining face-varying attribute indices.
+            std::vector<uint32_t> corners;
+            corners.reserve(count);
+            auto same_position = [&](uint32_t a, uint32_t b) {
+                const int ia = face_vertices[begin + a];
+                const int ib = face_vertices[begin + b];
+                if (ia < 0 || static_cast<size_t>(ia) >= points.size() ||
+                    ib < 0 || static_cast<size_t>(ib) >= points.size())
+                    throw std::runtime_error("USD mesh face point index is out of range");
+                const auto &pa = points[ia];
+                const auto &pb = points[ib];
+                return pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2];
+            };
+            for (uint32_t i = 0; i < count; ++i)
+                if (corners.empty() || !same_position(corners.back(), i))
+                    corners.push_back(i);
+            if (corners.size() > 1u &&
+                same_position(corners.front(), corners.back()))
+                corners.pop_back();
+            if (corners.size() < 3u) return {};
+
+            const uint32_t polygon_count = static_cast<uint32_t>(corners.size());
             std::vector<std::array<uint32_t, 3>> result;
-            result.reserve(count - 2u);
-            if (count == 3u)
+            result.reserve(polygon_count - 2u);
+            if (polygon_count == 3u)
             {
-                result.push_back({begin, begin + 1u, begin + 2u});
+                result.push_back({begin + corners[0], begin + corners[1],
+                                  begin + corners[2]});
                 return result;
             }
 
-            GfVec3d normal(0.0);
-            for (uint32_t i = 0; i < count; ++i)
+            const auto &originPoint = points[face_vertices[begin + corners[0]]];
+            double minX = originPoint[0], maxX = originPoint[0];
+            double minY = originPoint[1], maxY = originPoint[1];
+            double minZ = originPoint[2], maxZ = originPoint[2];
+            for (uint32_t i = 1; i < polygon_count; ++i)
             {
-                const auto &a = points[face_vertices[begin + i]];
-                const auto &b = points[face_vertices[begin + (i + 1u) % count]];
-                normal[0] += (double(a[1]) - b[1]) * (double(a[2]) + b[2]);
-                normal[1] += (double(a[2]) - b[2]) * (double(a[0]) + b[0]);
-                normal[2] += (double(a[0]) - b[0]) * (double(a[1]) + b[1]);
+                const auto &p = points[face_vertices[begin + corners[i]]];
+                minX = std::min(minX, double(p[0])); maxX = std::max(maxX, double(p[0]));
+                minY = std::min(minY, double(p[1])); maxY = std::max(maxY, double(p[1]));
+                minZ = std::min(minZ, double(p[2])); maxZ = std::max(maxZ, double(p[2]));
+            }
+            const double spatialScale = std::max({maxX - minX, maxY - minY,
+                                                   maxZ - minZ});
+            const double normalEpsilon = spatialScale * spatialScale * 1.e-12;
+
+            // Sum triangle cross products relative to a local origin. This
+            // avoids cancellation from large world coordinates on tiny faces.
+            GfVec3d normal(0.0);
+            for (uint32_t i = 1; i + 1u < polygon_count; ++i)
+            {
+                const auto &a = points[face_vertices[begin + corners[i]]];
+                const auto &b = points[face_vertices[begin + corners[i + 1u]]];
+                const double ax = double(a[0]) - originPoint[0];
+                const double ay = double(a[1]) - originPoint[1];
+                const double az = double(a[2]) - originPoint[2];
+                const double bx = double(b[0]) - originPoint[0];
+                const double by = double(b[1]) - originPoint[1];
+                const double bz = double(b[2]) - originPoint[2];
+                normal[0] += ay * bz - az * by;
+                normal[1] += az * bx - ax * bz;
+                normal[2] += ax * by - ay * bx;
             }
             int dropAxis = 0;
             if (std::abs(normal[1]) > std::abs(normal[dropAxis])) dropAxis = 1;
             if (std::abs(normal[2]) > std::abs(normal[dropAxis])) dropAxis = 2;
-            if (std::abs(normal[dropAxis]) < 1.e-12)
+            if (std::abs(normal[dropAxis]) < normalEpsilon)
                 throw std::runtime_error("USD mesh contains a degenerate polygon");
 
-            std::vector<Vec2> projected(count);
-            for (uint32_t i = 0; i < count; ++i)
+            auto project = [&](int axis) {
+                std::vector<Vec2> result(polygon_count);
+                for (uint32_t i = 0; i < polygon_count; ++i)
+                {
+                    const auto &p = points[face_vertices[begin + corners[i]]];
+                    if (axis == 0) result[i] = {p[1], p[2]};
+                    else if (axis == 1) result[i] = {p[0], p[2]};
+                    else result[i] = {p[0], p[1]};
+                }
+                return result;
+            };
+            auto projected_area = [&](const std::vector<Vec2> &polygon) {
+                double area = 0.0;
+                const auto &origin = polygon[0];
+                for (uint32_t i = 1; i + 1u < polygon_count; ++i)
+                {
+                    const auto &a = polygon[i];
+                    const auto &b = polygon[i + 1u];
+                    area += (a.x - origin.x) * (b.y - origin.y) -
+                            (b.x - origin.x) * (a.y - origin.y);
+                }
+                return area;
+            };
+
+            // Non-planar authored faces can collapse an edge when projected
+            // along the dominant normal axis. Prefer a projection with a
+            // non-zero projected edge and valid area in that case.
+            std::vector<Vec2> projected = project(dropAxis);
+            double area = projected_area(projected);
+            double bestArea = 0.0;
+            bool foundProjection = false;
+            for (int axis = 0; axis < 3; ++axis)
             {
-                const auto &p = points[face_vertices[begin + i]];
-                if (dropAxis == 0) projected[i] = {p[1], p[2]};
-                else if (dropAxis == 1) projected[i] = {p[0], p[2]};
-                else projected[i] = {p[0], p[1]};
+                auto candidate = project(axis);
+                bool collapsedEdge = false;
+                for (uint32_t i = 0; i < polygon_count; ++i)
+                {
+                    const auto &a = candidate[i];
+                    const auto &b = candidate[(i + 1u) % polygon_count];
+                    if (a.x == b.x && a.y == b.y)
+                    {
+                        collapsedEdge = true;
+                        break;
+                    }
+                }
+                const double candidateArea = projected_area(candidate);
+                if (!collapsedEdge && std::abs(candidateArea) > std::abs(bestArea))
+                {
+                    bestArea = candidateArea;
+                    projected = std::move(candidate);
+                    foundProjection = true;
+                }
             }
+            if (foundProjection) area = bestArea;
 
             auto cross = [](Vec2 a, Vec2 b, Vec2 c) {
                 return (b.x - a.x) * (c.y - a.y) -
                        (b.y - a.y) * (c.x - a.x);
             };
-            double area = 0.0;
-            for (uint32_t i = 0; i < count; ++i)
+
+            double projectedMinX = projected[0].x, projectedMaxX = projected[0].x;
+            double projectedMinY = projected[0].y, projectedMaxY = projected[0].y;
+            for (const auto &p : projected)
             {
-                const auto &a = projected[i];
-                const auto &b = projected[(i + 1u) % count];
-                area += a.x * b.y - b.x * a.y;
+                projectedMinX = std::min(projectedMinX, p.x);
+                projectedMaxX = std::max(projectedMaxX, p.x);
+                projectedMinY = std::min(projectedMinY, p.y);
+                projectedMaxY = std::max(projectedMaxY, p.y);
             }
-            if (std::abs(area) < 1.e-12)
+            const double projectedScale = std::max(projectedMaxX - projectedMinX,
+                                                   projectedMaxY - projectedMinY);
+            const double areaEpsilon = projectedScale * projectedScale * 1.e-12;
+            if (std::abs(area) < areaEpsilon)
                 throw std::runtime_error("USD mesh contains a zero-area polygon");
             const double winding = area > 0.0 ? 1.0 : -1.0;
 
-            std::vector<uint32_t> remaining(count);
-            for (uint32_t i = 0; i < count; ++i) remaining[i] = i;
+            std::vector<uint32_t> remaining(polygon_count);
+            for (uint32_t i = 0; i < polygon_count; ++i) remaining[i] = i;
             auto inside_triangle = [&](Vec2 p, Vec2 a, Vec2 b, Vec2 c) {
-                constexpr double epsilon = 1.e-10;
                 const double ab = winding * cross(a, b, p);
                 const double bc = winding * cross(b, c, p);
                 const double ca = winding * cross(c, a, p);
-                return ab >= -epsilon && bc >= -epsilon && ca >= -epsilon;
+                return ab >= -areaEpsilon && bc >= -areaEpsilon &&
+                       ca >= -areaEpsilon;
             };
 
             while (remaining.size() > 3u)
@@ -177,7 +279,8 @@ namespace openusd
                     const uint32_t prev = remaining[(i + remaining.size() - 1u) % remaining.size()];
                     const uint32_t curr = remaining[i];
                     const uint32_t next = remaining[(i + 1u) % remaining.size()];
-                    if (winding * cross(projected[prev], projected[curr], projected[next]) <= 1.e-10)
+                    if (winding * cross(projected[prev], projected[curr],
+                                        projected[next]) <= areaEpsilon)
                         continue;
 
                     bool containsVertex = false;
@@ -193,7 +296,8 @@ namespace openusd
                     }
                     if (containsVertex) continue;
 
-                    result.push_back({begin + prev, begin + curr, begin + next});
+                    result.push_back({begin + corners[prev], begin + corners[curr],
+                                      begin + corners[next]});
                     remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(i));
                     clipped = true;
                     break;
@@ -202,7 +306,9 @@ namespace openusd
                     throw std::runtime_error(
                         "USD polygon cannot be triangulated (it may be self-intersecting)");
             }
-            result.push_back({begin + remaining[0], begin + remaining[1], begin + remaining[2]});
+            result.push_back({begin + corners[remaining[0]],
+                              begin + corners[remaining[1]],
+                              begin + corners[remaining[2]]});
             return result;
         }
 

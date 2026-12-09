@@ -13299,16 +13299,24 @@ static auto setup(
     const uint shared_max_levels = shared_cpu.max_levels;
     const uint shared_group_width = shared_cpu.max_groups_per_depth;
     const uint shared_cluster_width = shared_cpu.max_clusters_per_mesh;
-    auto shared_work_size = [](uint a, uint b) {
+    constexpr uint64_t max_dispatch_work = 64ull * 65535ull;
+    auto shared_work_size = [max_dispatch_work](const char *name, uint a, uint b) {
         uint64_t count = uint64_t(a) * uint64_t(b);
-        if (count > 64ull * 65535ull)
-            throw std::runtime_error("Dispatch capacity exceeded");
+        if (count > max_dispatch_work)
+            throw std::runtime_error(
+                std::string("Nanite ") + name + " dispatch requires " +
+                std::to_string(count) + " work items (" +
+                std::to_string(a) + " x " + std::to_string(b) +
+                "), exceeding the " + std::to_string(max_dispatch_work) +
+                "-item dispatch limit");
         return static_cast<uint>(count);
     };
     const uint shared_group_work = shared_work_size(
-        shared_group_width, shared_instance_count_value);
+        "shared group selection", shared_group_width,
+        shared_instance_count_value);
     const uint shared_cluster_work = shared_work_size(
-        shared_cluster_width, shared_instance_count_value);
+        "shared cluster selection", shared_cluster_width,
+        shared_instance_count_value);
 
     auto raster_shader = create_hardware_raster_shader(gpu);
     auto depth_attachment = gpu.create_depth_buffer(
@@ -13403,8 +13411,12 @@ static auto setup(
     }
 #endif
 
-    if (!shared && nc > 64u * 65535u)
-        throw std::runtime_error("Dispatch capacity exceeded");
+    if (!shared && nc > max_dispatch_work)
+        throw std::runtime_error(
+            "Nanite cluster selection dispatch requires " +
+            std::to_string(nc) +
+            " work items, exceeding the " + std::to_string(max_dispatch_work) +
+            "-item dispatch limit");
 
     auto cluster_bounds = vis.cluster_bounds;
     auto cluster_cones = upload(gpu, stream, scene.cluster_cones);
