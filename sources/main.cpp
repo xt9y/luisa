@@ -449,12 +449,12 @@ namespace renderer
                                     }
                                     else {
                                         color=lc::make_float3(0.f);
-                                        if (mode==0u||mode==1u)
+                                        if (mode==0u||mode==1u||mode==13u)
                                             color+=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz());
-                                        if (mode==0u||mode==2u) color+=sample.indirect;
-                                        if (mode==0u) color+=gi.material_emission(meta.w);
+                                        if (mode==0u||mode==2u||mode==13u) color+=sample.indirect;
+                                        if (mode==0u||mode==13u) color+=gi.material_emission(meta.w);
                                         color=max(color,lc::make_float3(0.f));
-                                        color=pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
+                                        if(mode!=13u)color=pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
                                     }
                                     }
                                     }
@@ -487,6 +487,183 @@ namespace renderer
         draw(init::MAIN, init::WINDOW->framebuffer(), view);
     }
 
+    using ReferenceShader=lc::Shader2D<lc::Image<float>,luisa::float4,luisa::float4,
+        luisa::float4,luisa::float4,luisa::float4,luisa::uint2,uint32_t,uint32_t>;
+    using ErrorShader=lc::Shader2D<lc::Image<float>,lc::Image<float>,luisa::uint2,float>;
+    struct ReferenceViews {
+        bool ready=false,diff_ready=false,valid=false;
+        uint32_t spp=0,source_width=0,source_height=0;
+        int max_bounces=8;
+        int spp_step=1;
+        float gain=4.f;
+        luisa::uint2 extent{};
+        std::array<float,20> key{};
+        lc::Buffer<luisa::float4> mean;
+        lc::Image<float> preview,gst_hdr,error;
+        ReferenceShader trace;
+        ErrorShader compare;
+        DrawShader gst_shader;
+        uint64_t preview_texture=0,error_texture=0;
+
+        void release(){
+            if(!ready)return;
+            init::STREAM<<lc::synchronize();
+            if(preview_texture)init::WINDOW->unregister_texture(preview_texture);
+            if(error_texture)init::WINDOW->unregister_texture(error_texture);
+            preview_texture=error_texture=0;
+            trace=ReferenceShader{};compare=ErrorShader{};gst_shader=DrawShader{};
+            preview=lc::Image<float>{};gst_hdr=lc::Image<float>{};error=lc::Image<float>{};
+            mean=lc::Buffer<luisa::float4>{};
+            ready=diff_ready=valid=false;spp=0;
+        }
+
+        void ensure(){
+            const auto vis=nanite_get_buffers(init::NANITE->renderer);
+            // Bound reference work independently of the main framebuffer size.
+            // Preserve source aspect and match the exact Nanite pixel centers.
+            uint32_t w=std::min(320u,uint32_t(vis.width));
+            uint32_t h=std::max(1u,uint32_t(std::lround(double(w)*vis.height/vis.width)));
+            if(ready&&extent.x==w&&extent.y==h&&source_width==vis.width&&source_height==vis.height)return;
+            release();extent=luisa::make_uint2(w,h);
+            source_width=vis.width;source_height=vis.height;
+            mean=init::GPU.create_buffer<luisa::float4>(size_t(w)*h);
+            preview=init::GPU.create_image<float>(lc::PixelStorage::BYTE4,w,h);
+            preview_texture=init::WINDOW->register_texture(preview,lc::Sampler::linear_point_edge());
+            auto &accum=mean;
+            auto &gi=*GI;
+            trace=init::GPU.compile<2>([&,vis](lc::ImageFloat image,
+                lc::Float4 eye,lc::Float4 fwd,lc::Float4 right,lc::Float4 up,
+                lc::Float4 sun,lc::UInt2 size,lc::UInt first,lc::UInt bounces){
+                using namespace lc;
+                UInt2 xy=dispatch_id().xy();
+                UInt index=xy.y*size.x+xy.x;
+                Float2 output=lc::make_float2(cast<float>(size.x),cast<float>(size.y));
+                Float2 source=lc::make_float2(float(vis.width),float(vis.height));
+                Float scale=min(output.x/source.x,output.y/source.y);
+                Float2 pixel=(lc::make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f
+                    -(output-source*scale)*.5f)/scale;
+                Float3 L=lc::make_float3(0.f);
+                if_((pixel.x>=0.f)&(pixel.y>=0.f)&(pixel.x<source.x)&(pixel.y<source.y),[&]{
+                    // Match compile_view: no independent subpixel jitter in
+                    // the reference, so differences are not antialiasing errors.
+                    Float sx=2.f*(floor(pixel.x)+.5f)/source.x-1.f;
+                    Float sy=1.f-2.f*(floor(pixel.y)+.5f)/source.y;
+                    Float3 ray=fwd.xyz()+right.xyz()*(sx*right.w)+up.xyz()*(sy*up.w);
+                    UInt seed=gst::Gpu::random_bits(index^gst::Gpu::random_bits(first+1u));
+                    L=gi.reference_path(eye.xyz(),ray,sun.xyz(),seed,bounces);
+                });
+                Float3 avg=L;
+                // On reset overwrite rather than read uninitialized history.
+                if_(first>0u,[&]{Float3 prev=accum->read(index).xyz();
+                    avg=prev+(L-prev)/cast<float>(first+1u);});
+                accum->write(index,lc::make_float4(avg,1.f));
+                Float3 display=max(avg,lc::make_float3(0.f));
+                display=pow(display/(1.f+display),lc::make_float3(1.f/2.2f));
+                image.write(xy,lc::make_float4(display,1.f));
+            });
+            ready=true;valid=false;
+        }
+
+        void advance(const nanite_camera &camera){
+            ensure();
+            const auto vis=nanite_get_buffers(init::NANITE->renderer);
+            std::array<float,20> now{
+                camera.position[0],camera.position[1],camera.position[2],
+                camera.forward[0],camera.forward[1],camera.forward[2],
+                camera.right[0],camera.right[1],camera.right[2],
+                camera.up[0],camera.up[1],camera.up[2],
+                camera.tan_half_fov_y,0.f,
+                sun_color[0]*sun_intensity,sun_color[1]*sun_intensity,sun_color[2]*sun_intensity,
+                float(max_bounces),float(vis.width),float(vis.height)};
+            if(!valid||now!=key){spp=0;key=now;valid=true;}
+            auto eye=luisa::make_float4(camera.position[0],camera.position[1],camera.position[2],0.f);
+            auto forward=luisa::make_float4(camera.forward[0],camera.forward[1],camera.forward[2],0.f);
+            auto right=luisa::make_float4(camera.right[0],camera.right[1],camera.right[2],
+                camera.tan_half_fov_y*float(vis.width)/float(vis.height));
+            auto up=luisa::make_float4(camera.up[0],camera.up[1],camera.up[2],camera.tan_half_fov_y);
+            auto sun=luisa::make_float4(now[14],now[15],now[16],0.f);
+            for(int i=0;i<spp_step&&spp<65536u;++i){
+                init::STREAM<<trace(preview,eye,forward,right,up,sun,extent,spp,uint32_t(max_bounces)).dispatch(extent);
+                ++spp;
+            }
+        }
+
+        void difference(const nanite_camera &view){
+            if(!diff_ready){
+                gst_hdr=init::GPU.create_image<float>(lc::PixelStorage::FLOAT4,extent.x,extent.y);
+                error=init::GPU.create_image<float>(lc::PixelStorage::BYTE4,extent.x,extent.y);
+                error_texture=init::WINDOW->register_texture(error,lc::Sampler::linear_point_edge());
+                gst_shader=compile_view(13u);
+                auto &accum=mean;
+                compare=init::GPU.compile<2>([&](lc::ImageFloat out,lc::ImageFloat gst,
+                    lc::UInt2 size,lc::Float gain){
+                    using namespace lc;
+                    UInt2 xy=dispatch_id().xy();
+                    Float3 a=gst.read(xy).xyz(),b=accum->read(xy.y*size.x+xy.x).xyz();
+                    // Absolute linear HDR RGB RMS, not exposure/gamma error.
+                    Float3 delta=a-b;
+                    Float e=clamp(sqrt(dot(delta,delta)/3.f)*gain,0.f,1.f);
+                    Float3 heat=lc::make_float3(clamp(e*3.f-1.f,0.f,1.f),
+                        clamp(e*3.f-2.f,0.f,1.f),clamp(e*3.f,0.f,1.f));
+                    out.write(xy,lc::make_float4(heat,1.f));
+                });
+                diff_ready=true;
+            }
+            draw(gst_shader,gst_hdr,view);
+            init::STREAM<<compare(error,gst_hdr,extent,gain).dispatch(extent);
+        }
+
+        void show(uint64_t texture){
+            auto available=ImGui::GetContentRegionAvail();
+            if(available.x<=1.f||available.y<=1.f)return;
+            float ratio=float(extent.x)/float(extent.y);
+            float width=std::min(available.x,available.y*ratio);
+            if(width>1.f)ImGui::Image(static_cast<ImTextureID>(texture),ImVec2(width,width/ratio));
+        }
+
+        void windows(const nanite_camera &view){
+            bool advanced=false;
+            auto advance_once=[&]{
+                if(!advanced){advance(view);advanced=true;}
+            };
+            ImGui::SetNextWindowCollapsed(true,ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowBgAlpha(.25f);
+            if(ImGui::Begin("Path traced reference")){
+                if(!GI->exact_visibility())ImGui::TextWrapped("Unavailable: original model visibility exceeds its budget.");
+                else {
+                    ImGui::SliderInt("Bounces",&max_bounces,1,16);
+                    ImGui::SliderInt("SPP / frame",&spp_step,1,4);
+                    if(ImGui::Button("Reset accumulation"))valid=false;
+                    auto available=ImGui::GetContentRegionAvail();
+                    if(available.x>1.f&&available.y>24.f){
+                        advance_once();
+                        ImGui::Text("%u SPP | %u x %u | diffuse / no sky",spp,extent.x,extent.y);
+                        show(preview_texture);
+                    }
+                }
+            }
+            ImGui::End();
+            ImGui::SetNextWindowCollapsed(true,ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowBgAlpha(.25f);
+            if(ImGui::Begin("GST vs path tracing")){
+                if(!GI->exact_visibility())ImGui::TextWrapped("Unavailable: reference requires original model visibility.");
+                else {
+                    ImGui::SliderFloat("Error gain",&gain,.25f,16.f);
+                    ImGui::TextUnformatted("Linear HDR RMS: black = match, blue / magenta / white = increasing error");
+                    auto available=ImGui::GetContentRegionAvail();
+                    if(available.x>1.f&&available.y>24.f){
+                        advance_once();
+                        difference(view);
+                        ImGui::Text("%u reference SPP (noise and LOD differences included)",spp);
+                        show(error_texture);
+                    }
+                }
+            }
+            ImGui::End();
+        }
+    };
+    static ReferenceViews REFERENCE;
+
     static void imgui(const nanite_camera &view)
     {
         ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(.07f,.07f,.07f,.32f));
@@ -517,6 +694,7 @@ namespace renderer
             }
             ImGui::End();
         }
+        REFERENCE.windows(view);
         ImGui::PopStyleColor();
         if (ImGui::Begin("debug"))
         {
@@ -713,6 +891,7 @@ int main(int, char **argv)
 
         for (auto &shader : init::SHADERS)
             shader.unregister(init::WINDOW);
+        renderer::REFERENCE.release();
         init::MAIN = DrawShader{};
         renderer::GI.reset();
         nanite_destroy(init::NANITE->renderer);
