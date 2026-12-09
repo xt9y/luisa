@@ -12825,8 +12825,17 @@ layout(early_fragment_tests) in;
 void main() {
     uvec2 pixel_xy = uvec2(gl_FragCoord.xy);
     uint pixel = pixel_xy.y * camera.width + pixel_xy.x;
-    output_depth.values[pixel] = floatBitsToUint(camera_z);
-    output_id.values[pixel] = visibility_id;
+    if (visibility_id == 0xffffffffu || !(camera_z > 0.0) ||
+        isnan(camera_z) || isinf(camera_z) ||
+        pixel_xy.x >= camera.width || pixel_xy.y >= camera.height) return;
+    uint z = floatBitsToUint(camera_z);
+    // Early depth tests do not order SSBO writes from different fragments.
+    // First reduce depth; resolve IDs only after both visibility batches end.
+    if (camera.padding.x == 0u) {
+        atomicMin(output_depth.values[pixel], z);
+    } else if (z == output_depth.values[pixel]) {
+        atomicMin(output_id.values[pixel], visibility_id);
+    }
 }
 )";
 
@@ -13957,7 +13966,7 @@ static auto setup(
         raster_shader, &pages, &vis, raster_draw_args,
         depth_attachment, mesh_format, raster_state, width, height
     ](const Buffer<uint> &list, uint args_record,
-      const nanite_camera &camera) mutable {
+      const nanite_camera &camera, bool resolve_id = false) mutable {
         RasterCameraConstants constants{};
         std::copy_n(camera.position, 3u, constants.eye);
         constants.eye[3] = camera.near_plane;
@@ -13969,6 +13978,7 @@ static auto setup(
         constants.up[3] = camera.tan_half_fov_y;
         constants.width = width;
         constants.height = height;
+        constants.padding[0] = resolve_id ? 1u : 0u;
 
         auto launcher = raster_shader->launcher();
         auto bindings = raster_shader->bindings();
@@ -14020,9 +14030,16 @@ static auto setup(
         luisa::vector<RasterMesh> scene;
         scene.emplace_back(
             luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
+        auto state = raster_state;
+        // A separate read-only depth/atomic-ID pass guarantees the published
+        // triangle owns the final minimum camera depth. Disable hardware depth
+        // testing here so equal-depth tie handling is independent of D32
+        // quantization and the ordering of the first pass.
+        if (resolve_id)
+            state.depth_state = DepthState{false, Comparison::Always, false};
         return std::move(launcher).draw_indirect(
             std::move(scene), raster_draw_args.view(size_t(args_record) * 4u, 4u),
-            mesh_format, Viewport{0u, 0u, width, height}, raster_state,
+            mesh_format, Viewport{0u, 0u, width, height}, state,
             &depth_attachment);
     };
 
@@ -14340,6 +14357,14 @@ static auto setup(
         ).dispatch(indirect, 0u, 1u);
         commands << build_raster_draw_args().dispatch(2u);
         commands << make_hardware_draw(recovery, 1u, camera);
+        // Both depth batches are now complete. The storage-buffer barriers
+        // between raster commands are required for these reads and atomics.
+        // Equal depths deterministically choose the lowest visible triangle ID.
+        commands << make_hardware_draw(visible, 0u, camera, true);
+        commands << make_hardware_draw(recovery, 1u, camera, true);
+        commands << hzb_base().dispatch(pixels);
+        for (uint i = 1; i < mip_count; ++i)
+            commands << hzb_reduce(i).dispatch(mip_cpu[i].y, mip_cpu[i].z);
         commands << hzb_previous.copy_from(hzb_current.view());
 #if NANITE_DEBUG_TIMING
         if (append_indexed_benchmark)
