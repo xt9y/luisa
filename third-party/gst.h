@@ -49,7 +49,7 @@ struct Material {
 struct Triangle { V a,b,c; uint32_t material=invalid; };
 struct Config {
     uint32_t cells=48, footprint=160, shadow=2048, layers=48;
-    uint32_t max_patches=131072, max_pairs=1500000;
+    uint32_t max_patches=262144, max_pairs=2000000;
     uint32_t angular_order=4;
     uint32_t visibility_budget_mib=128;
 };
@@ -170,11 +170,20 @@ struct Transport {
     const Material &material(uint32_t id) const {
         return materials[id<materials.size()-1?id:materials.size()-1];
     }
-    uint32_t key(V p,uint32_t face) const {
-        auto q=[&](double v,double low) {
-            return uint32_t(std::clamp(std::floor((v-low)/cell),0.,double(cfg.cells-1)));
+    uint32_t key(V p,uint32_t face,V normal) const {
+        V grid=(p-lo)*(1./cell);
+        auto q=[&](double v) {
+            return uint32_t(std::clamp(std::floor(v),0.,double(cfg.cells-1)));
         };
-        return q(p.x,lo.x)|(q(p.y,lo.y)<<6u)|(q(p.z,lo.z)<<12u)|(face<<18u);
+        uint32_t x=q(grid.x),y=q(grid.y),z=q(grid.z);
+        V center{double(x)+.5,double(y)+.5,double(z)+.5};
+        // Oriented plane offset at the cell center. Dividing by the signed
+        // dominant component makes the two sides share the plane bin, without
+        // combining nearby parallel walls into one radiance unknown.
+        double component=face<2u?normal.x:face<4u?normal.y:normal.z;
+        double plane=dot(normal,grid-center)/component;
+        uint32_t bin=uint32_t(std::clamp(std::floor((plane+1.5)*(8./3.)),0.,7.));
+        return x|(y<<6u)|(z<<12u)|(face<<18u)|(bin<<21u);
     }
     Projection projection(V d,uint32_t size) const {
         Projection p; p.center=center;p.d=unit(d);p.size=size;
@@ -225,7 +234,7 @@ struct Transport {
                 if(u<-1.e-9||v<-1.e-9||u+v>1.+1.e-9)continue;
                 double z=a.z+u*(b.z-a.z)+v*(c.z-a.z);
                 V world=p.center+p.u*px+p.v*py+p.d*z;
-                hit(uint32_t(y)*p.size+uint32_t(x),float(z),key(world,f),t.material,facing>0.,n,world);
+                hit(uint32_t(y)*p.size+uint32_t(x),float(z),key(world,f,n),t.material,facing>0.,n,world);
             }
         });
     }
@@ -305,7 +314,7 @@ struct Transport {
                 uint32_t k=0;
                 for(uint32_t j=0;j<n;++j){
                     if(k&&std::abs(double(h[j].z)-h[k-1].z)<t.cell*1.e-7&&
-                       (h[j].key&0x3ffffu)==(h[k-1].key&0x3ffffu)&&
+                       (h[j].key&~(7u<<18u))==(h[k-1].key&~(7u<<18u))&&
                        h[j].material==h[k-1].material&&
                        std::abs(double(h[j].nx)*h[k-1].nx+double(h[j].ny)*h[k-1].ny+
                                 double(h[j].nz)*h[k-1].nz)>.99999)continue;
@@ -754,6 +763,20 @@ public:
         }
         return result;
     }
+    lc::UInt surface_key(lc::UInt3 c,lc::UInt face,lc::Float3 grid,
+                         lc::Float3 n,lc::Float component,lc::Int offset) const {
+        using namespace lc;
+        Float3 center=lc::make_float3(cast<float>(c.x)+.5f,
+            cast<float>(c.y)+.5f,cast<float>(c.z)+.5f);
+        Float plane=dot(n,grid-center)/component;
+        Int bin=cast<int>(clamp(floor((plane+1.5f)*(8.f/3.f)),0.f,7.f));
+        Int candidate=bin+offset;
+        UInt key=invalid;
+        if_((candidate>=0)&(candidate<=7),[&]{
+            key=c.x|(c.y<<6u)|(c.z<<12u)|(face<<18u)|(cast<uint32_t>(candidate)<<21u);
+        });
+        return key;
+    }
     struct Sample {
         lc::Float3 indirect;
         lc::Float sky,weight,unresolved;
@@ -796,8 +819,10 @@ public:
                     if_(strength>.35f,[&]{
                         UInt face=axis_id*2u;
                         if_(component<0.f,[&]{face+=1u;});
-                        UInt key=c.x|(c.y<<6u)|(c.z<<12u)|(face<<18u);
-                        UInt patch=lookup_key(key,material);
+                        for(auto bi:lc::dynamic_range(3u)){
+                        UInt key=surface_key(c,face,local*origin.w,n,component,cast<int>(bi)-1);
+                        UInt patch=invalid;
+                        if_(key!=invalid,[&]{patch=lookup_key(key,material);});
                         if_(patch!=invalid,[&]{
                             Float3 pn=normals_->read(patch).xyz();
                             Float3 delta=local-centroids_->read(patch).xyz();
@@ -805,7 +830,7 @@ public:
                             Float plane=abs(dot(delta,pn))*origin.w;
                             Float weight=spatial*max(strength-.35f,0.f)
                                 *clamp((nd-.65f)/.35f,0.f,1.f)
-                                *clamp(1.f-plane/.35f,0.f,1.f);
+                                *clamp(1.f-plane/.18f,0.f,1.f);
                             if_(weight>1.e-8f,[&]{
                                 Bool visible=true;
                                 if(check_visibility)visible=support_visible(local,n,patch);
@@ -816,6 +841,7 @@ public:
                                 });
                             });
                         });
+                        }
                     });
                 }
             });
@@ -838,19 +864,23 @@ public:
                     if_(abs(component)>.35f,[&]{
                         UInt face=axis_id*2u;
                         if_(component<0.f,[&]{face+=1u;});
-                        UInt patch=lookup_key(c.x|(c.y<<6u)|(c.z<<12u)|(face<<18u),material);
+                        for(auto bi:lc::dynamic_range(3u)){
+                        UInt key=surface_key(c,face,local*origin.w,n,component,cast<int>(bi)-1);
+                        UInt patch=invalid;
+                        if_(key!=invalid,[&]{patch=lookup_key(key,material);});
                         if_(patch!=invalid,[&]{
                             Float3 pn=normals_->read(patch).xyz();
                             Float3 delta=(local-centroids_->read(patch).xyz())*origin.w;
                             Float plane=abs(dot(delta,pn)),nd=dot(n,pn);
                             Float distance=dot(delta,delta);
                             Float score=distance+4.f*plane*plane+2.f*(1.f-nd);
-                            if_((nd>.65f)&(plane<.35f)&(distance<2.25f)&(score<best),[&]{
+                            if_((nd>.65f)&(plane<.18f)&(distance<2.25f)&(score<best),[&]{
                                 Bool visible=true;
                                 if(check_visibility)visible=support_visible(local,n,patch);
                                 if_(visible,[&]{best=score;nearest=patch;});
                             });
                         });
+                        }
                     });
                 }
             }
