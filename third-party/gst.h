@@ -89,15 +89,16 @@ struct Patch {
 // stackless BVH resolves receiver correspondence and deterministic visibility.
 // No additional light paths are recursively traced. Memory is explicitly capped.
 struct Visibility {
-    struct Primitive { float4 a,b,c; };
-    static_assert(sizeof(Primitive)==3*sizeof(float4));
-    std::vector<Primitive> triangles;
-    std::vector<float4> nodes; // min.xyz, leaf code; max.xyz, escape index.
+    std::vector<float4> vertices;
+    std::vector<uint4> triangles; // source vertex indices, mesh domain
+    std::vector<float4> nodes; // min.xyz, leaf start; max.xyz, count/escape.
     static V point(const float4 &p){return {p.x,p.y,p.z};}
     static V low(V a,V b){return {std::min(a.x,b.x),std::min(a.y,b.y),std::min(a.z,b.z)};}
     static V high(V a,V b){return {std::max(a.x,b.x),std::max(a.y,b.y),std::max(a.z,b.z)};}
     static double component(V p,int axis){return axis==0?p.x:axis==1?p.y:p.z;}
-    static V centroid(const Primitive &p){return (point(p.a)+point(p.b)+point(p.c))*(1./3.);}
+    V centroid(const uint4 &p)const{
+        return (point(vertices[p.x])+point(vertices[p.y])+point(vertices[p.z]))*(1./3.);
+    }
     void build_node(uint32_t first,uint32_t last,double pad){
         const uint32_t node=uint32_t(nodes.size()/2);
         nodes.emplace_back();nodes.emplace_back();
@@ -105,50 +106,48 @@ struct Visibility {
         V cl=lo,ch=hi;
         for(uint32_t i=first;i<last;++i){
             const auto &p=triangles[i];
-            lo=low(lo,low(point(p.a),low(point(p.b),point(p.c))));
-            hi=high(hi,high(point(p.a),high(point(p.b),point(p.c))));
-            V center=centroid(p);cl=low(cl,center);ch=high(ch,center);
+            V a=point(vertices[p.x]),b=point(vertices[p.y]),c=point(vertices[p.z]);
+            lo=low(lo,low(a,low(b,c)));hi=high(hi,high(a,high(b,c)));
+            V center=(a+b+c)*(1./3.);cl=low(cl,center);ch=high(ch,center);
         }
         const uint32_t count=last-first;
         float code=0.f;
-        if(count<=8u){
-            // Exact integer representation in FP32 for <= 2^21 triangles.
-            code=-float(first*8u+count);
+        float end=0.f;
+        if(count<=16u){
+            code=-float(first+1u);end=float(count);
         }else{
             V e=ch-cl;int axis=e.x>=e.y&&e.x>=e.z?0:e.y>=e.z?1:2;
             uint32_t mid=first+count/2u;
             std::nth_element(triangles.begin()+first,triangles.begin()+mid,
-                triangles.begin()+last,[&](const Primitive &a,const Primitive &b){
+                triangles.begin()+last,[&](const uint4 &a,const uint4 &b){
                     return component(centroid(a),axis)<component(centroid(b),axis);
                 });
             build_node(first,mid,pad);build_node(mid,last,pad);
+            end=float(nodes.size()/2);
         }
         nodes[node*2u]=vec4(lo-V{pad,pad,pad},code);
-        nodes[node*2u+1u]=vec4(hi+V{pad,pad,pad},float(nodes.size()/2));
+        nodes[node*2u+1u]=vec4(hi+V{pad,pad,pad},end);
     }
-    template<class Visit>
-    bool build(const Visit &visit,V origin,double cell,uint64_t count,size_t budget){
-        // Balanced leaves contain 4..8 triangles. Reserve a conservative bound
-        // of at most one node per two triangles and avoid duplicate geometry.
-        const uint64_t node_words=(count/2u+2u)*2u;
-        const uint64_t bytes=count*sizeof(Primitive)+node_words*sizeof(float4);
-        if(!count||count>2097151u||bytes>budget)return false;
-        triangles.reserve(size_t(count));
-        visit([&](const Triangle &t){
-            if(!finite(t.a)||!finite(t.b)||!finite(t.c))return;
-            V a=t.a-origin,b=t.b-origin,c=t.c-origin;
-            V n=cross(b-a,c-a);
-            if(dot(n,n)<1.e-30)return;
-            // mesh ID is numeric and must survive the FP32 representation.
-            if(t.material>=16777216u)throw std::runtime_error("GST mesh ID exceeds visibility encoding");
-            triangles.push_back({vec4(a,float(t.material)),vec4(b),vec4(c)});
-        });
-        if(triangles.empty())return false;
+    bool reserve(uint64_t vertex_count,uint64_t triangle_count,size_t budget){
+        // Balanced leaves contain 8..16 triangles. A conservative upper bound
+        // is 8 bytes of BVH nodes per triangle, plus 16-byte vertex/index records.
+        const uint64_t node_words=(triangle_count/4u+2u)*2u;
+        const uint64_t bytes=vertex_count*sizeof(float4)+triangle_count*sizeof(uint4)+node_words*sizeof(float4);
+        if(!vertex_count||!triangle_count||vertex_count>UINT32_MAX||
+           triangle_count>16777215u||bytes>budget)return false;
+        vertices.reserve(size_t(vertex_count));
+        triangles.reserve(size_t(triangle_count));
         nodes.reserve(size_t(node_words));
+        return true;
+    }
+    bool finish(double cell){
+        if(triangles.empty())return false;
         build_node(0u,uint32_t(triangles.size()),std::max(cell*2.e-6,1.e-8));
         return true;
     }
-    size_t bytes()const{return triangles.size()*sizeof(Primitive)+nodes.size()*sizeof(float4);}
+    size_t bytes()const{
+        return vertices.size()*sizeof(float4)+triangles.size()*sizeof(uint4)+nodes.size()*sizeof(float4);
+    }
 };
 
 struct Transport {
@@ -238,8 +237,9 @@ struct Transport {
             }
         });
     }
-    template<class Visit>
-    static Transport build(V low,V high,std::vector<Material> mats,const Visit &visit,Config config={}) {
+    template<class Visit,class BuildVisibility>
+    static Transport build(V low,V high,std::vector<Material> mats,const Visit &visit,
+                           const BuildVisibility &build_visibility,Config config={}) {
         Transport t;t.cfg=config;t.lo=low;t.hi=high;t.center=(low+high)*.5;
         if(!finite(low)||!finite(high)||high.x<low.x||high.y<low.y||high.z<low.z)
             throw std::runtime_error("GST invalid scene bounds");
@@ -487,7 +487,7 @@ struct Transport {
         // If a scene exceeds it, the old projected visibility remains explicit;
         // never advertise exact visibility when the original model is absent.
         std::vector<std::pair<uint64_t,double>>().swap(sorted);
-        t.stats.visibility_available=t.visibility.build(visit,t.lo,t.cell,t.stats.triangles,
+        t.stats.visibility_available=build_visibility(t.visibility,t.lo,t.cell,
             size_t(config.visibility_budget_mib)*1048576u);
         t.stats.visibility_triangles=t.visibility.triangles.size();
         t.stats.visibility_bytes=t.visibility.bytes();
@@ -514,7 +514,8 @@ class Gpu {
     lc::Buffer<uint4> table_;
     lc::Buffer<uint32_t> row_,col_;
     lc::Buffer<float> value_,shadow_;
-    lc::Buffer<float4> visibility_nodes_,visibility_triangles_,anchors_,anchor_normals_;
+    lc::Buffer<float4> visibility_nodes_,visibility_vertices_,anchors_,anchor_normals_;
+    lc::Buffer<uint4> visibility_triangles_;
     lc::Buffer<float2> injection_;
     lc::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[3];
     template<class T> lc::Buffer<T> upload(const std::vector<T> &src){
@@ -560,10 +561,8 @@ public:
         anchors_=upload(t.anchors);anchor_normals_=upload(t.anchor_normals);
         if(exact_visibility_){
             visibility_nodes_=upload(t.visibility.nodes);
-            visibility_triangles_=alloc<float4>(t.visibility.triangles.size()*3u);
-            // Copy the contiguous 3-float4 primitive payload directly.
-            stream_<<visibility_triangles_.copy_from(
-                reinterpret_cast<const float4*>(t.visibility.triangles.data()))<<lc::synchronize();
+            visibility_vertices_=upload(t.visibility.vertices);
+            visibility_triangles_=upload(t.visibility.triangles);
         }
         for(auto &b:b_)b=alloc<float4>(n_);
         for(auto &b:response_)b=alloc<float4>(n_);
@@ -665,18 +664,18 @@ public:
                 Float far=min(min(mx.x,mx.y),min(mx.z,nearest));
                 if_(near<=far,[&]{
                     if_(low.w<0.f,[&]{
-                        UInt code=cast<uint32_t>(-low.w)-1u;
-                        UInt first=code/8u,count=(code%8u)+1u;
+                        UInt first=cast<uint32_t>(-low.w)-1u;
+                        UInt count=cast<uint32_t>(high.w);
                         for(auto k:lc::dynamic_range(count)){
-                            UInt offset=(first+k)*3u;
-                            Float4 a=visibility_triangles_->read(offset);
-                            UInt material=cast<uint32_t>(a.w);
+                            UInt4 triangle=visibility_triangles_->read(first+k);
+                            UInt material=triangle.w;
                             Bool accepted=true;
                             if(filter)accepted=material==domain;
                             if_(accepted,[&]{
-                                Float3 b=visibility_triangles_->read(offset+1u).xyz();
-                                Float3 c=visibility_triangles_->read(offset+2u).xyz();
-                                Float3 e1=b-a.xyz(),e2=c-a.xyz();
+                                Float3 a=visibility_vertices_->read(triangle.x).xyz();
+                                Float3 b=visibility_vertices_->read(triangle.y).xyz();
+                                Float3 c=visibility_vertices_->read(triangle.z).xyz();
+                                Float3 e1=b-a,e2=c-a;
                                 Float3 normal=cross(e1,e2);
                                 Float n2=dot(normal,normal);
                                 Float3 h=cross(direction,e2);
@@ -687,7 +686,7 @@ public:
                                     if(filter)facing=abs(dot(normal,normal_filter))>.65f;
                                     if_(facing,[&]{
                                         Float inverse=1.f/determinant;
-                                        Float3 delta=origin-a.xyz();
+                                        Float3 delta=origin-a;
                                         Float u=dot(delta,h)*inverse;
                                         Float3 q=cross(delta,e1);
                                         Float v=dot(direction,q)*inverse;
@@ -704,7 +703,10 @@ public:
                         }
                     });
                     index+=1u;
-                }).else_([&]{index=cast<uint32_t>(high.w);});
+                }).else_([&]{
+                    if_(low.w<0.f,[&]{index+=1u;})
+                    .else_([&]{index=cast<uint32_t>(high.w);});
+                });
             }
         }
         return {nearest,hit_normal,hit_material,found};
