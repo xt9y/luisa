@@ -65,7 +65,8 @@ namespace init
     luisa::compute::ImGuiWindow *WINDOW;
 
     
-    const char* MODEL_PATH = "../sponza.usdc";
+    const char* MODEL_PATH = "JungleRuins/USD/JungleRuins_Karma.usda";
+    //const char* MODEL_PATH = "../sponza.usdc";
     const int MAX_SHADER_COUNT = 8;
 
     Shader SHADERS[init::MAX_SHADER_COUNT];

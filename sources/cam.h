@@ -35,9 +35,8 @@ struct Camera {
         auto hi = luisa::make_float3(s.bounds_max[0], s.bounds_max[1], s.bounds_max[2]);
         center = (lo + hi) * .5f;
 
-        radius = std::max(
-            std::sqrt(dot3(hi-lo, hi-lo)) * .5f, .01f
-        );
+        const float scene_radius = std::sqrt(dot3(hi-lo, hi-lo)) * .5f;
+        radius = std::max(std::min(scene_radius, 32.f), .01f);
 
         pos = center + luisa::make_float3(
             0.f, radius * .1f, radius * 1.6f

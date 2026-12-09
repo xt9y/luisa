@@ -589,7 +589,7 @@ namespace openusd
         {
             const auto packed = to_nanite_matrix(transform);
             for (uint32_t meshId : meshIds)
-                data.instances.push_back({meshId, packed, 64.0f});
+                data.instances.push_back({meshId, packed, 8.0f});
         }
 
         static scene::Data import_stage(const UsdStageRefPtr &stage)

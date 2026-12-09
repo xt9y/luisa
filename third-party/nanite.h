@@ -11676,6 +11676,11 @@ struct Chunk {
     bool has_bounds = false;
 };
 
+struct SpatialChunkRef {
+    std::array<int64_t, 3> cell;
+    uint id;
+};
+
 struct Range {
     uint offset;
     uint count;
@@ -12633,6 +12638,33 @@ static lcompute::Bool in_frustum(
         (abs(p.y) <= p.z*up.w + r*sqrt(1.f + up.w*up.w));
 }
 
+static bool sphere_in_frustum_cpu(
+    const nanite_camera &camera, float4 sphere,
+    uint width, uint height, float streaming_radius)
+{
+    const float dx = sphere.x - camera.position[0];
+    const float dy = sphere.y - camera.position[1];
+    const float dz = sphere.z - camera.position[2];
+    const float x = dx * camera.right[0] + dy * camera.right[1] +
+                    dz * camera.right[2];
+    const float y = dx * camera.up[0] + dy * camera.up[1] +
+                    dz * camera.up[2];
+    const float z = dx * camera.forward[0] + dy * camera.forward[1] +
+                    dz * camera.forward[2];
+    const float radius = sphere.w;
+    const float tan_x = camera.tan_half_fov_y *
+                        float(width) / float(height);
+    const float tan_y = camera.tan_half_fov_y;
+    if (z + radius < camera.near_plane ||
+        std::abs(x) > z * tan_x + radius * std::sqrt(1.f + tan_x * tan_x) ||
+        std::abs(y) > z * tan_y + radius * std::sqrt(1.f + tan_y * tan_y))
+        return false;
+    if (streaming_radius > 0.f &&
+        std::sqrt(dx * dx + dy * dy + dz * dz) > streaming_radius + radius)
+        return false;
+    return true;
+}
+
 static lcompute::Float projected_error(
     lcompute::Float4 b,
     lcompute::Float error,
@@ -12939,7 +12971,9 @@ void main() {
 
 struct SharedGpuData {
     std::vector<uint4> mesh_info;
+#if NANITE_DEBUG_TIMING
     std::vector<uint4> instances;
+#endif
     std::vector<uint4> groups;
     std::vector<float4> group_bounds;
     std::vector<float> group_errors;
@@ -12948,17 +12982,20 @@ struct SharedGpuData {
     std::vector<uint4> cluster_info;
     std::vector<float4> cluster_bounds;
     std::vector<float4> cluster_cones;
+#if NANITE_DEBUG_TIMING
     std::vector<float4> transforms;
-    std::vector<float4> colors;
-    std::vector<float> instance_scales;
+#endif
     std::vector<float4> chunk_bounds;
+    std::vector<uint> chunk_active_bases;
+    std::vector<SpatialChunkRef> spatial_chunk_index;
+    float spatial_chunk_size{};
     std::vector<uint> group_order;
     std::vector<uint2> mesh_group_ranges;
     uint active_count{};
     uint instance_count{};
     uint chunk_count{};
     uint max_levels{};
-    uint max_groups_per_depth{};
+    std::vector<uint> max_groups_per_depth;
     uint max_clusters_per_mesh{};
 };
 
@@ -13013,6 +13050,11 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
     }
 
     data.max_levels = max_levels;
+    data.spatial_chunk_size = scene.spatial_chunk_size;
+    data.spatial_chunk_index.reserve(scene.spatial_chunks.size());
+    for (const auto &[cell, id] : scene.spatial_chunks)
+        data.spatial_chunk_index.push_back({cell, id});
+    data.max_groups_per_depth.resize(max_levels, 0u);
     for (const auto &asset : scene.assets) {
         for (uint depth = 0u; depth < max_levels; ++depth) {
             uint begin = narrow(data.group_order.size());
@@ -13022,8 +13064,8 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
             }
             uint count = narrow(data.group_order.size()) - begin;
             data.mesh_group_ranges.push_back(u2(begin, count));
-            data.max_groups_per_depth = std::max(
-                data.max_groups_per_depth, count);
+            data.max_groups_per_depth[depth] = std::max(
+                data.max_groups_per_depth[depth], count);
         }
     }
 
@@ -13041,8 +13083,10 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
         ++data.chunk_count;
     }
 
+    data.chunk_active_bases.reserve(scene.chunks.size());
     for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
         const auto &chunk = scene.chunks[chunk_id];
+        data.chunk_active_bases.push_back(data.active_count);
         for (const auto &instance : chunk.instances) {
             const auto &asset = scene.assets[instance.mesh];
             uint active_base = data.active_count;
@@ -13050,17 +13094,17 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
                 throw std::runtime_error("Shared active-group count overflow");
             data.active_count += narrow(asset.groups.size());
 
+#if NANITE_DEBUG_TIMING
             float transform[16];
             unpack_transform(instance, transform);
             data.instances.push_back(u4(
                 instance.mesh, active_base,
                 uint(transform_supports_cone_culling(transform)), chunk_id));
-            data.instance_scales.push_back(transform_scale(transform));
             for (uint row = 0u; row < 3u; ++row)
                 data.transforms.push_back(f4(
                     transform[row], transform[row + 4u],
                     transform[row + 8u], transform[row + 12u]));
-            data.colors.push_back(asset.color);
+#endif
             ++data.instance_count;
         }
     }
@@ -13295,28 +13339,48 @@ static auto setup(
     SharedGpuData shared_cpu;
     if (shared) shared_cpu = build_shared_gpu_data(scene);
     const uint shared_instance_count_value = shared_cpu.instance_count;
-    const uint shared_chunk_count = shared_cpu.chunk_count;
+    const uint shared_instance_capacity_value = std::min(
+        shared_instance_count_value, config.visible_cluster_capacity);
     const uint shared_max_levels = shared_cpu.max_levels;
-    const uint shared_group_width = shared_cpu.max_groups_per_depth;
     const uint shared_cluster_width = shared_cpu.max_clusters_per_mesh;
+    const uint shared_state_word_count = static_cast<uint>(
+        (uint64_t(shared_cpu.active_count) + 31u) / 32u);
+    const auto shared_group_widths = shared_cpu.max_groups_per_depth;
+    const auto shared_chunk_bounds_cpu = shared_cpu.chunk_bounds;
+    const auto shared_chunk_active_bases = shared_cpu.chunk_active_bases;
+    auto shared_spatial_chunk_index =
+        std::move(shared_cpu.spatial_chunk_index);
+    const float shared_spatial_chunk_size = shared_cpu.spatial_chunk_size;
+    std::vector<uint8_t> spatial_indexed_chunks(scene.chunks.size(), 0u);
+    std::vector<uint8_t> spatial_large_chunk_flags(scene.chunks.size(), 0u);
+    std::vector<uint> spatial_large_chunks;
+    std::vector<uint> unindexed_chunks;
+    float spatial_query_margin = 0.f;
+    if (shared && shared_spatial_chunk_size > 0.f &&
+        !shared_spatial_chunk_index.empty()) {
+        constexpr float max_indexed_chunk_reach = 64.f;
+        for (const auto &ref : shared_spatial_chunk_index) {
+            require(ref.id < scene.chunks.size(),
+                    "Spatial chunk index contains an invalid chunk ID");
+            spatial_indexed_chunks[ref.id] = 1u;
+            const auto &bounds = shared_chunk_bounds_cpu[ref.id];
+            const float size = shared_spatial_chunk_size;
+            const float reach = std::max({
+                std::abs(bounds.x - float(ref.cell[0]) * size) + bounds.w,
+                std::abs(bounds.y - float(ref.cell[1]) * size) + bounds.w,
+                std::abs(bounds.z - float(ref.cell[2]) * size) + bounds.w});
+            if (reach > max_indexed_chunk_reach) {
+                spatial_large_chunk_flags[ref.id] = 1u;
+                spatial_large_chunks.push_back(ref.id);
+            } else {
+                spatial_query_margin = std::max(spatial_query_margin, reach);
+            }
+        }
+        for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id)
+            if (!spatial_indexed_chunks[chunk_id])
+                unindexed_chunks.push_back(chunk_id);
+    }
     constexpr uint64_t max_dispatch_work = 64ull * 65535ull;
-    auto shared_work_size = [max_dispatch_work](const char *name, uint a, uint b) {
-        uint64_t count = uint64_t(a) * uint64_t(b);
-        if (count > max_dispatch_work)
-            throw std::runtime_error(
-                std::string("Nanite ") + name + " dispatch requires " +
-                std::to_string(count) + " work items (" +
-                std::to_string(a) + " x " + std::to_string(b) +
-                "), exceeding the " + std::to_string(max_dispatch_work) +
-                "-item dispatch limit");
-        return static_cast<uint>(count);
-    };
-    const uint shared_group_work = shared_work_size(
-        "shared group selection", shared_group_width,
-        shared_instance_count_value);
-    const uint shared_cluster_work = shared_work_size(
-        "shared cluster selection", shared_cluster_width,
-        shared_instance_count_value);
 
     auto raster_shader = create_hardware_raster_shader(gpu);
     auto depth_attachment = gpu.create_depth_buffer(
@@ -13445,7 +13509,8 @@ static auto setup(
     auto group_visible = gpu.create_buffer<uint>(std::max(1u, ng));
     auto active = gpu.create_buffer<uint>(std::max(1u, ng));
     auto shared_mesh_info = upload_async(gpu, stream, shared_cpu.mesh_info);
-    auto shared_instances = upload_async(gpu, stream, shared_cpu.instances);
+    auto shared_instances = gpu.create_buffer<uint4>(
+        std::max(1u, shared_instance_capacity_value));
     auto shared_groups = upload_async(gpu, stream, shared_cpu.groups);
     auto shared_group_bounds = upload_async(gpu, stream, shared_cpu.group_bounds);
     auto shared_group_errors = upload_async(gpu, stream, shared_cpu.group_errors);
@@ -13454,28 +13519,19 @@ static auto setup(
     auto shared_cluster_info = upload_async(gpu, stream, shared_cpu.cluster_info);
     auto shared_cluster_bounds = upload_async(gpu, stream, shared_cpu.cluster_bounds);
     auto shared_cluster_cones = upload_async(gpu, stream, shared_cpu.cluster_cones);
-    auto shared_instance_scales = upload_async(gpu, stream, shared_cpu.instance_scales);
-    auto shared_chunk_bounds = upload_async(gpu, stream, shared_cpu.chunk_bounds);
+    auto shared_instance_scales = gpu.create_buffer<float>(
+        std::max(1u, shared_instance_capacity_value));
     auto shared_group_order = upload_async(gpu, stream, shared_cpu.group_order);
     auto shared_mesh_group_ranges = upload_async(
         gpu, stream, shared_cpu.mesh_group_ranges);
 
-    if (shared) {
-        if (!shared_cpu.transforms.empty())
-            stream << vis.transforms.view(0u, shared_cpu.transforms.size())
-                .copy_from(shared_cpu.transforms.data());
-        if (!shared_cpu.colors.empty())
-            stream << vis.colors.view(0u, shared_cpu.colors.size())
-                .copy_from(shared_cpu.colors.data());
-    }
     stream << synchronize();
 
     auto shared_active = gpu.create_buffer<uint>(
-        std::max(1u, shared_cpu.active_count));
+        std::max(1u, shared_state_word_count));
     auto shared_group_visible = gpu.create_buffer<uint>(
-        std::max(1u, shared_cpu.active_count));
-    auto shared_chunk_visible = gpu.create_buffer<uint>(
-        std::max(1u, shared_chunk_count));
+        std::max(1u, shared_state_word_count));
+    auto shared_selection_indirect = gpu.create_indirect_dispatch_buffer(1u);
 
     auto selected = gpu.create_buffer<uint>(vis.capacity);
     auto visible = gpu.create_buffer<uint>(vis.capacity);
@@ -13514,8 +13570,9 @@ static auto setup(
     auto hzb_previous = gpu.create_buffer<uint>(offset);
     auto hzb_current = gpu.create_buffer<uint>(offset);
 
-    auto clear = gpu.compile<1>([&]() {
-        UInt i = dispatch_id().x;
+    auto clear = gpu.compile<1>([&](UInt first) {
+        set_block_size(64u, 1u, 1u);
+        UInt i = first + dispatch_id().x;
 
         if_(i < pixels, [&] {
             vis.depth->write(i, FAR_DEPTH);
@@ -13529,23 +13586,10 @@ static auto setup(
         if_(i < 4u, [&] {
             counts->write(i, 0u);
         });
-    });
-
-    auto cull_shared_chunks = gpu.compile<1>([&](
-        Float4 eye, Float4 fwd, Float4 right, Float4 up,
-        Float streaming_radius)
-    {
-        UInt id = dispatch_id().x;
-        if_(id >= uint(shared_cpu.chunk_bounds.size()), [&] { return_(); });
-        Float4 bounds = shared_chunk_bounds->read(id);
-        Bool visible = in_frustum(bounds, eye, fwd, right, up);
-        if_(streaming_radius > 0.f, [&] {
-            Float distance = length(bounds.xyz() - eye.xyz());
-            if_(distance > streaming_radius + bounds.w, [&] {
-                visible = false;
-            });
+        if_(i < shared_state_word_count, [&] {
+            shared_active->write(i, 0u);
+            shared_group_visible->write(i, 0u);
         });
-        shared_chunk_visible->write(id, cast<uint>(visible));
     });
 
     auto traverse = gpu.compile<1>([&](
@@ -13614,15 +13658,17 @@ static auto setup(
         });
     });
 
-    auto select_shared_groups = gpu.compile<1>([&](
-        UInt depth, Float4 eye, Float4 fwd, Float4 right, Float4 up,
+    auto select_shared_groups = gpu.compile<3>([&](
+        UInt depth, UInt instance_count,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up,
         Float lod_pixels)
     {
-        UInt width = max(1u, uint(shared_cpu.max_groups_per_depth));
-        UInt work = dispatch_id().x;
-        UInt instance_id = work / width;
-        UInt item = work % width;
-        if_(instance_id >= uint(shared_cpu.instance_count), [&] { return_(); });
+        set_block_size(64u, 1u, 1u);
+        UInt3 work = dispatch_id().xyz();
+        UInt visible_index = work.y + work.z * 65535u;
+        if_(visible_index >= instance_count, [&] { return_(); });
+        UInt instance_id = visible_index;
+        UInt item = work.x;
 
         UInt4 instance = shared_instances->read(instance_id);
         UInt4 mesh = shared_mesh_info->read(instance.x);
@@ -13639,17 +13685,19 @@ static auto setup(
         Float scale = shared_instance_scales->read(instance_id);
         Float4 bounds = transformed_sphere(
             shared_group_bounds->read(group_id), row0, row1, row2, scale);
-        Bool in_chunk = shared_chunk_visible->read(instance.w) != 0u;
-        Bool visible_group = in_chunk & in_frustum(bounds, eye, fwd, right, up);
+        Bool visible_group = in_frustum(bounds, eye, fwd, right, up);
         Float error = projected_error(
             bounds, shared_group_errors->read(group_id) * scale,
             eye, up, height);
 
-        Bool want = (group.w == 0u) | (error > lod_pixels);
+        Bool want = (group.z == 0u) | (error > lod_pixels);
         for (auto i : dynamic_range(group.z)) {
             UInt parent = shared_parents->read(group.y + i);
             UInt parent_local = parent - mesh.x;
-            if_(shared_active->read(instance.y + parent_local) == 0u, [&] {
+            UInt parent_state = instance.y + parent_local;
+            UInt parent_bit = 1u << (parent_state & 31u);
+            if_((shared_active->read(parent_state >> 5u) & parent_bit) == 0u,
+                [&] {
                 want = false;
             });
         }
@@ -13659,10 +13707,14 @@ static auto setup(
         // pages that cannot be drawn while their parent is inactive.
         Bool request = want & visible_group;
         Bool resident = pages.table->read(group.x) != INVALID;
-        shared_active->write(instance.y + local_group,
-                             cast<uint>(want & resident));
-        shared_group_visible->write(instance.y + local_group,
-                                    cast<uint>(visible_group));
+        UInt state_index = instance.y + local_group;
+        UInt state_bit = 1u << (state_index & 31u);
+        if_(want & resident, [&] {
+            shared_active->atomic(state_index >> 5u).fetch_or(state_bit);
+        });
+        if_(visible_group, [&] {
+            shared_group_visible->atomic(state_index >> 5u).fetch_or(state_bit);
+        });
         if_(request, [&] {
             pages.requests->atomic(group.x).fetch_max(
                 as<uint>(max(error, 1.f)));
@@ -13700,14 +13752,16 @@ static auto setup(
         });
     });
 
-    auto select_shared_clusters = gpu.compile<1>([&](
+    auto select_shared_clusters = gpu.compile<3>([&](
+        UInt instance_count,
         Float4 eye, Float4 fwd, Float4 right, Float4 up)
     {
-        UInt width = max(1u, uint(shared_cpu.max_clusters_per_mesh));
-        UInt work = dispatch_id().x;
-        UInt instance_id = work / width;
-        UInt local_cluster = work % width;
-        if_(instance_id >= uint(shared_cpu.instance_count), [&] { return_(); });
+        set_block_size(64u, 1u, 1u);
+        UInt3 work = dispatch_id().xyz();
+        UInt visible_index = work.y + work.z * 65535u;
+        if_(visible_index >= instance_count, [&] { return_(); });
+        UInt instance_id = visible_index;
+        UInt local_cluster = work.x;
 
         UInt4 instance = shared_instances->read(instance_id);
         UInt4 mesh = shared_mesh_info->read(instance.x);
@@ -13716,11 +13770,15 @@ static auto setup(
         UInt4 cluster = shared_clusters->read(cluster_id);
         UInt local_group = cluster.z - mesh.x;
         UInt active_index = instance.y + local_group;
-        if_((shared_active->read(active_index) == 0u) |
-            (shared_group_visible->read(active_index) == 0u), [&] { return_(); });
+        UInt active_bit = 1u << (active_index & 31u);
+        if_(((shared_active->read(active_index >> 5u) & active_bit) == 0u) |
+            ((shared_group_visible->read(active_index >> 5u) & active_bit) == 0u),
+            [&] { return_(); });
         if_(cluster.w != INVALID, [&] {
             UInt refined_local = cluster.w - mesh.x;
-            if_(shared_active->read(instance.y + refined_local) != 0u,
+            UInt refined_index = instance.y + refined_local;
+            UInt refined_bit = 1u << (refined_index & 31u);
+            if_((shared_active->read(refined_index >> 5u) & refined_bit) != 0u,
                 [&] { return_(); });
         });
 
@@ -13750,6 +13808,20 @@ static auto setup(
         }).else_([&] {
             counts->atomic(3u).fetch_add(1u);
         });
+    });
+
+    auto build_shared_selection_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args, UInt width,
+        UInt instance_count)
+    {
+        dispatch_args.set_dispatch_count(1u);
+        UInt y = max(1u, min(instance_count, 65535u));
+        UInt z = max(1u,
+            instance_count / 65535u +
+            cast<uint>(instance_count % 65535u != 0u));
+        dispatch_args.set_kernel(
+            0u, make_uint3(64u, 1u, 1u),
+            make_uint3(max(width, 1u), y, z));
     });
 
     auto args = gpu.compile<1>([&](
@@ -13961,7 +14033,6 @@ static auto setup(
         (void)gpu.query(luisa::string_view{query});
     };
     label_shader("NaniteClear", clear.handle());
-    label_shader("NaniteCullChunks", cull_shared_chunks.handle());
     label_shader("NaniteTraverse", traverse.handle());
     label_shader("NaniteSelectGroups", select_groups.handle());
     label_shader("NaniteSelectClusters", select_clusters.handle());
@@ -14010,12 +14081,11 @@ static auto setup(
         shared_cluster_bounds,
         shared_cluster_cones,
         shared_instance_scales,
-        shared_chunk_bounds,
         shared_group_order,
         shared_mesh_group_ranges,
         shared_active,
         shared_group_visible,
-        shared_chunk_visible,
+        shared_selection_indirect,
         selected,
         visible,
         recovery,
@@ -14032,7 +14102,26 @@ static auto setup(
 #endif
     };
 
+    std::vector<uint4> frame_shared_instances;
+    std::vector<float4> frame_shared_transforms;
+    std::vector<float4> frame_shared_colors;
+    std::vector<float> frame_shared_instance_scales;
+    frame_shared_instances.reserve(shared_instance_capacity_value);
+    frame_shared_transforms.reserve(size_t(shared_instance_capacity_value) * 3u);
+    frame_shared_colors.reserve(shared_instance_capacity_value);
+    frame_shared_instance_scales.reserve(shared_instance_capacity_value);
+
     return [=, &stream, &scene, &pages, &vis,
+            frame_shared_instances = std::move(frame_shared_instances),
+            frame_shared_transforms = std::move(frame_shared_transforms),
+            frame_shared_colors = std::move(frame_shared_colors),
+            frame_shared_instance_scales = std::move(frame_shared_instance_scales),
+            shared_spatial_chunk_index = std::move(shared_spatial_chunk_index),
+            spatial_large_chunk_flags = std::move(spatial_large_chunk_flags),
+            spatial_large_chunks = std::move(spatial_large_chunks),
+            unindexed_chunks = std::move(unindexed_chunks),
+            shared_spatial_chunk_size = shared_spatial_chunk_size,
+            spatial_query_margin = spatial_query_margin,
             history_valid = false](
         const nanite_camera &camera, float lod_pixels, float streaming_radius) mutable {
         (void)keep_alive;
@@ -14043,31 +14132,171 @@ static auto setup(
                         camera.tan_half_fov_y * float(width) / float(height));
         auto up = f4(camera.up[0], camera.up[1], camera.up[2], camera.tan_half_fov_y);
 
+        uint visible_chunk_count = 0u;
+        frame_shared_instances.clear();
+        frame_shared_transforms.clear();
+        frame_shared_colors.clear();
+        frame_shared_instance_scales.clear();
+        if (shared) {
+            struct VisibleChunk {
+                float distance_squared;
+                uint id;
+            };
+            std::vector<VisibleChunk> visible_chunks;
+            visible_chunks.reserve(4096u);
+            auto consider_chunk = [&](uint chunk_id) {
+                if (!scene.chunks[chunk_id].has_bounds)
+                    return;
+                const auto &bounds = shared_chunk_bounds_cpu[chunk_id];
+                const float dx = bounds.x - camera.position[0];
+                const float dy = bounds.y - camera.position[1];
+                const float dz = bounds.z - camera.position[2];
+                const float distance_squared = dx * dx + dy * dy + dz * dz;
+                const bool in_frustum = sphere_in_frustum_cpu(
+                    camera, bounds, width, height, 0.f);
+                const bool in_streaming_radius = streaming_radius <= 0.f ||
+                    distance_squared <= (streaming_radius + bounds.w) *
+                                        (streaming_radius + bounds.w);
+                if (in_frustum && in_streaming_radius)
+                    visible_chunks.push_back({distance_squared, chunk_id});
+            };
+
+            const double query_radius = double(streaming_radius) +
+                                        double(spatial_query_margin);
+            const bool use_spatial_index =
+                streaming_radius > 0.f && shared_spatial_chunk_size > 0.f &&
+                !shared_spatial_chunk_index.empty() &&
+                std::isfinite(query_radius) && query_radius < 1.e12;
+            if (use_spatial_index) {
+                const double size = shared_spatial_chunk_size;
+                const double limit = std::ldexp(1.0, 63);
+                auto to_cell = [&](double coordinate) {
+                    const double cell = std::floor(coordinate / size);
+                    require(cell >= -limit && cell < limit,
+                            "Camera is outside the spatial chunk index range");
+                    return static_cast<int64_t>(cell);
+                };
+                std::array<int64_t, 3> min_cell;
+                std::array<int64_t, 3> max_cell;
+                for (uint axis = 0u; axis < 3u; ++axis) {
+                    min_cell[axis] = to_cell(
+                        double(camera.position[axis]) - query_radius);
+                    max_cell[axis] = to_cell(
+                        double(camera.position[axis]) + query_radius);
+                }
+                auto it = std::lower_bound(
+                    shared_spatial_chunk_index.begin(),
+                    shared_spatial_chunk_index.end(), min_cell[0],
+                    [](const SpatialChunkRef &ref, int64_t cell_x) {
+                        return ref.cell[0] < cell_x;
+                    });
+                for (; it != shared_spatial_chunk_index.end() &&
+                       it->cell[0] <= max_cell[0]; ++it) {
+                    const uint chunk_id = it->id;
+                    if (spatial_large_chunk_flags[chunk_id] ||
+                        it->cell[1] < min_cell[1] ||
+                        it->cell[1] > max_cell[1] ||
+                        it->cell[2] < min_cell[2] ||
+                        it->cell[2] > max_cell[2])
+                        continue;
+                    consider_chunk(chunk_id);
+                }
+                for (uint chunk_id : spatial_large_chunks)
+                    consider_chunk(chunk_id);
+                for (uint chunk_id : unindexed_chunks)
+                    consider_chunk(chunk_id);
+            } else {
+                for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id)
+                    consider_chunk(chunk_id);
+            }
+            std::sort(visible_chunks.begin(), visible_chunks.end(),
+                [](const VisibleChunk &a, const VisibleChunk &b) {
+                    return a.distance_squared < b.distance_squared;
+                });
+            for (const auto &visible_chunk : visible_chunks) {
+                if (frame_shared_instances.size() >=
+                    shared_instance_capacity_value)
+                    break;
+                const uint chunk_id = visible_chunk.id;
+                const auto &chunk = scene.chunks[chunk_id];
+                ++visible_chunk_count;
+                uint active_base = shared_chunk_active_bases[chunk_id];
+                for (const auto &instance : chunk.instances) {
+                    const auto &asset = scene.assets[instance.mesh];
+                    const uint instance_active_base = active_base;
+                    active_base += narrow(asset.groups.size());
+                    if (!sphere_in_frustum_cpu(
+                            camera, instance.bounds, width, height,
+                            streaming_radius))
+                        continue;
+                    float transform[16];
+                    unpack_transform(instance, transform);
+                    frame_shared_instances.push_back(u4(
+                        instance.mesh, instance_active_base,
+                        uint(transform_supports_cone_culling(transform)), chunk_id));
+                    frame_shared_instance_scales.push_back(
+                        transform_scale(transform));
+                    for (uint row = 0u; row < 3u; ++row)
+                        frame_shared_transforms.push_back(f4(
+                            transform[row], transform[row + 4u],
+                            transform[row + 8u], transform[row + 12u]));
+                    frame_shared_colors.push_back(asset.color);
+                    if (frame_shared_instances.size() >=
+                        shared_instance_capacity_value)
+                        break;
+                }
+            }
+        }
+        const uint visible_instance_count = narrow(frame_shared_instances.size());
+
 #if NANITE_DEBUG_TIMING
+        if (timings) {
+            timings->visible_chunks = visible_chunk_count;
+            timings->visible_instances = visible_instance_count;
+        }
         const auto command_build_begin = debug_clock::now();
 #endif
         CommandList commands;
 
+        if (shared && visible_instance_count) {
+            commands << shared_instances.view(0u, visible_instance_count)
+                .copy_from(frame_shared_instances.data());
+            commands << vis.transforms.view(
+                0u, size_t(visible_instance_count) * 3u)
+                .copy_from(frame_shared_transforms.data());
+            commands << vis.colors.view(0u, visible_instance_count)
+                .copy_from(frame_shared_colors.data());
+            commands << shared_instance_scales.view(0u, visible_instance_count)
+                .copy_from(frame_shared_instance_scales.data());
+        }
         commands << depth_attachment.clear(1.f);
-        commands << clear().dispatch(
-            std::max({pixels, np, 4u})
-        );
+        const uint64_t clear_work = std::max({
+            uint64_t(pixels), uint64_t(np), uint64_t{4u},
+            uint64_t(shared_state_word_count)});
+        for (uint64_t first = 0u; first < clear_work;
+             first += max_dispatch_work) {
+            uint count = static_cast<uint>(std::min<uint64_t>(
+                max_dispatch_work, clear_work - first));
+            commands << clear(static_cast<uint>(first)).dispatch(count);
+        }
 
         if (shared) {
-            if (shared_chunk_count)
-                commands << cull_shared_chunks(
-                    eye, fwd, right, up, streaming_radius
-                ).dispatch(shared_chunk_count);
             for (uint depth = shared_max_levels; depth > 0u; --depth) {
-                if (shared_group_work)
-                    commands << select_shared_groups(
-                        depth - 1u, eye, fwd, right, up, lod_pixels
-                    ).dispatch(shared_group_work);
+                uint width = shared_group_widths[depth - 1u];
+                commands << build_shared_selection_args(
+                    shared_selection_indirect, width,
+                    visible_instance_count).dispatch(1u);
+                commands << select_shared_groups(
+                    depth - 1u, visible_instance_count,
+                    eye, fwd, right, up, lod_pixels
+                ).dispatch(shared_selection_indirect, 0u, 1u);
             }
-            if (shared_cluster_work)
-                commands << select_shared_clusters(
-                    eye, fwd, right, up
-                ).dispatch(shared_cluster_work);
+            commands << build_shared_selection_args(
+                shared_selection_indirect, shared_cluster_width,
+                visible_instance_count).dispatch(1u);
+            commands << select_shared_clusters(
+                visible_instance_count, eye, fwd, right, up
+            ).dispatch(shared_selection_indirect, 0u, 1u);
         } else {
             for (auto range : node_ranges)
             {
@@ -14181,7 +14410,9 @@ struct nanite_renderer {
           pages(*scene, gpu, st, c.page_pool_mib),
           vis(*scene, gpu, st, c.width * c.height,
               shared ? c.visible_cluster_capacity : 0u,
-              shared ? nanite_detail::shared_instance_count(*scene) : 0u),
+              shared ? std::min(
+                  nanite_detail::shared_instance_count(*scene),
+                  c.visible_cluster_capacity) : 0u),
           dispatch(nanite_detail::setup(*scene, gpu, st, c, pages, vis
 #if NANITE_DEBUG_TIMING
               , &debug_timings
@@ -14215,7 +14446,7 @@ const char *nanite_error(void) { return nanite_detail::error; }
 
 nanite_config nanite_default_config(void)
 {
-    return {1280u, 720u, 64u, 1.f, 1'048'576u, 0.f};
+    return {1280u, 720u, 64u, 1.f, 1'048'576u, 100.f};
 }
 
 nanite_scene *nanite_scene_create(void)
