@@ -412,29 +412,32 @@ struct Transport {
         t.raster(sp,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
             t.shadow_depth[px]=std::max(t.shadow_depth[px],z);
         });
-        auto injection_projection=t.projection(sun_direction(),std::min(512u,config.footprint*3u));
-        const auto &ip=injection_projection;
-        const size_t in=size_t(ip.size)*ip.size;
-        std::vector<float> sun_depth(in,-std::numeric_limits<float>::max());
-        std::vector<uint32_t> sun_count(in,0u);
-        auto tied=[&](float z,float top){
-            return std::abs(double(z)-top)<=std::max(t.cell*1.e-6,std::abs(double(top))*4.e-7);
-        };
-        t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
-            if(z>sun_depth[px])sun_depth[px]=z;
-        });
-        t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
-            if(tied(z,sun_depth[px]))++sun_count[px];
-        });
-        t.raster(ip,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V,V){
-            if(!sun_count[px]||!tied(z,sun_depth[px]))return;
-            auto it=ids.find((uint64_t(m)<<32)|(f?key:key^(1u<<18u)));
-            if(it!=ids.end())
-                t.patches[it->second].sun+=ip.dx*ip.dy/(pi*double(sun_count[px]));
-            else ++t.stats.unmapped_sun_samples;
-        });
-        std::vector<float>().swap(sun_depth);
-        std::vector<uint32_t>().swap(sun_count);
+        // Match the four solar-disk directions used for direct shading.
+        for(int sx:{-1,1})for(int sy:{-1,1}){
+            auto injection_projection=t.projection(unit(sp.d+(sp.u*double(sx)+sp.v*double(sy))*.0023213),std::min(512u,config.footprint*3u));
+            const auto &ip=injection_projection;
+            const size_t in=size_t(ip.size)*ip.size;
+            std::vector<float> sun_depth(in,-std::numeric_limits<float>::max());
+            std::vector<uint32_t> sun_count(in,0u);
+            auto tied=[&](float z,float top){
+                return std::abs(double(z)-top)<=std::max(t.cell*1.e-6,std::abs(double(top))*4.e-7);
+            };
+            t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
+                if(z>sun_depth[px])sun_depth[px]=z;
+            });
+            t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
+                if(tied(z,sun_depth[px]))++sun_count[px];
+            });
+            t.raster(ip,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V,V){
+                if(!sun_count[px]||!tied(z,sun_depth[px]))return;
+                auto it=ids.find((uint64_t(m)<<32)|(f?key:key^(1u<<18u)));
+                if(it!=ids.end())
+                    t.patches[it->second].sun+=ip.dx*ip.dy/(4.*pi*double(sun_count[px]));
+                else ++t.stats.unmapped_sun_samples;
+            });
+            std::vector<float>().swap(sun_depth);
+            std::vector<uint32_t>().swap(sun_count);
+        }
         if(t.patches.empty()){
             // A geometry/coverage failure must not masquerade as working GI.
             throw std::runtime_error("GST: no resolved surface footprints in imported scene");
@@ -820,6 +823,61 @@ public:
             if_(b.hit&(abs(b.t-offset)<best),[&]{
                 position=p+n*(b.t-offset);normal=b.normal;mapped=true;
             });
+            // Normal-line projection misses at simplified edges and small
+            // ornaments. Recover the closest original triangle point instead.
+            // Keep the search on the same source domain and near its plane.
+            if_(!mapped,[&]{
+                Float best2=reach*reach*.25f;
+                UInt index=0u;
+                for(auto iteration:lc::dynamic_range(node_count_)){
+                    if_(index>=node_count_,[&]{break_();});
+                    Float4 low=visibility_nodes_->read(index*2u),high=visibility_nodes_->read(index*2u+1u);
+                    Float3 delta=max(max(low.xyz()-local,local-high.xyz()),lc::make_float3(0.f));
+                    if_(dot(delta,delta)<best2,[&]{
+                        if_(low.w<0.f,[&]{
+                            UInt first=cast<uint32_t>(-low.w)-1u,count=cast<uint32_t>(high.w);
+                            for(auto k:lc::dynamic_range(count)){
+                                UInt4 tri=visibility_triangles_->read(first+k);
+                                if_(tri.w==domain,[&]{
+                                    Float3 a=visibility_vertices_->read(tri.x).xyz();
+                                    Float3 b=visibility_vertices_->read(tri.y).xyz();
+                                    Float3 c=visibility_vertices_->read(tri.z).xyz();
+                                    Float3 ab=b-a,ac=c-a,nn=cross(ab,ac);
+                                    Float area2=dot(nn,nn);
+                                    if_(area2>1.e-30f,[&]{
+                                        Float3 pn=nn/sqrt(area2);
+                                        if_(dot(pn,n)<0.f,[&]{pn=-pn;});
+                                        if_(dot(pn,n)>.8f,[&]{
+                                            Float3 q=local-pn*dot(local-a,pn);
+                                            Float u=dot(cross(q-a,ac),nn)/area2;
+                                            Float v=dot(cross(ab,q-a),nn)/area2;
+                                            auto accept=[&](Float3 point){
+                                                Float3 diff=point-local;
+                                                Float dist=dot(diff,diff);
+                                                if_(dist<best2,[&]{
+                                                    best2=dist;position=point+origin.xyz();normal=pn;mapped=true;
+                                                });
+                                            };
+                                            if_((u>=0.f)&(v>=0.f)&(u+v<=1.f),[&]{accept(q);})
+                                            .else_([&]{
+                                                auto edge=[&](Float3 x,Float3 y){
+                                                    Float3 e=y-x;
+                                                    accept(x+e*clamp(dot(local-x,e)/max(dot(e,e),1.e-30f),0.f,1.f));
+                                                };
+                                                edge(a,b);edge(b,c);edge(c,a);
+                                            });
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                        index+=1u;
+                    }).else_([&]{
+                        if_(low.w<0.f,[&]{index+=1u;})
+                        .else_([&]{index=cast<uint32_t>(high.w);});
+                    });
+                }
+            });
             if_(dot(normal,n)<0.f,[&]{normal=-normal;});
         }
         return {position,normal,mapped};
@@ -1003,7 +1061,7 @@ public:
     }
     lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
     lc::Float3 material_emission(lc::UInt m) const{return source_emission_->read(lc::min(m,materials_-1u)).xyz();}
-    lc::Float shadow_visibility(lc::Float3 p,lc::Float3 normal) const {
+    lc::Float solar_visibility(lc::Float3 p,lc::Float3 normal,lc::Float3 shading,bool cosine_weighted) const {
         using namespace lc;
         Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
         if(exact_visibility_){
@@ -1017,7 +1075,10 @@ public:
                 if_(dot(normal,direction)>1.e-4f,[&]{
                     auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),direction,
                         trace_distance_,0u,lc::make_float3(0.f),false,true);
-                    if_(!h.hit,[&]{vis+=.25f;});
+                    if_(!h.hit,[&]{
+                        if(cosine_weighted)vis+=.25f*max(0.f,dot(shading,direction));
+                        else vis+=.25f;
+                    });
                 });
             }
             return vis;
@@ -1047,14 +1108,17 @@ public:
                 if_(receiver+shadow_bias_>=shadow_->read(iy*shadow_size_+ix),[&]{vis+=wx*wy;});
             }
         });
+        if(cosine_weighted)vis*=max(0.f,dot(shading,d.xyz()));
         return vis;
+    }
+    lc::Float shadow_visibility(lc::Float3 p,lc::Float3 normal) const {
+        return solar_visibility(p,normal,normal,false);
     }
     lc::Float3 direct(lc::Float3 p,lc::Float3 geometric_normal,lc::Float3 shading_normal,
                       lc::UInt material,lc::Float3 sun) const {
         using namespace lc;
-        Float4 d=shadow_d_;
-        Float vis=shadow_visibility(p,geometric_normal);
-        Float3 irradiance=sun*(vis*max(0.f,dot(shading_normal,d.xyz()))*float(1./pi));
+        Float irradiance_factor=solar_visibility(p,geometric_normal,shading_normal,true);
+        Float3 irradiance=sun*(irradiance_factor*float(1./pi));
         return material_rho(material)*irradiance;
     }
 };
