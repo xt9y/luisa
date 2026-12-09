@@ -79,7 +79,8 @@ namespace init
         {"Direct", 1u}, {"Indirect (GST)", 2u}, {"Normals", 3u},
         {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u},
         {"Sun visibility", 7u}, {"Depth consistency", 8u},
-        {"Sky visibility", 9u}, {"GST energy", 10u}
+        {"Sky visibility", 9u}, {"GST energy", 10u},
+        {"GST recovery", 11u}, {"Source correspondence", 12u}
     };
     Nanite *NANITE;
 
@@ -359,7 +360,8 @@ namespace renderer
                                 if (mode == 3u) color = shading*.5f+.5f;
                                 else if (mode == 6u) color = gi.material_rho(meta.w);
                                 else if (mode == 7u) {
-                                    Float shadow=gi.shadow_visibility(p,geometric);
+                                    auto receiver=gi.receiver(p,geometric,meta.w);
+                                    Float shadow=gi.shadow_visibility(receiver.position,receiver.normal);
                                     color=lc::make_float3(shadow);
                                 }
                                 else if (mode == 8u) {
@@ -368,11 +370,29 @@ namespace renderer
                                         1.f-clamp(error*1000.f,0.f,1.f),0.f);
                                 }
                                 else {
-                                    auto sample=gi.sample(p,geometric,meta.w,sun.xyz(),sky.xyz(),
-                                        mode==0u||mode==2u||mode==10u,mode==0u||mode==1u||mode==9u);
+                                    auto receiver=gi.receiver(p,geometric,meta.w);
+                                    if (mode == 12u) {
+                                        color=lc::make_float3(.8f,.04f,.6f);
+                                        if_(receiver.mapped,[&]{color=lc::make_float3(.08f,.75f,.2f);});
+                                    }
+                                    else {
+                                    auto sample=gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz(),sky.xyz(),
+                                        mode==0u||mode==2u||mode==5u||mode==10u||mode==11u,
+                                        mode==0u||mode==1u||mode==9u);
                                     if (mode == 5u) {
                                         color=lc::make_float3(.8f,.04f,.6f);
-                                        if_(sample.weight>1.e-8f,[&]{color=lc::make_float3(.08f,.75f,.2f);});
+                                        if_(sample.weight>1.e-8f,[&]{
+                                            color=lc::make_float3(.08f,.75f,.2f);
+                                            if_(sample.unresolved>.01f,[&]{color=lc::make_float3(1.f,.55f,.04f);});
+                                        });
+                                    }
+                                    else if (mode == 11u) {
+                                        color=lc::make_float3(.8f,.04f,.6f);
+                                        if_(sample.weight>1.e-8f,[&]{
+                                            color=lc::make_float3(.08f,.75f,.2f);
+                                            if_(sample.gathered,[&]{color=lc::make_float3(.04f,.7f,1.f);});
+                                            if_(sample.unresolved>.01f,[&]{color=lc::make_float3(1.f,.55f,.04f);});
+                                        });
                                     }
                                     else if (mode == 9u) {
                                         color=lc::make_float3(sample.sky);
@@ -387,16 +407,18 @@ namespace renderer
                                             if_(dot(sample.indirect,lc::make_float3(1.f))>1.e-6f,[&]{
                                                 color=lc::make_float3(.03f,.7f,.08f);
                                             });
+                                            if_(sample.unresolved>.01f,[&]{color=lc::make_float3(1.f,.55f,.04f);});
                                         });
                                     }
                                     else {
                                         color=lc::make_float3(0.f);
                                         if (mode==0u||mode==1u)
-                                            color+=gi.direct(p,geometric,shading,meta.w,sample.sky,sun.xyz(),sky.xyz());
+                                            color+=gi.direct(receiver.position,receiver.normal,shading,meta.w,sample.sky,sun.xyz(),sky.xyz());
                                         if (mode==0u||mode==2u) color+=sample.indirect;
                                         if (mode==0u) color+=gi.material_emission(meta.w);
                                         color=max(color,lc::make_float3(0.f));
                                         color=pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
+                                    }
                                     }
                                 }
                             });
@@ -465,6 +487,10 @@ namespace renderer
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
             ImGui::Text("GST: %u directions / two-sided static transport",GI->stats.directions);
+            ImGui::Text("Model visibility: %s",GI->exact_visibility()?"original triangles":"UNAVAILABLE (budget)");
+            ImGui::Text("Visibility geometry: %llu tris / %.2f MiB",
+                (unsigned long long)GI->stats.visibility_triangles,double(GI->stats.visibility_bytes)/1048576.);
+            ImGui::Text("Recovery: green native, cyan gathered, orange partial, pink missing");
             ImGui::Text("Unmapped sun samples: %llu",(unsigned long long)GI->stats.unmapped_sun_samples);
             ImGui::Text("Coincident layer groups: %llu",(unsigned long long)GI->stats.coincident_layers);
             ImGui::Text("Max exchange row: %.6f",GI->stats.max_row);
