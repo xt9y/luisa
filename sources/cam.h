@@ -38,11 +38,20 @@ struct Camera {
         const float scene_radius = std::sqrt(dot3(hi-lo, hi-lo)) * .5f;
         radius = std::max(std::min(scene_radius, 32.f), .01f);
 
-        pos = center + luisa::make_float3(
-            0.f, radius * .1f, radius * 1.6f
-        );
-
-        pitch = -std::atan2(.1f, 1.6f);
+        // Approximate central aisle pose: just inside the open courtyard,
+        // standing near ground level, looking up along the longer axis.
+        // Scene-relative coordinates; no saved camera state.
+        auto span = hi-lo;
+        pos = center;
+        pos.y = lo.y + .075f * span.y;
+        if (span.x > span.z) {
+            pos.x += .23f * span.x;
+            yaw = -1.570796327f;
+        } else {
+            pos.z += .23f * span.z;
+            yaw = 0.f;
+        }
+        pitch = .38f;
     }
 
     luisa::compute::float3 forward() const
