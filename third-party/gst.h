@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <cstring>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -50,11 +51,14 @@ struct Config {
     uint32_t cells=48, footprint=160, shadow=2048, layers=48;
     uint32_t max_patches=131072, max_pairs=1500000;
     uint32_t angular_order=4;
+    uint32_t visibility_budget_mib=128;
 };
 struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
     uint32_t directions=0, patches=0, coefficients=0, max_probe=1;
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
+    uint64_t visibility_triangles=0,visibility_bytes=0;
+    bool visibility_available=false;
     double max_row=0.;
 };
 inline uint32_t hash(uint32_t key,uint32_t material) {
@@ -78,7 +82,73 @@ struct Projection {
 struct Patch {
     uint32_t key,material;
     double area=0.,sky=0.,sun=0.;
-    V position_sum{},normal_sum{};
+    V position_sum{},normal_sum{},anchor{},anchor_normal{};
+};
+
+// Static model visibility, separate from GST's exchange construction. A compact
+// stackless BVH resolves receiver correspondence and deterministic visibility.
+// No additional light paths are recursively traced. Memory is explicitly capped.
+struct Visibility {
+    struct Primitive { float4 a,b,c; };
+    static_assert(sizeof(Primitive)==3*sizeof(float4));
+    std::vector<Primitive> triangles;
+    std::vector<float4> nodes; // min.xyz, leaf code; max.xyz, escape index.
+    static V point(const float4 &p){return {p.x,p.y,p.z};}
+    static V low(V a,V b){return {std::min(a.x,b.x),std::min(a.y,b.y),std::min(a.z,b.z)};}
+    static V high(V a,V b){return {std::max(a.x,b.x),std::max(a.y,b.y),std::max(a.z,b.z)};}
+    static double component(V p,int axis){return axis==0?p.x:axis==1?p.y:p.z;}
+    static V centroid(const Primitive &p){return (point(p.a)+point(p.b)+point(p.c))*(1./3.);}
+    void build_node(uint32_t first,uint32_t last,double pad){
+        const uint32_t node=uint32_t(nodes.size()/2);
+        nodes.emplace_back();nodes.emplace_back();
+        V lo{1.e300,1.e300,1.e300},hi{-1.e300,-1.e300,-1.e300};
+        V cl=lo,ch=hi;
+        for(uint32_t i=first;i<last;++i){
+            const auto &p=triangles[i];
+            lo=low(lo,low(point(p.a),low(point(p.b),point(p.c))));
+            hi=high(hi,high(point(p.a),high(point(p.b),point(p.c))));
+            V center=centroid(p);cl=low(cl,center);ch=high(ch,center);
+        }
+        const uint32_t count=last-first;
+        float code=0.f;
+        if(count<=8u){
+            // Exact integer representation in FP32 for <= 2^21 triangles.
+            code=-float(first*8u+count);
+        }else{
+            V e=ch-cl;int axis=e.x>=e.y&&e.x>=e.z?0:e.y>=e.z?1:2;
+            uint32_t mid=first+count/2u;
+            std::nth_element(triangles.begin()+first,triangles.begin()+mid,
+                triangles.begin()+last,[&](const Primitive &a,const Primitive &b){
+                    return component(centroid(a),axis)<component(centroid(b),axis);
+                });
+            build_node(first,mid,pad);build_node(mid,last,pad);
+        }
+        nodes[node*2u]=vec4(lo-V{pad,pad,pad},code);
+        nodes[node*2u+1u]=vec4(hi+V{pad,pad,pad},float(nodes.size()/2));
+    }
+    template<class Visit>
+    bool build(const Visit &visit,V origin,double cell,uint64_t count,size_t budget){
+        // Balanced leaves contain 4..8 triangles. Reserve a conservative bound
+        // of at most one node per two triangles and avoid duplicate geometry.
+        const uint64_t node_words=(count/2u+2u)*2u;
+        const uint64_t bytes=count*sizeof(Primitive)+node_words*sizeof(float4);
+        if(!count||count>2097151u||bytes>budget)return false;
+        triangles.reserve(size_t(count));
+        visit([&](const Triangle &t){
+            if(!finite(t.a)||!finite(t.b)||!finite(t.c))return;
+            V a=t.a-origin,b=t.b-origin,c=t.c-origin;
+            V n=cross(b-a,c-a);
+            if(dot(n,n)<1.e-30)return;
+            // mesh ID is numeric and must survive the FP32 representation.
+            if(t.material>=16777216u)throw std::runtime_error("GST mesh ID exceeds visibility encoding");
+            triangles.push_back({vec4(a,float(t.material)),vec4(b),vec4(c)});
+        });
+        if(triangles.empty())return false;
+        nodes.reserve(size_t(node_words));
+        build_node(0u,uint32_t(triangles.size()),std::max(cell*2.e-6,1.e-8));
+        return true;
+    }
+    size_t bytes()const{return triangles.size()*sizeof(Primitive)+nodes.size()*sizeof(float4);}
 };
 
 struct Transport {
@@ -91,7 +161,8 @@ struct Transport {
     std::vector<uint4> table;
     std::vector<uint32_t> row,col;
     std::vector<float> value;
-    std::vector<float4> rho,emission,source_rho,source_emission,centroids,normals;
+    std::vector<float4> rho,emission,source_rho,source_emission,centroids,normals,anchors,anchor_normals;
+    Visibility visibility;
     std::vector<float2> injection;
     std::vector<float> shadow_depth;
     Projection shadow_projection;
@@ -290,6 +361,10 @@ struct Transport {
                         for(uint32_t j=0;j<count;++j){
                             if(list[j]==invalid)continue;
                             auto &patch=t.patches[list[j]];
+                            if(patch.area==0.){
+                                patch.anchor=points[j]-t.lo;
+                                patch.anchor_normal=normals[j];
+                            }
                             patch.area+=share;
                             patch.position_sum=patch.position_sum+(points[j]-t.lo)*share;
                             patch.normal_sum=patch.normal_sum+normals[j]*share;
@@ -380,6 +455,7 @@ struct Transport {
             t.rho.push_back(m.rho);t.emission.push_back(m.emission);
             t.centroids.push_back(vec4(p.position_sum*(1./std::max(p.area,1.e-30))));
             t.normals.push_back(vec4(unit(p.normal_sum)));
+            t.anchors.push_back(vec4(p.anchor));t.anchor_normals.push_back(vec4(p.anchor_normal));
             double sky=std::clamp(p.sky/std::max(p.area,1.e-30),0.,1.);
             double sun=std::clamp(p.sun/std::max(p.area,1.e-30),0.,1./pi);
             double sum=sky;for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=t.value[j];
@@ -398,6 +474,18 @@ struct Transport {
             t.table[j]=make_uint4(p.key,p.material,i+1,0u);
         }
         t.stats.patches=n;t.stats.coefficients=t.row.back();
+        // Keep the visibility accelerator within a separately reported budget.
+        // If a scene exceeds it, the old projected visibility remains explicit;
+        // never advertise exact visibility when the original model is absent.
+        std::vector<std::pair<uint64_t,double>>().swap(sorted);
+        t.stats.visibility_available=t.visibility.build(visit,t.lo,t.cell,t.stats.triangles,
+            size_t(config.visibility_budget_mib)*1048576u);
+        t.stats.visibility_triangles=t.visibility.triangles.size();
+        t.stats.visibility_bytes=t.visibility.bytes();
+        std::fprintf(stderr,"GST: model visibility %s, %llu triangles, %.2f MiB\n",
+            t.stats.visibility_available?"enabled":"UNAVAILABLE (budget or empty geometry)",
+            (unsigned long long)t.stats.visibility_triangles,
+            double(t.stats.visibility_bytes)/1048576.);
         std::fprintf(stderr,"GST: %llu source triangles, %u patches, %u exchange coefficients, row max %.6f; overflow columns %llu, dropped pairs %llu, dropped patches %llu\n",
             (unsigned long long)t.stats.triangles,n,t.stats.coefficients,t.stats.max_row,
             (unsigned long long)t.stats.overflow_columns,(unsigned long long)t.stats.dropped_pairs,
@@ -410,11 +498,14 @@ class Gpu {
     lc::Device &gpu_;lc::Stream &stream_;
     uint32_t n_,mask_,cells_,materials_,shadow_size_,max_probe_;
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
-    float shadow_bias_;
+    float shadow_bias_,epsilon_,trace_distance_;
+    uint32_t node_count_=0;
+    bool exact_visibility_=false;
     size_t bytes_=0;
     lc::Buffer<uint4> table_;
     lc::Buffer<uint32_t> row_,col_;
     lc::Buffer<float> value_,shadow_;
+    lc::Buffer<float4> visibility_nodes_,visibility_triangles_,anchors_,anchor_normals_;
     lc::Buffer<float2> injection_;
     lc::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[3];
     template<class T> lc::Buffer<T> upload(const std::vector<T> &src){
@@ -448,12 +539,23 @@ public:
          shadow_rect_(make_float4(float(t.shadow_projection.x0),float(t.shadow_projection.y0),
             float(1./t.shadow_projection.dx),float(1./t.shadow_projection.dy))),
          shadow_bias_(float(std::max(t.shadow_projection.dx,t.shadow_projection.dy)*.12)),
-         stats(t.stats) {
+         epsilon_(float(std::max(t.cell*1.e-5,1.e-7))),
+         trace_distance_(float(std::sqrt(dot(t.hi-t.lo,t.hi-t.lo))+t.cell*2.)),
+         node_count_(uint32_t(t.visibility.nodes.size()/2)),
+         exact_visibility_(t.stats.visibility_available),stats(t.stats) {
         using namespace lc;
         table_=upload(t.table);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
         centroids_=upload(t.centroids);normals_=upload(t.normals);
+        anchors_=upload(t.anchors);anchor_normals_=upload(t.anchor_normals);
+        if(exact_visibility_){
+            visibility_nodes_=upload(t.visibility.nodes);
+            visibility_triangles_=alloc<float4>(t.visibility.triangles.size()*3u);
+            // Copy the contiguous 3-float4 primitive payload directly.
+            stream_<<visibility_triangles_.copy_from(
+                reinterpret_cast<const float4*>(t.visibility.triangles.data()))<<lc::synchronize();
+        }
         for(auto &b:b_)b=alloc<float4>(n_);
         for(auto &b:response_)b=alloc<float4>(n_);
         // The P0 nonnegative basis has diagonal area mass. For fixed reflectance
@@ -523,6 +625,123 @@ public:
         for(auto &b:b_)release(b);
     }
     size_t device_bytes() const{return bytes_;}
+    bool exact_visibility()const{return exact_visibility_;}
+    struct VisibilityHit { lc::Float t;lc::Float3 normal;lc::UInt material;lc::Bool hit; };
+    // Trace an exact triangle visibility segment through the original model.
+    // The returned normal faces the ray origin. All arithmetic is scene-local.
+    VisibilityHit trace(lc::Float3 origin,lc::Float3 direction,lc::Float limit,
+                        lc::UInt domain,lc::Float3 normal_filter,bool filter) const {
+        using namespace lc;
+        Float nearest=limit;
+        Float3 hit_normal=lc::make_float3(0.f);
+        UInt hit_material=invalid;
+        Bool found=false;
+        if(exact_visibility_){
+            Float3 safe=direction;
+            for(uint32_t a=0;a<3;++a){
+                if_(abs(safe[a])<1.e-12f,[&]{
+                    Float sign=1.f;if_(safe[a]<0.f,[&]{sign=-1.f;});
+                    safe[a]=sign*1.e-12f;
+                });
+            }
+            Float3 inv=1.f/safe;
+            UInt index=0u;
+            for(auto iteration:lc::dynamic_range(node_count_)){
+                if_(index>=node_count_,[&]{break_();});
+                Float4 low=visibility_nodes_->read(index*2u);
+                Float4 high=visibility_nodes_->read(index*2u+1u);
+                Float3 l=(low.xyz()-origin)*inv,h=(high.xyz()-origin)*inv;
+                Float3 mn=min(l,h),mx=max(l,h);
+                Float near=max(max(mn.x,mn.y),max(mn.z,epsilon_*.1f));
+                Float far=min(min(mx.x,mx.y),min(mx.z,nearest));
+                if_(near<=far,[&]{
+                    if_(low.w<0.f,[&]{
+                        UInt code=cast<uint32_t>(-low.w)-1u;
+                        UInt first=code/8u,count=(code%8u)+1u;
+                        for(auto k:lc::dynamic_range(count)){
+                            UInt offset=(first+k)*3u;
+                            Float4 a=visibility_triangles_->read(offset);
+                            UInt material=cast<uint32_t>(a.w);
+                            Bool accepted=true;
+                            if(filter)accepted=material==domain;
+                            if_(accepted,[&]{
+                                Float3 b=visibility_triangles_->read(offset+1u).xyz();
+                                Float3 c=visibility_triangles_->read(offset+2u).xyz();
+                                Float3 e1=b-a.xyz(),e2=c-a.xyz();
+                                Float3 normal=cross(e1,e2);
+                                Float n2=dot(normal,normal);
+                                Float3 h=cross(direction,e2);
+                                Float determinant=dot(e1,h);
+                                if_((abs(determinant)>1.e-20f)&(n2>1.e-30f),[&]{
+                                    normal/=sqrt(n2);
+                                    Bool facing=true;
+                                    if(filter)facing=abs(dot(normal,normal_filter))>.65f;
+                                    if_(facing,[&]{
+                                        Float inverse=1.f/determinant;
+                                        Float3 delta=origin-a.xyz();
+                                        Float u=dot(delta,h)*inverse;
+                                        Float3 q=cross(delta,e1);
+                                        Float v=dot(direction,q)*inverse;
+                                        Float distance=dot(e2,q)*inverse;
+                                        if_((u>=-1.e-6f)&(v>=-1.e-6f)&(u+v<=1.000001f)&
+                                            (distance>epsilon_*.1f)&(distance<nearest),[&]{
+                                            nearest=distance;found=true;hit_material=material;
+                                            if_(dot(normal,direction)>0.f,[&]{normal=-normal;});
+                                            hit_normal=normal;
+                                        });
+                                    });
+                                });
+                            });
+                        }
+                    });
+                    index+=1u;
+                }).else_([&]{index=cast<uint32_t>(high.w);});
+            }
+        }
+        return {nearest,hit_normal,hit_material,found};
+    }
+    struct Receiver { lc::Float3 position,normal;lc::Bool mapped; };
+    Receiver receiver(lc::Float3 p,lc::Float3 n,lc::UInt domain) const {
+        using namespace lc;
+        Float3 position=p,normal=n;
+        Bool mapped=false;
+        if(exact_visibility_){
+            Float4 origin=lo_;
+            Float3 local=p-origin.xyz();
+            Float reach=.3f/origin.w;
+            Float offset=epsilon_*2.f;
+            // Search both sides for the closest compatible original surface,
+            // not an arbitrary neighboring cell or other material.
+            auto a=trace(local+n*offset,-n,reach+offset,domain,n,true);
+            auto b=trace(local-n*offset,n,reach+offset,domain,n,true);
+            Float best=reach;
+            if_(a.hit,[&]{
+                best=abs(a.t-offset);
+                position=p+n*(offset-a.t);normal=a.normal;mapped=true;
+            });
+            if_(b.hit&(abs(b.t-offset)<best),[&]{
+                position=p+n*(b.t-offset);normal=b.normal;mapped=true;
+            });
+            if_(dot(normal,n)<0.f,[&]{normal=-normal;});
+        }
+        return {position,normal,mapped};
+    }
+    lc::Bool support_visible(lc::Float3 local,lc::Float3 normal,lc::UInt patch)const{
+        using namespace lc;
+        Bool visible=true;
+        if(exact_visibility_){
+            Float3 pn=anchor_normals_->read(patch).xyz();
+            Float3 a=local+normal*(epsilon_*3.f);
+            Float3 b=anchors_->read(patch).xyz()+pn*(epsilon_*3.f);
+            Float3 d=b-a;Float distance=sqrt(dot(d,d));
+            if_(distance>epsilon_*8.f,[&]{
+                auto hit=trace(a,d/distance,distance-epsilon_*3.f,0u,
+                    lc::make_float3(0.f),false);
+                visible=!hit.hit;
+            });
+        }
+        return visible;
+    }
     lc::UInt lookup_key(lc::UInt key,lc::UInt material) const {
         using namespace lc;
         UInt h=key^(material*0x9e3779b9u);h^=h>>16u;h*=0x7feb352du;
