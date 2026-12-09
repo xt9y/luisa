@@ -1,6 +1,8 @@
 #include "sources/init.h"
 #include "sources/model.h"
 #include "sources/cam.h"
+#include <gst.h>
+#include <array>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
@@ -31,23 +33,27 @@
 #include <unistd.h>
 #endif
 
-typedef struct Shader {
-    const char* name = nullptr;
-    luisa::compute::Image<float> viewport_image;
-    uint64_t viewport_texture;
-    luisa::compute::Shader2D<luisa::compute::Image<float>> viewport_shader;
+namespace lc = luisa::compute;
+using DrawShader = lc::Shader2D<lc::Image<float>, luisa::float4, luisa::float4,
+    luisa::float4, luisa::float4, luisa::float4, luisa::float4, luisa::uint2>;
 
-    auto dispatch()
+struct Shader {
+    const char *name;
+    uint32_t mode;
+    lc::Image<float> viewport_image;
+    uint64_t viewport_texture = 0;
+    DrawShader viewport_shader;
+    bool ready = false;
+
+    void unregister(lc::ImGuiWindow *window)
     {
-        return viewport_shader(viewport_image).dispatch(viewport_image.size());
+        if (viewport_texture != 0) window->unregister_texture(viewport_texture);
+        viewport_texture = 0;
+        viewport_shader = DrawShader{};
+        viewport_image = lc::Image<float>{};
+        ready = false;
     }
-
-    auto unregister(luisa::compute::ImGuiWindow *&W)
-    {
-        if (viewport_texture != 0) W->unregister_texture(viewport_texture);
-    }
-
-} Shader;
+};
 
 typedef struct Nanite {
     nanite_scene_info info{};
@@ -67,9 +73,12 @@ namespace init
     
     const char* MODEL_PATH = "JungleRuins/USD/JungleRuins_Karma.usda";
     //const char* MODEL_PATH = "../sponza.usdc";
-    const int MAX_SHADER_COUNT = 8;
-
-    Shader SHADERS[init::MAX_SHADER_COUNT];
+    DrawShader MAIN;
+    // Debug pipelines and textures are created only after Begin() returns true.
+    Shader SHADERS[] = {
+        {"Direct", 1u}, {"Indirect (GST)", 2u}, {"Normals", 3u},
+        {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u}
+    };
     Nanite *NANITE;
 
 #if NANITE_DEBUG_TIMING
@@ -135,75 +144,254 @@ namespace init
         });
     }
 
-    template<typename F>
-    static Shader shader(const char *name, F img_func)
-    {
-        luisa::compute::Image<float> image{};
-        uint64_t text = 0;
-
-        if (name != nullptr)
-        {
-            image = GPU.create_image<float>(
-                luisa::compute::PixelStorage::BYTE4, 1280u, 720u
-            );
-
-            text = WINDOW->register_texture(
-                image, luisa::compute::Sampler::linear_point_edge()
-            );
-        }
-        else {
-            image = WINDOW->framebuffer();
-        }
-
-        return Shader{
-            .name = name,
-            .viewport_image = std::move(image),
-            .viewport_texture = text,
-            .viewport_shader = GPU.compile<2>(img_func),
-        };
-    }
 };
 
 namespace renderer
 {
-
     model::Scene *SCENE;
     nanite_scene_info SCENE_INFO;
     Camera *CAMERA;
+    std::unique_ptr<gst::Gpu> GI;
 
-    static void luisa(Shader shader)
+    float sun_intensity = 4.f, sky_intensity = .45f;
+    std::array<float, 3> sun_color{1.f, .95f, .85f};
+    std::array<float, 3> sky_color{.72f, .83f, 1.f};
+
+    // Use the original USD mesh data and instance transforms, never a demo room
+    // or the currently visible/simplified Nanite triangles.
+    static void build_transport()
     {
-        init::STREAM << shader.dispatch();
-    }
-
-    static void setup_camera() 
-    {
-        renderer::CAMERA = new Camera(renderer::SCENE_INFO);
-    }
-
-    static void imgui()
-    {
-        for (Shader shader : init::SHADERS) {
-            if (shader.name != nullptr) {
-                if (ImGui::Begin(shader.name))
-                {
-                    init::STREAM << shader.dispatch();
-                    ImGui::Image(
-                        static_cast<ImTextureID>(shader.viewport_texture),
-                        ImGui::GetContentRegionAvail()
-                    );
-                } ImGui::End();
-            }
-        }
-
-        ImGui::Begin("debug");
-        ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
-        if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
+        const auto &data = SCENE->source();
+        std::vector<gst::Material> materials;
+        materials.reserve(data.materials.size());
+        for (const auto &m : data.materials)
         {
-            nanite_set_lod_pixels(
-                init::NANITE->renderer,
-                init::NANITE->config.lod_pixels
-            );
+            auto safe = [](float v, float hi) {
+                return std::isfinite(v) ? std::clamp(v, 0.f, hi) : 0.f;
+            };
+            const float diffuse = 1.f - safe(m.metallic, 1.f);
+            materials.push_back({
+                luisa::make_float4(
+                    safe(m.base_color[0], .98f) * diffuse,
+                    safe(m.base_color[1], .98f) * diffuse,
+                    safe(m.base_color[2], .98f) * diffuse, 0.f),
+                luisa::make_float4(safe(m.emission[0], 1.e6f),
+                    safe(m.emission[1], 1.e6f), safe(m.emission[2], 1.e6f), 0.f)
+            });
+        }
+        auto visit = [&](auto &&emit)
+        {
+            for (const auto &inst : data.instances)
+            {
+                if (inst.mesh_id >= data.meshes.size())
+                    throw std::runtime_error("GST invalid USD instance");
+                const auto &m = data.meshes[inst.mesh_id];
+                const size_t vertices = m.positions.size() / 3u;
+                const size_t count = m.indices.empty() ? vertices : m.indices.size();
+                const auto &a = inst.transform;
+                auto position = [&](size_t i)
+                {
+                    if (i >= vertices) throw std::runtime_error("GST invalid source index");
+                    const float *p = m.positions.data() + i * 3u;
+                    return gst::V{
+                        double(a[0])*p[0]+double(a[4])*p[1]+double(a[8])*p[2]+a[12],
+                        double(a[1])*p[0]+double(a[5])*p[1]+double(a[9])*p[2]+a[13],
+                        double(a[2])*p[0]+double(a[6])*p[1]+double(a[10])*p[2]+a[14]};
+                };
+                auto index = [&](size_t i) { return m.indices.empty() ? i : size_t(m.indices[i]); };
+                for (size_t i=0; i+2<count; i+=3)
+                    emit(gst::Triangle{position(index(i)), position(index(i+1)),
+                                       position(index(i+2)), m.material_id});
+            }
+        };
+        gst::V lo{SCENE_INFO.bounds_min[0], SCENE_INFO.bounds_min[1], SCENE_INFO.bounds_min[2]};
+        gst::V hi{SCENE_INFO.bounds_max[0], SCENE_INFO.bounds_max[1], SCENE_INFO.bounds_max[2]};
+        const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit);
+        GI = std::make_unique<gst::Gpu>(init::GPU, init::STREAM, transport);
+        std::fprintf(stderr, "GST: %.2f MiB device payload (approximate diffuse footprint transport)\n",
+                     double(GI->device_bytes()) / 1048576.);
+    }
+
+    static DrawShader compile_view(uint32_t mode)
+    {
+        using namespace lc;
+        const auto vis = nanite_get_buffers(init::NANITE->renderer);
+        auto &ids = *static_cast<Buffer<uint32_t> *>(vis.id);
+        auto &depth = *static_cast<Buffer<uint32_t> *>(vis.depth);
+        auto &clusters = *static_cast<Buffer<luisa::uint4> *>(vis.clusters);
+        auto &info = *static_cast<Buffer<luisa::uint4> *>(vis.cluster_info);
+        auto &table = *static_cast<Buffer<uint32_t> *>(vis.page_table);
+        auto &pool = *static_cast<Buffer<luisa::uint4> *>(vis.page_pool);
+        auto &transforms = *static_cast<Buffer<luisa::float4> *>(vis.transforms);
+        auto &gi = *GI;
+
+        // mode is a host constant: each debug pipeline contains only its own
+        // shading path. Nothing here is compiled for a collapsed debug window.
+        return init::GPU.compile<2>([&, vis, mode](ImageFloat image,
+            Float4 eye, Float4 fwd, Float4 right, Float4 up, Float4 sun, Float4 sky, UInt2 extent)
+        {
+            UInt2 xy = dispatch_id().xy();
+            Float2 output_size = lc::make_float2(cast<float>(extent.x), cast<float>(extent.y));
+            Float2 source_size = lc::make_float2(float(vis.width), float(vis.height));
+            Float scale = min(output_size.x / source_size.x, output_size.y / source_size.y);
+            Float2 pixel = (lc::make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f
+                - (output_size - source_size * scale) * .5f) / scale;
+            Float3 color = lc::make_float3(.025f, .025f, .025f);
+            if_((pixel.x >= 0.f) & (pixel.y >= 0.f) &
+                (pixel.x < source_size.x) & (pixel.y < source_size.y), [&]
+            {
+                UInt2 vxy = lc::make_uint2(cast<uint32_t>(pixel.x), cast<uint32_t>(pixel.y));
+                UInt px = vxy.y * vis.width + vxy.x;
+                UInt id = ids->read(px);
+                if_(id != NANITE_INVALID_ID, [&]
+                {
+                    UInt ci = id / NANITE_CLUSTER_TRIANGLES;
+                    UInt4 cluster = clusters->read(ci);
+                    if (mode == 4u)
+                    {
+                        UInt h = cluster.x * 0x9e3779b9u + cluster.y + 1u;
+                        h ^= h >> 16u; h *= 0x7feb352du; h ^= h >> 15u;
+                        h *= 0x846ca68bu; h ^= h >> 16u;
+                        color = lc::make_float3(cast<float>(h & 255u),
+                            cast<float>((h >> 8u) & 255u), cast<float>((h >> 16u) & 255u)) / 255.f;
+                        color = color * .8f + .2f;
+                    }
+                    else
+                    {
+                        UInt4 meta = info->read(ci);
+                        UInt tri = id % NANITE_CLUSTER_TRIANGLES;
+                        UInt slot = table->read(cluster.x);
+                        Float z = as<float>(depth->read(px));
+                        if_((tri < meta.x) & (slot != NANITE_INVALID_ID) &
+                            (z > 0.f) & (z < 1.e20f), [&]
+                        {
+                            UInt base = (slot + cluster.y) * NANITE_WORDS_PER_CLUSTER;
+                            UInt packed = pool->read(base + tri).w;
+                            Float4 r0 = transforms->read(meta.y*3u);
+                            Float4 r1 = transforms->read(meta.y*3u+1u);
+                            Float4 r2 = transforms->read(meta.y*3u+2u);
+                            auto position = [&](uint32_t corner)
+                            {
+                                UInt vi = (packed >> (corner*8u)) & 255u;
+                                UInt4 v = pool->read(base + vi);
+                                Float3 p = lc::make_float3(as<float>(v.x),as<float>(v.y),as<float>(v.z));
+                                return lc::make_float3(dot(r0.xyz(),p)+r0.w,
+                                    dot(r1.xyz(),p)+r1.w,dot(r2.xyz(),p)+r2.w);
+                            };
+                            Float3 a = position(0u), b = position(1u), c = position(2u);
+                            Float3 cross_n = cross(b-a,c-a);
+                            Float n2 = dot(cross_n,cross_n);
+                            if_(n2 > 1.e-24f, [&]
+                            {
+                                Float3 n = cross_n / sqrt(n2);
+                                if (mode == 3u) color = n*.5f+.5f;
+                                else if (mode == 6u) color = gi.material_rho(meta.w);
+                                else
+                                {
+                                    // Nanite depth is camera-space z, not ray distance.
+                                    Float sx = 2.f*(cast<float>(vxy.x)+.5f)/float(vis.width)-1.f;
+                                    Float sy = 1.f-2.f*(cast<float>(vxy.y)+.5f)/float(vis.height);
+                                    Float3 ray = fwd.xyz()+right.xyz()*(sx*right.w)+up.xyz()*(sy*up.w);
+                                    Float3 p = eye.xyz()+ray*z;
+                                    // The key depends on a world-space surface cell, normal
+                                    // orientation and original material, not a transient LOD ID.
+                                    UInt patch = gi.lookup(p,n,meta.w);
+                                    if (mode == 5u)
+                                    {
+                                        color = lc::make_float3(.8f,.04f,.6f);
+                                        if_(patch != gst::invalid,[&]{color=lc::make_float3(.08f,.75f,.2f);});
+                                    }
+                                    else
+                                    {
+                                        color = lc::make_float3(0.f);
+                                        if_(dot(n,ray)<0.f,[&]
+                                        {
+                                            if (mode == 0u || mode == 1u)
+                                                color += gi.direct(p,n,meta.w,patch,sun.xyz(),sky.xyz());
+                                            if (mode == 0u || mode == 2u)
+                                                color += gi.indirect(patch,sun.xyz(),sky.xyz());
+                                            if (mode == 0u) color += gi.material_emission(meta.w);
+                                        });
+                                        // Linear radiance -> simple display transform.
+                                        color = max(color,lc::make_float3(0.f));
+                                        color = pow(color/(1.f+color),lc::make_float3(1.f/2.2f));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+            image.write(xy,lc::make_float4(color,1.f));
+        });
+    }
+
+    static void draw(DrawShader &shader, lc::Image<float> &image, const nanite_camera &camera)
+    {
+        const auto vis = nanite_get_buffers(init::NANITE->renderer);
+        auto eye = luisa::make_float4(camera.position[0], camera.position[1], camera.position[2], 0.f);
+        auto forward = luisa::make_float4(camera.forward[0], camera.forward[1], camera.forward[2], 0.f);
+        auto right = luisa::make_float4(camera.right[0], camera.right[1], camera.right[2],
+                                      camera.tan_half_fov_y*float(vis.width)/float(vis.height));
+        auto up = luisa::make_float4(camera.up[0],camera.up[1],camera.up[2],camera.tan_half_fov_y);
+        auto sun = luisa::make_float4(sun_color[0]*sun_intensity,sun_color[1]*sun_intensity,sun_color[2]*sun_intensity,0.f);
+        auto sky = luisa::make_float4(sky_color[0]*sky_intensity,sky_color[1]*sky_intensity,sky_color[2]*sky_intensity,0.f);
+        auto extent = image.size();
+        if (extent.x && extent.y)
+            init::STREAM << shader(image,eye,forward,right,up,sun,sky,extent).dispatch(extent);
+    }
+
+    static void background(const nanite_camera &view)
+    {
+        draw(init::MAIN, init::WINDOW->framebuffer(), view);
+    }
+
+    static void imgui(const nanite_camera &view)
+    {
+        ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(.07f,.07f,.07f,.32f));
+        for (auto &shader : init::SHADERS)
+        {
+            ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowBgAlpha(.25f);
+            if (ImGui::Begin(shader.name))
+            {
+                auto available = ImGui::GetContentRegionAvail();
+                if (available.x > 1.f && available.y > 1.f)
+                {
+                    if (!shader.ready)
+                    {
+                        const auto vis = nanite_get_buffers(init::NANITE->renderer);
+                        shader.viewport_image = init::GPU.create_image<float>(
+                            lc::PixelStorage::BYTE4,vis.width,vis.height);
+                        shader.viewport_shader = compile_view(shader.mode);
+                        shader.viewport_texture = init::WINDOW->register_texture(
+                            shader.viewport_image,lc::Sampler::linear_point_edge());
+                        shader.ready = true;
+                    }
+                    draw(shader.viewport_shader,shader.viewport_image,view);
+                    float ratio = float(init::NANITE->config.width)/float(init::NANITE->config.height);
+                    float width = std::min(available.x,available.y*ratio);
+                    ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture),ImVec2(width,width/ratio));
+                }
+            }
+            ImGui::End();
+        }
+        ImGui::PopStyleColor();
+        if (ImGui::Begin("debug"))
+        {
+            ImGui::Text("%.1f FPS",ImGui::GetIO().Framerate);
+            ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
+            ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
+            ImGui::Text("Footprint approximation / static geometry");
+            ImGui::Text("Unresolved columns: %llu",(unsigned long long)GI->stats.overflow_columns);
+            ImGui::Text("Dropped pairs/patches: %llu / %llu",
+                (unsigned long long)GI->stats.dropped_pairs,(unsigned long long)GI->stats.dropped_patches);
+            if (ImGui::SliderFloat("LOD",&init::NANITE->config.lod_pixels,.5f,16.f))
+                nanite_set_lod_pixels(init::NANITE->renderer,init::NANITE->config.lod_pixels);
+            ImGui::SliderFloat("Sun",&sun_intensity,0.f,16.f);
+            ImGui::ColorEdit3("Sun color",sun_color.data());
+            ImGui::SliderFloat("Sky",&sky_intensity,0.f,4.f);
+            ImGui::ColorEdit3("Sky color",sky_color.data());
         }
         ImGui::End();
     }
@@ -229,6 +417,8 @@ namespace init
 #endif
         model::check(nanite_get_scene_info(renderer::SCENE->get(), &renderer::SCENE_INFO));
         model::check(nanite_get_scene_info(renderer::SCENE->get(), &init::NANITE->info));
+
+        renderer::build_transport();
 
         init::NANITE->renderer = nanite_create(
             renderer::SCENE->get(),
@@ -262,52 +452,9 @@ int main(int, char **argv)
         model::register_usd_plugins(argv[0]);
         init::renderer(); 
 
-        auto buffers = nanite_get_buffers(init::NANITE->renderer);
-        auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
-        auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
-            buffers.clusters);
-
-        init::SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image) {
-            image.write(
-                luisa::compute::dispatch_id().xy(),
-                luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f)
-            );
-        });
+        init::MAIN = renderer::compile_view(0u);
 #if NANITE_DEBUG_TIMING
-        init::timeline_label("FrameClear", init::SHADERS[0].viewport_shader.handle());
-#endif
-
-        init::SHADERS[2] = init::shader("Nanite", [&](luisa::compute::ImageFloat image) {
-            luisa::compute::UInt2 xy = luisa::compute::dispatch_id().xy();
-            luisa::compute::UInt id = ids->read(xy.y * buffers.width + xy.x);
-            luisa::compute::Float4 color = luisa::compute::make_float4(.025f, .025f, .025f, 1.f);
-
-            if_(id != NANITE_INVALID_ID, [&]
-            {
-                luisa::compute::UInt cluster_index = id / NANITE_CLUSTER_TRIANGLES;
-                luisa::compute::UInt4 cluster = clusters->read(cluster_index);
-                luisa::compute::UInt hash =
-                    cluster.x * 0x9e3779b9u + cluster.y + 1u;
-
-                hash ^= hash >> 16u;
-                hash *= 0x7feb352du;
-                hash ^= hash >> 15u;
-                hash *= 0x846ca68bu;
-                hash ^= hash >> 16u;
-
-                luisa::compute::Float3 rgb = make_float3(
-                    cast<float>(hash & 255u),
-                    cast<float>((hash >> 8u) & 255u),
-                    cast<float>((hash >> 16u) & 255u)
-                ) / 255.f;
-
-                color = luisa::compute::make_float4(rgb * .8f + .2f, 1.f);
-            });
-
-            image.write(xy, color);
-        });
-#if NANITE_DEBUG_TIMING
-        init::timeline_label("NanitePreview", init::SHADERS[2].viewport_shader.handle());
+        init::timeline_label("GSTBackground", init::MAIN.handle());
         init::TIMING_CSV.open("build/nanite-frame-timing.csv", std::ios::out | std::ios::trunc);
         if (!init::TIMING_CSV)
             throw std::runtime_error("Could not create build/nanite-frame-timing.csv");
@@ -315,7 +462,7 @@ int main(int, char **argv)
             << "frame,fps,lod_pixels,frame_total_cpu_ms,prepare_frame_cpu_ms,camera_cpu_ms,"
                "nanite_render_cpu_ms,nanite_chunk_cull_cpu_ms,nanite_instance_lod_cpu_ms,"
                "nanite_command_build_cpu_ms,nanite_stream_submit_cpu_ms,"
-               "frame_clear_submit_cpu_ms,imgui_cpu_ms,render_frame_cpu_ms,"
+               "gst_background_submit_cpu_ms,imgui_cpu_ms,render_frame_cpu_ms,"
                "page_service_cpu_ms,visible_chunks,visible_instances,selected_clusters,"
                "initial_visible_clusters,recovered_clusters,"
                "cluster_overflow,requested_pages,indexed_reference_draws,"
@@ -346,12 +493,12 @@ int main(int, char **argv)
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/nanite");
 #endif
 
-            renderer::luisa(init::SHADERS[0]);
+            renderer::background(view);
 #if NANITE_DEBUG_TIMING
             const auto clear_done = init::debug_clock::now();
-            init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/clear");
+            init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/gst_background");
 #endif
-            renderer::imgui();
+            renderer::imgui(view);
 #if NANITE_DEBUG_TIMING
             const auto imgui_done = init::debug_clock::now();
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/imgui");
@@ -412,11 +559,11 @@ int main(int, char **argv)
         init::TIMING_CSV.flush();
 #endif
 
-        for (Shader shader : init::SHADERS)
-        {
+        for (auto &shader : init::SHADERS)
             shader.unregister(init::WINDOW);
-        }
-
+        init::MAIN = DrawShader{};
+        renderer::GI.reset();
+        nanite_destroy(init::NANITE->renderer);
         delete init::NANITE;
         delete renderer::SCENE;
         delete renderer::CAMERA;
