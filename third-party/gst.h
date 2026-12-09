@@ -1,7 +1,7 @@
 #pragma once
 // GST: bounded, deterministic projected-footprint diffuse transport.
-// Source triangles are streamed from the actual scene. No scene assets, ray
-// tracing, temporal history or external transport files are required.
+// Original model geometry, deterministic visibility queries and static surface
+// responses. No external transport files or temporal radiance history.
 // This P0 spatial/angular quadrature backend is an approximation to the exact
 // polygon-integrated GST research solver, not a port of its exact construction.
 #include <luisa/luisa-compute.h>
@@ -48,14 +48,15 @@ struct Material {
 };
 struct Triangle { V a,b,c; uint32_t material=invalid; };
 struct Config {
-    uint32_t cells=48, footprint=160, shadow=2048, layers=48;
-    uint32_t max_patches=262144, max_pairs=2000000;
+    uint32_t cells=56, footprint=192, shadow=2048, layers=64;
+    uint32_t max_patches=393216, max_pairs=3000000;
     uint32_t angular_order=4;
     uint32_t visibility_budget_mib=128;
 };
 struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
-    uint32_t directions=0, patches=0, coefficients=0, max_probe=1;
+    uint32_t directions=0, patches=0, native_patches=0, coefficients=0, max_probe=1;
+    uint64_t coverage_seeds=0, seed_budget_misses=0, seed_subdivision_limits=0, unresolved_seeds=0;
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
     uint64_t visibility_triangles=0,visibility_bytes=0;
     bool visibility_available=false;
@@ -81,7 +82,7 @@ struct Projection {
 };
 struct Patch {
     uint32_t key,material;
-    double area=0.,sky=0.,sun=0.;
+    double area=0.,sun=0.;
     V position_sum{},normal_sum{},anchor{},anchor_normal{};
 };
 
@@ -158,11 +159,11 @@ struct Transport {
     std::vector<Material> materials;
     std::vector<Patch> patches;
     std::vector<uint4> table;
-    std::vector<uint32_t> row,col;
+    std::vector<uint32_t> row,col,support_ids;
     std::vector<float> value;
     std::vector<float4> rho,emission,source_rho,source_emission,centroids,normals,anchors,anchor_normals;
     Visibility visibility;
-    std::vector<float2> injection;
+    std::vector<float> injection;
     std::vector<float> shadow_depth;
     Projection shadow_projection;
 
@@ -181,7 +182,7 @@ struct Transport {
         // combining nearby parallel walls into one radiance unknown.
         double component=face<2u?normal.x:face<4u?normal.y:normal.z;
         double plane=dot(normal,grid-center)/component;
-        uint32_t bin=uint32_t(std::clamp(std::floor((plane+1.5)*(8./3.)),0.,7.));
+        uint32_t bin=uint32_t(std::clamp(std::floor((plane+1.5)*(16./3.)),0.,15.));
         return x|(y<<6u)|(z<<12u)|(face<<18u)|(bin<<21u);
     }
     Projection projection(V d,uint32_t size) const {
@@ -245,8 +246,8 @@ struct Transport {
             throw std::runtime_error("GST invalid scene bounds");
         if(config.cells<2||config.cells>64||config.footprint<8||config.footprint>256||
            config.shadow<8||config.shadow>4096||config.layers<2||config.layers>64||
-           config.max_patches<1||config.max_patches>262144||config.max_pairs<1||
-           config.max_pairs>2000000||(config.angular_order<2||config.angular_order>4))
+           config.max_patches<1||config.max_patches>524288||config.max_pairs<1||
+           config.max_pairs>3000000||(config.angular_order<2||config.angular_order>4))
             throw std::runtime_error("GST invalid transport limits");
         t.cell=std::max({high.x-low.x,high.y-low.y,high.z-low.z,1.e-4})/config.cells;
         t.materials=std::move(mats);t.materials.emplace_back();
@@ -381,20 +382,12 @@ struct Transport {
                     };
                     mass(current.positive,current.np,pos_world,pos_normal);
                     mass(current.negative,current.nn,neg_world,neg_normal);
-                    if(first==0){
-                        for(uint32_t j=0;j<current.nn;++j)
-                            if(current.negative[j]!=invalid)
-                                t.patches[current.negative[j]].sky+=w/double(current.nn);
-                    }else{
+                    // Open boundaries absorb energy. No environment source.
+                    if(first!=0){
                         const double share=w/(double(previous.np)*double(current.nn));
                         for(uint32_t i=0;i<previous.np;++i)
                             for(uint32_t j=0;j<current.nn;++j)
                                 exchange(previous.positive[i],current.negative[j],share);
-                    }
-                    if(last==n){
-                        for(uint32_t j=0;j<current.np;++j)
-                            if(current.positive[j]!=invalid)
-                                t.patches[current.positive[j]].sky+=w/double(current.np);
                     }
                     previous=current;first=last;
                 }
@@ -446,6 +439,43 @@ struct Transport {
             // A geometry/coverage failure must not masquerade as working GI.
             throw std::runtime_error("GST: no resolved surface footprints in imported scene");
         }
+        t.stats.native_patches=uint32_t(t.patches.size());
+        // Geometry-driven receiver coverage. Subdivide only triangles spanning
+        // more than half a cell; every leaf contributes a centroid and both sides.
+        // Seed-only supports never change the reciprocal transport operator.
+        visit([&](const Triangle &tri){
+            V n=cross(tri.b-tri.a,tri.c-tri.a);
+            const double n2=dot(n,n);
+            if(!finite(tri.a)||!finite(tri.b)||!finite(tri.c)||!std::isfinite(n2)||n2<1.e-30)return;
+            n=unit(n);
+            auto add=[&](V p){
+                for(uint32_t side=0;side<2;++side){
+                    V nn=side?n*(-1.):n;
+                    uint32_t k=t.key(p,axis(nn),nn);
+                    uint64_t id=(uint64_t(tri.material)<<32)|k;
+                    if(ids.find(id)!=ids.end())continue;
+                    if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;continue;}
+                    uint32_t i=uint32_t(t.patches.size());
+                    ids.emplace(id,i);t.patches.push_back({k,tri.material});
+                    t.patches.back().anchor=p-t.lo;
+                    t.patches.back().anchor_normal=nn;
+                    ++t.stats.coverage_seeds;
+                }
+            };
+            auto subdivide=[&](auto &&self,V a,V b,V c,uint32_t depth)->void{
+                if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;return;}
+                V ab=b-a,bc=c-b,ca=a-c;
+                double x=dot(ab,ab),y=dot(bc,bc),z=dot(ca,ca);
+                if(std::max({x,y,z})<=t.cell*t.cell*.25||depth>=20u){
+                    if(depth>=20u)++t.stats.seed_subdivision_limits;
+                    add((a+b+c)*(1./3.));add(a);add(b);add(c);return;
+                }
+                if(x>=y&&x>=z){V m=(a+b)*.5;self(self,a,m,c,depth+1);self(self,m,b,c,depth+1);}
+                else if(y>=z){V m=(b+c)*.5;self(self,a,b,m,depth+1);self(self,a,m,c,depth+1);}
+                else {V m=(c+a)*.5;self(self,a,b,m,depth+1);self(self,m,b,c,depth+1);}
+            };
+            subdivide(subdivide,tri.a,tri.b,tri.c,0u);
+        });
         const uint32_t n=uint32_t(t.patches.size());
         t.row.assign(size_t(n)+1,0);
         std::vector<std::pair<uint64_t,double>> sorted(edges.begin(),edges.end());
@@ -462,25 +492,39 @@ struct Transport {
         for(uint32_t i=0;i<n;++i){
             const auto &p=t.patches[i];const auto &m=t.material(p.material);
             t.rho.push_back(m.rho);t.emission.push_back(m.emission);
-            t.centroids.push_back(vec4(p.position_sum*(1./std::max(p.area,1.e-30))));
-            t.normals.push_back(vec4(unit(p.normal_sum)));
+            t.centroids.push_back(vec4(p.area>0.?p.position_sum*(1./p.area):p.anchor));
+            t.normals.push_back(vec4(p.area>0.?unit(p.normal_sum):p.anchor_normal));
             t.anchors.push_back(vec4(p.anchor));t.anchor_normals.push_back(vec4(p.anchor_normal));
-            double sky=std::clamp(p.sky/std::max(p.area,1.e-30),0.,1.);
             double sun=std::clamp(p.sun/std::max(p.area,1.e-30),0.,1./pi);
-            double sum=sky;for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=t.value[j];
+            double sum=0.;for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=t.value[j];
             t.stats.max_row=std::max(t.stats.max_row,sum);
             if(sum>1.00001)throw std::runtime_error("GST nonconservative footprint row");
-            t.injection.push_back(make_float2(float(sun),float(sky)));
+            t.injection.push_back(float(sun));
         }
         for(const auto &m:t.materials){t.source_rho.push_back(m.rho);t.source_emission.push_back(m.emission);}
+        // One hash entry per (mesh domain, spatial cell), with a compact
+        // range of oriented plane supports. Query all compatible planes in
+        // that range, avoiding discontinuities at dominant-axis/bin boundaries.
+        t.support_ids.resize(n);
+        for(uint32_t i=0;i<n;++i)t.support_ids[i]=i;
+        auto group=[&](uint32_t i){
+            const auto &p=t.patches[i];
+            return (uint64_t(p.material)<<32)|(p.key&0x3ffffu);
+        };
+        std::sort(t.support_ids.begin(),t.support_ids.end(),[&](uint32_t a,uint32_t b){
+            uint64_t x=group(a),y=group(b);return x==y?a<b:x<y;
+        });
         uint32_t size=1;while(size<n*2u)size*=2u;
         t.table.assign(size,make_uint4(0u));
-        for(uint32_t i=0;i<n;++i){
-            auto &p=t.patches[i];uint32_t j=hash(p.key,p.material)&(size-1);
-            uint32_t probes=1;
+        for(uint32_t first=0;first<n;){
+            uint32_t last=first+1;uint64_t k=group(t.support_ids[first]);
+            while(last<n&&group(t.support_ids[last])==k)++last;
+            uint32_t key=uint32_t(k),material=uint32_t(k>>32);
+            uint32_t j=hash(key,material)&(size-1),probes=1;
             while(t.table[j].z){j=(j+1)&(size-1);++probes;}
             t.stats.max_probe=std::max(t.stats.max_probe,probes+1u);
-            t.table[j]=make_uint4(p.key,p.material,i+1,0u);
+            t.table[j]=make_uint4(key,material,first+1u,last-first);
+            first=last;
         }
         t.stats.patches=n;t.stats.coefficients=t.row.back();
         // Keep the visibility accelerator within a separately reported budget.
@@ -505,19 +549,19 @@ struct Transport {
 
 class Gpu {
     lc::Device &gpu_;lc::Stream &stream_;
-    uint32_t n_,mask_,cells_,materials_,shadow_size_,max_probe_;
+    uint32_t n_,native_,mask_,cells_,materials_,shadow_size_,max_probe_;
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
     float shadow_bias_,epsilon_,trace_distance_;
     uint32_t node_count_=0;
     bool exact_visibility_=false;
     size_t bytes_=0;
     lc::Buffer<uint4> table_;
-    lc::Buffer<uint32_t> row_,col_;
+    lc::Buffer<uint32_t> row_,col_,support_ids_,seed_domains_;
     lc::Buffer<float> value_,shadow_;
     lc::Buffer<float4> visibility_nodes_,visibility_vertices_,anchors_,anchor_normals_;
     lc::Buffer<uint4> visibility_triangles_;
-    lc::Buffer<float2> injection_;
-    lc::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[3];
+    lc::Buffer<float> injection_,seed_quality_;
+    lc::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[2];
     template<class T> lc::Buffer<T> upload(const std::vector<T> &src){
         auto b=gpu_.create_buffer<T>(std::max<size_t>(1,src.size()));
         bytes_+=std::max<size_t>(1,src.size())*sizeof(T);
@@ -532,16 +576,14 @@ class Gpu {
     }
     lc::Float4 source(lc::UInt i,lc::UInt mode) const {
         using namespace lc;
-        Float4 r=rho_->read(i);Float2 f=injection_->read(i);
-        Float4 s=r*f.x;
-        if_(mode==1u,[&]{s=r*f.y;});
-        if_(mode==2u,[&]{s=emission_->read(i);});
+        Float4 s=rho_->read(i)*injection_->read(i);
+        if_(mode==1u,[&]{s=emission_->read(i);});
         return s;
     }
 public:
     Stats stats;
     Gpu(lc::Device &gpu,lc::Stream &stream,const Transport &t)
-        :gpu_(gpu),stream_(stream),n_(t.stats.patches),mask_(uint32_t(t.table.size()-1)),
+        :gpu_(gpu),stream_(stream),n_(t.stats.patches),native_(t.stats.native_patches),mask_(uint32_t(t.table.size()-1)),
          cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),max_probe_(t.stats.max_probe),
          lo_(vec4(t.lo,float(1./t.cell))),
          shadow_center_(vec4(t.shadow_projection.center)),shadow_u_(vec4(t.shadow_projection.u)),
@@ -554,7 +596,7 @@ public:
          node_count_(uint32_t(t.visibility.nodes.size()/2)),
          exact_visibility_(t.stats.visibility_available),stats(t.stats) {
         using namespace lc;
-        table_=upload(t.table);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
+        table_=upload(t.table);support_ids_=upload(t.support_ids);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
         centroids_=upload(t.centroids);normals_=upload(t.normals);
@@ -567,7 +609,7 @@ public:
         for(auto &b:b_)b=alloc<float4>(n_);
         for(auto &b:response_)b=alloc<float4>(n_);
         // The P0 nonnegative basis has diagonal area mass. For fixed reflectance
-        // transport is linear, so independently solve unit sun, sky and imported
+        // transport is linear, so independently solve unit sun and imported
         // emission responses once, then combine them in the image shader.
         auto prepare=gpu_.compile<1>([&](UInt mode){
             UInt i=dispatch_id().x;b_[0]->write(i,source(i,mode));
@@ -588,23 +630,23 @@ public:
             Float4 r=max(b-source(i,mode),lc::make_float4(0.f));
             if_(mode==0u,[&]{response_[0]->write(i,r);});
             if_(mode==1u,[&]{response_[1]->write(i,r);});
-            if_(mode==2u,[&]{response_[2]->write(i,r);});
+
         });
-        for(uint32_t mode=0;mode<3;++mode){
-            uint32_t iterations=mode==2?6u:5u;
+        for(uint32_t mode=0;mode<2;++mode){
+            uint32_t iterations=mode==1?6u:5u;
             stream_<<prepare(mode).dispatch(n_);
             for(uint32_t j=0;j<iterations;++j)stream_<<step[j%2](mode).dispatch(n_);
             stream_<<finish(mode,iterations%2).dispatch(n_);
         }
         stream_<<lc::synchronize();
         // Validate the actual GPU responses against the same CPU operator.
-        for(uint32_t mode=0;mode<3;++mode){
+        for(uint32_t mode=0;mode<2;++mode){
             std::vector<float4> d(n_),b(n_),next(n_),actual(n_);
             for(uint32_t i=0;i<n_;++i){
-                d[i]=mode==2?t.emission[i]:t.rho[i]*(mode==0?t.injection[i].x:t.injection[i].y);
+                d[i]=mode==1?t.emission[i]:t.rho[i]*t.injection[i];
                 b[i]=d[i];
             }
-            for(uint32_t k=0;k<(mode==2?6u:5u);++k){
+            for(uint32_t k=0;k<(mode==1?6u:5u);++k){
                 for(uint32_t i=0;i<n_;++i){
                     auto sum=luisa::make_float4(0.f);
                     for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=b[t.col[j]]*t.value[j];
@@ -623,14 +665,63 @@ public:
             std::fprintf(stderr,"GST: GPU response %u relative L2 %.8g\n",mode,rel);
             if(rel>1.e-3&&e>1.e-12)throw std::runtime_error("GST GPU response validation failed");
         }
-        // Fixed geometry and material reflectance: the three independent
-        // responses are sufficient for every subsequent sun/sky RGB change.
+        // Fixed geometry and material reflectance: two independent fields.
         // Destroy construction-only shaders and buffers after synchronization.
         prepare=Shader1D<uint32_t>{};
         finish=Shader1D<uint32_t,uint32_t>{};
         for(auto &s:step)s=Shader1D<uint32_t>{};
         release(row_);release(col_);release(value_);release(rho_);release(emission_);
         for(auto &b:b_)release(b);
+        std::vector<uint32_t> domains;
+        domains.reserve(n_-native_);
+        for(uint32_t i=native_;i<n_;++i)domains.push_back(t.patches[i].material);
+        seed_domains_=upload(domains);
+        seed_quality_=alloc<float>(std::max(1u,n_-native_));
+        if(n_>native_){
+            if(exact_visibility_){
+                auto repair=gpu_.compile<1>([&](UInt offset){
+                    UInt j=dispatch_id().x+offset,i=j+native_;
+                    Float4 origin=lo_;
+                    Float3 p=anchors_->read(i).xyz()+origin.xyz(),n=anchor_normals_->read(i).xyz();
+                    UInt domain=seed_domains_->read(j);
+                    auto dark=sample_field(p,n,domain,lc::make_float3(0.f),false,true);
+                    auto lit=sample_field(p,n,domain,lc::make_float3(1.f),false,true);
+                    if_(lit.weight<=1.e-7f,[&]{
+                        auto a=sample_field(p,n,domain,lc::make_float3(0.f),false,true,true);
+                        auto b=sample_field(p,n,domain,lc::make_float3(1.f),false,true,true);
+                        dark.indirect=a.indirect;dark.weight=a.weight;
+                        lit.indirect=b.indirect;lit.weight=b.weight;
+                    });
+                    if_(lit.weight<=1.e-7f,[&]{
+                        auto a=gather(p,n,domain,lc::make_float3(0.f));
+                        auto b=gather(p,n,domain,lc::make_float3(1.f));
+                        dark.indirect=a.indirect;dark.weight=a.weight;dark.unresolved=a.unresolved;
+                        lit.indirect=b.indirect;lit.weight=b.weight;lit.unresolved=b.unresolved;
+                    });
+                    response_[0]->write(i,lc::make_float4(max(lit.indirect-dark.indirect,lc::make_float3(0.f)),0.f));
+                    response_[1]->write(i,lc::make_float4(dark.indirect,0.f));
+                    Float error=max(lit.unresolved,dark.unresolved);
+                    if_((lit.weight<=1.e-7f)|(dark.weight<=1.e-7f),[&]{error=1.f;});
+                    seed_quality_->write(j,error);
+                    // Source radiance of a seed is used only for rendering,
+                    // not in the primary transport solve or another seed gather.
+                });
+                // Keep dispatch batches bounded (avoids a single enormous command).
+                // Dispatch uses an offset parameter below rather than a global state.
+                for(uint32_t offset=0;offset<n_-native_;offset+=256u)
+                    stream_<<repair(offset).dispatch(std::min(256u,n_-native_-offset))<<lc::synchronize();
+            }else{
+                auto mark=gpu_.compile<1>([&](){seed_quality_->write(dispatch_id().x,1.f);});
+                stream_<<mark().dispatch(n_-native_)<<lc::synchronize();
+            }
+            std::vector<float> quality(n_-native_);
+            stream_<<seed_quality_.copy_to(quality.data())<<lc::synchronize();
+            for(float q:quality)if(!std::isfinite(q)||q>.01f)++stats.unresolved_seeds;
+        }
+        release(seed_domains_);
+        std::fprintf(stderr,"GST: %llu geometry coverage seeds, %llu partially unresolved, %llu budget misses\n",
+            (unsigned long long)stats.coverage_seeds,(unsigned long long)stats.unresolved_seeds,
+            (unsigned long long)stats.seed_budget_misses);
     }
     size_t device_bytes() const{return bytes_;}
     bool exact_visibility()const{return exact_visibility_;}
@@ -754,236 +845,147 @@ public:
         }
         return visible;
     }
-    lc::UInt lookup_key(lc::UInt key,lc::UInt material) const {
+    lc::UInt4 lookup_cell(lc::UInt key,lc::UInt material) const {
         using namespace lc;
         UInt h=key^(material*0x9e3779b9u);h^=h>>16u;h*=0x7feb352du;
         h^=h>>15u;h*=0x846ca68bu;h^=h>>16u;
-        UInt result=invalid;
+        UInt4 result=lc::make_uint4(0u);
         for(auto k:lc::dynamic_range(max_probe_)){
             UInt4 e=table_->read((h+k)&mask_);
             if_(e.z==0u,[&]{break_();});
-            if_((e.x==key)&(e.y==material),[&]{result=e.z-1u;break_();});
+            if_((e.x==key)&(e.y==material),[&]{result=e;break_();});
         }
         return result;
     }
-    lc::UInt surface_key(lc::UInt3 c,lc::UInt face,lc::Float3 grid,
-                         lc::Float3 n,lc::Float component,lc::Int offset) const {
-        using namespace lc;
-        Float3 center=lc::make_float3(cast<float>(c.x)+.5f,
-            cast<float>(c.y)+.5f,cast<float>(c.z)+.5f);
-        Float plane=dot(n,grid-center)/component;
-        Int bin=cast<int>(clamp(floor((plane+1.5f)*(8.f/3.f)),0.f,7.f));
-        Int candidate=bin+offset;
-        UInt key=invalid;
-        if_((candidate>=0)&(candidate<=7),[&]{
-            key=c.x|(c.y<<6u)|(c.z<<12u)|(face<<18u)|(cast<uint32_t>(candidate)<<21u);
-        });
-        return key;
-    }
     struct Sample {
         lc::Float3 indirect;
-        lc::Float sky,weight,unresolved;
-        lc::Bool gathered,sky_uncertain;
+        lc::Float weight,unresolved;
+        lc::Bool gathered,repaired;
     };
-    lc::Float3 radiance(lc::UInt patch,lc::UInt material,lc::Float3 sun,lc::Float3 sky,
-                        bool outgoing) const {
+    lc::Float3 radiance(lc::UInt patch,lc::UInt material,lc::Float3 sun,bool outgoing) const {
         using namespace lc;
-        Float3 r=response_[0]->read(patch).xyz()*sun+
-            response_[1]->read(patch).xyz()*sky+response_[2]->read(patch).xyz();
-        if(outgoing){
-            Float2 f=injection_->read(patch);
-            r+=material_rho(material)*(sun*f.x+sky*f.y)+material_emission(material);
-        }
+        Float3 r=response_[0]->read(patch).xyz()*sun+response_[1]->read(patch).xyz();
+        if(outgoing)r+=material_rho(material)*(sun*injection_->read(patch))+material_emission(material);
         return r;
     }
-    Sample sample_field(lc::Float3 p,lc::Float3 n,lc::UInt material,
-                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky,
-                  bool outgoing=false,bool check_visibility=true) const {
+    // Compact C1 radial kernel in tangent space. Nonnegative normalized
+    // reconstruction cannot overshoot the accepted radiance values.
+    Sample sample_field(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun,
+                        bool outgoing=false,bool native_only=false,bool wide=false) const {
         using namespace lc;
         Float4 origin=lo_;
-        Float3 local=p-origin.xyz();
-        Float3 grid=clamp(local*origin.w-.5f,lc::make_float3(0.f),lc::make_float3(float(cells_-1)));
-        Float3 lower=floor(grid),f=grid-lower;
-        UInt3 cell0=lc::make_uint3(cast<uint32_t>(lower.x),cast<uint32_t>(lower.y),cast<uint32_t>(lower.z));
-        Float3 result=lc::make_float3(0.f);Float env=0.f,total=0.f;
-        Float sky_min=1.f,sky_max=0.f;
-        Bool uncertain=false;
-        Float3 absn=abs(n);
-        // Reconstruct from adjacent surface supports rather than sampling a
-        // nearest P0 voxel. Reject different meshes, opposite normals and
-        // separated planes; interpolation is in world space, not screen space.
-        for(auto j:lc::dynamic_range(8u)){
-            UInt bx=j&1u,by=(j>>1u)&1u,bz=(j>>2u)&1u;
-            UInt3 c=min(cell0+lc::make_uint3(bx,by,bz),lc::make_uint3(cells_-1));
-            Float wx=1.f-f.x,wy=1.f-f.y,wz=1.f-f.z;
-            if_(bx!=0u,[&]{wx=f.x;});if_(by!=0u,[&]{wy=f.y;});if_(bz!=0u,[&]{wz=f.z;});
-            Float spatial=wx*wy*wz;
-            if_(spatial>1.e-6f,[&]{
-                for(auto axis_id:lc::dynamic_range(3u)){
-                    Float component=n[axis_id],strength=absn[axis_id];
-                    if_(strength>.35f,[&]{
-                        UInt face=axis_id*2u;
-                        if_(component<0.f,[&]{face+=1u;});
-                        for(auto bi:lc::dynamic_range(3u)){
-                        UInt key=surface_key(c,face,local*origin.w,n,component,cast<int>(bi)-1);
-                        UInt patch=invalid;
-                        if_(key!=invalid,[&]{patch=lookup_key(key,material);});
-                        if_(patch!=invalid,[&]{
+        Float3 local=p-origin.xyz(),g=local*origin.w;
+        Float3 base=floor(clamp(g,lc::make_float3(0.f),lc::make_float3(float(cells_-1))));
+        Float3 result=lc::make_float3(0.f);
+        Float total=0.f,missing=0.f,seed_weight=0.f;
+        const uint32_t side=wide?5u:3u;
+        const float radius=wide?2.75f:1.55f;
+        const float plane_limit=wide?.17f:.12f;
+        for(auto j:lc::dynamic_range(side*side*side)){
+            Float3 c=base+lc::make_float3(cast<float>(j%side)-float(side/2u),
+                cast<float>((j/side)%side)-float(side/2u),cast<float>(j/(side*side))-float(side/2u));
+            if_((c.x>=0.f)&(c.y>=0.f)&(c.z>=0.f)&
+                (c.x<float(cells_))&(c.y<float(cells_))&(c.z<float(cells_)),[&]{
+                UInt key=cast<uint32_t>(c.x)|(cast<uint32_t>(c.y)<<6u)|(cast<uint32_t>(c.z)<<12u);
+                UInt4 range=lookup_cell(key,material);
+                for(auto k:lc::dynamic_range(range.w)){
+                    UInt patch=support_ids_->read(range.z-1u+k);
+                    Bool eligible=patch<native_;
+                    if(!native_only)eligible=true;
+                    if_(eligible,[&]{
+                        Float quality=0.f;
+                        if(!native_only)if_(patch>=native_,[&]{quality=seed_quality_->read(patch-native_);});
+                        if_(quality<.999f,[&]{
                             Float3 pn=normals_->read(patch).xyz();
-                            Float3 delta=local-centroids_->read(patch).xyz();
+                            Float3 delta=(local-centroids_->read(patch).xyz())*origin.w;
                             Float nd=dot(n,pn);
-                            Float plane=abs(dot(delta,pn))*origin.w;
-                            Float weight=spatial*max(strength-.35f,0.f)
-                                *clamp((nd-.65f)/.35f,0.f,1.f)
-                                *clamp(1.f-plane/.18f,0.f,1.f);
-                            if_(weight>1.e-8f,[&]{
-                                Bool visible=true;
-                                if(check_visibility)visible=support_visible(local,n,patch);
-                                if_(visible,[&]{
-                                    if(read_bounce)result+=radiance(patch,material,sun,sky,outgoing)*weight;
-                                    if(read_sky){
-                                        Float visibility=injection_->read(patch).y;
-                                        env+=visibility*weight;
-                                        sky_min=min(sky_min,visibility);
-                                        sky_max=max(sky_max,visibility);
-                                    }
-                                    total+=weight;
+                            Float plane=max(abs(dot(delta,pn)),abs(dot(delta,n)));
+                            Float tangent2=max(0.f,dot(delta,delta)-dot(delta,n)*dot(delta,n));
+                            Float radial=clamp(1.f-tangent2/(radius*radius),0.f,1.f);
+                            Float normal_weight=clamp((nd-.65f)/.35f,0.f,1.f);
+                            Float plane_weight=clamp(1.f-plane/plane_limit,0.f,1.f);
+                            Float w=radial*radial*normal_weight*normal_weight*plane_weight*plane_weight;
+                            if(!native_only)if_(patch>=native_,[&]{w*=.7f*(1.f-quality);});
+                            if_(w>1.e-7f,[&]{
+                                if_(support_visible(local,n,patch),[&]{
+                                    result+=radiance(patch,material,sun,outgoing)*w;
+                                    total+=w;missing+=quality*w;
+                                    if_(patch>=native_,[&]{seed_weight+=w;});
                                 });
                             });
                         });
-                        }
                     });
                 }
             });
         }
-        // A very thin or curved source surface can miss the eight primary
-        // footprint supports. Try nearby supports ONLY in the same source
-        // mesh, with a compatible oriented plane, rather than invent ambient
-        // light or copy coefficients across unrelated geometry.
-        if_(total<=1.e-8f,[&]{
-            Float best=1.e30f;UInt nearest=invalid;
-            Float3 base_cell=floor(clamp(local*origin.w,lc::make_float3(0.f),
-                lc::make_float3(float(cells_-1))));
-            for(auto j:lc::dynamic_range(27u)){
-                Float3 offset=lc::make_float3(cast<float>(j%3u)-1.f,
-                    cast<float>((j/3u)%3u)-1.f,cast<float>(j/9u)-1.f);
-                Float3 q=clamp(base_cell+offset,lc::make_float3(0.f),lc::make_float3(float(cells_-1)));
-                UInt3 c=lc::make_uint3(cast<uint32_t>(q.x),cast<uint32_t>(q.y),cast<uint32_t>(q.z));
-                for(auto axis_id:lc::dynamic_range(3u)){
-                    Float component=n[axis_id];
-                    if_(abs(component)>.35f,[&]{
-                        UInt face=axis_id*2u;
-                        if_(component<0.f,[&]{face+=1u;});
-                        for(auto bi:lc::dynamic_range(3u)){
-                        UInt key=surface_key(c,face,local*origin.w,n,component,cast<int>(bi)-1);
-                        UInt patch=invalid;
-                        if_(key!=invalid,[&]{patch=lookup_key(key,material);});
-                        if_(patch!=invalid,[&]{
-                            Float3 pn=normals_->read(patch).xyz();
-                            Float3 delta=(local-centroids_->read(patch).xyz())*origin.w;
-                            Float plane=abs(dot(delta,pn)),nd=dot(n,pn);
-                            Float distance=dot(delta,delta);
-                            Float score=distance+4.f*plane*plane+2.f*(1.f-nd);
-                            if_((nd>.65f)&(plane<.18f)&(distance<2.25f)&(score<best),[&]{
-                                Bool visible=true;
-                                if(check_visibility)visible=support_visible(local,n,patch);
-                                if_(visible,[&]{best=score;nearest=patch;});
-                            });
-                        });
-                        }
-                    });
-                }
-            }
-            if_(nearest!=invalid,[&]{
-                if(read_bounce)result=radiance(nearest,material,sun,sky,outgoing);
-                if(read_sky){env=injection_->read(nearest).y;uncertain=true;}
-                total=1.f;
-            });
-        }).else_([&]{
-            result/=total;env/=total;
-            if(read_sky)uncertain=(sky_min<.025f)&(sky_max>.05f);
-        });
-        return {result,env,total,lc::Float(0.f),lc::Bool(false),uncertain};
+        if_(total>1.e-7f,[&]{result/=total;missing/=total;});
+        return {result,total,missing,lc::Bool(false),seed_weight>0.f};
     }
-
-    // Deterministic final gathering of the already-solved GST field. A ray is
-    // only a geometric visibility query, never a stochastic bounce solver.
-    // Missing source radiance is counted as unresolved, not as open sky.
-    Sample gather(lc::Float3 p,lc::Float3 n,lc::UInt material,
-                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky) const {
+    // All ray misses are black. At a hit with missing source support, evaluate
+    // its actual emission and sun visibility; the unknown higher-order part
+    // remains explicitly counted as unresolved, never invented as ambient.
+    Sample gather(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun) const {
         using namespace lc;
         Float3 result=lc::make_float3(0.f);
-        Float env=0.f,total=0.f,missing=0.f;
+        Float total=0.f,missing=0.f;
         if(exact_visibility_){
-            Float4 origin=lo_;
-            Float3 local=p-origin.xyz();
-            // The same cubed-hemisphere quadrature family as construction.
-            // Use 3x3 Gauss samples on each positive chart, orient to receiver.
-            for(auto j:lc::dynamic_range(27u)){
-                UInt chart=j/9u,ia=(j/3u)%3u,ib=j%3u;
-                Float a=(cast<float>(ia)-1.f)*.7745966692f;
-                Float b=(cast<float>(ib)-1.f)*.7745966692f;
-                Float wa=5.f/9.f,wb=5.f/9.f;
-                if_(ia==1u,[&]{wa=8.f/9.f;});if_(ib==1u,[&]{wb=8.f/9.f;});
-                Float3 d=lc::make_float3(1.f,a,b);
-                if_(chart==1u,[&]{d=lc::make_float3(a,1.f,b);});
-                if_(chart==2u,[&]{d=lc::make_float3(a,b,1.f);});
-                Float length2=dot(d,d);
-                d/=sqrt(length2);
+            Float4 origin=lo_;Float3 local=p-origin.xyz();
+            for(auto j:lc::dynamic_range(48u)){
+                UInt chart=j/16u,ia=(j/4u)%4u,ib=j%4u;
+                auto node=[](UInt i){
+                    Float x=-.8611363116f,w=.3478548451f;
+                    if_(i==1u,[&]{x=-.3399810436f;w=.6521451549f;});
+                    if_(i==2u,[&]{x=.3399810436f;w=.6521451549f;});
+                    if_(i==3u,[&]{x=.8611363116f;});
+                    return lc::make_float2(x,w);
+                };
+                Float2 a=node(ia),b=node(ib);
+                Float3 d=lc::make_float3(1.f,a.x,b.x);
+                if_(chart==1u,[&]{d=lc::make_float3(a.x,1.f,b.x);});
+                if_(chart==2u,[&]{d=lc::make_float3(a.x,b.x,1.f);});
+                Float length2=dot(d,d);d/=sqrt(length2);
                 Float cosine=dot(d,n);
                 if_(cosine<0.f,[&]{d=-d;cosine=-cosine;});
-                Float w=wa*wb*cosine/(float(pi)*length2*sqrt(length2));
+                Float w=a.y*b.y*cosine/(float(pi)*length2*sqrt(length2));
                 if_(w>1.e-7f,[&]{
                     total+=w;
-                    auto hit=trace(local+n*(epsilon_*3.f),d,trace_distance_,
-                        0u,lc::make_float3(0.f),false);
+                    auto hit=trace(local+n*(epsilon_*3.f),d,trace_distance_,0u,lc::make_float3(0.f),false);
                     if_(hit.hit,[&]{
-                        if(read_bounce){
-                            Float3 point=p+n*(epsilon_*3.f)+d*hit.t;
-                            auto source=sample_field(point,hit.normal,hit.material,sun,sky,
-                                true,false,true,true);
-                            if_(source.weight>1.e-8f,[&]{
-                                result+=source.indirect*w;
-                            }).else_([&]{missing+=w;});
-                        }
-                    }).else_([&]{
-                        if(read_sky)env+=w;
+                        Float3 point=p+n*(epsilon_*3.f)+d*hit.t;
+                        auto source=sample_field(point,hit.normal,hit.material,sun,true,true);
+                        if_(source.weight<=1.e-7f,[&]{
+                            auto wide=sample_field(point,hit.normal,hit.material,sun,true,true,true);
+                            source.indirect=wide.indirect;source.weight=wide.weight;
+                        });
+                        if_(source.weight>1.e-7f,[&]{result+=source.indirect*w;})
+                        .else_([&]{
+                            result+=(direct(point,hit.normal,hit.normal,hit.material,sun)
+                                +material_emission(hit.material))*w;
+                            missing+=w;
+                        });
                     });
                 });
             }
-            if_(total>1.e-8f,[&]{
-                result=material_rho(material)*result/total;
-                env/=total;missing/=total;
-            });
+            if_(total>1.e-7f,[&]{result=material_rho(material)*result/total;missing/=total;});
         }
-        return {result,env,total,missing,lc::Bool(true),lc::Bool(false)};
+        return {result,total,missing,lc::Bool(true),lc::Bool(false)};
     }
-    Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,
-                  lc::Float3 sun,lc::Float3 sky,bool read_bounce,bool read_sky) const {
+    Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun) const {
         using namespace lc;
-        auto out=sample_field(p,n,material,sun,sky,read_bounce,read_sky);
+        auto out=sample_field(p,n,material,sun);
+        if_(out.weight<=1.e-7f,[&]{
+            auto wide=sample_field(p,n,material,sun,false,false,true);
+            out.indirect=wide.indirect;out.weight=wide.weight;out.unresolved=wide.unresolved;
+            out.repaired=wide.weight>1.e-7f;
+        });
         if(exact_visibility_){
-            if_(out.weight<=1.e-8f,[&]{
-                auto g=gather(p,n,material,sun,sky,read_bounce,read_sky);
-                out.indirect=g.indirect;out.sky=g.sky;out.unresolved=g.unresolved;
-                out.gathered=true;out.sky_uncertain=false;
-                // Full failure remains missing. Partial coverage is separately
-                // visible in diagnostics, not silently reported as a pass.
-                if_(g.unresolved<.999f,[&]{out.weight=g.weight;});
-            });
-            // A mixture of fully occluded and exposed supports can leak sky
-            // across a visibility boundary even with geometric interpolation.
-            // Re-evaluate only those uncertain receivers with model visibility.
-            if(read_sky)if_(out.sky_uncertain&(!out.gathered),[&]{
-                auto sky_only=gather(p,n,material,sun,sky,false,true);
-                out.sky=sky_only.sky;out.sky_uncertain=false;
+            if_(out.weight<=1.e-7f,[&]{
+                auto g=gather(p,n,material,sun);
+                out.indirect=g.indirect;out.weight=g.weight;out.unresolved=g.unresolved;
+                out.gathered=true;
             });
         }
         return out;
-    }
-    lc::Float sky_visibility(lc::Float3 p,lc::Float3 n,lc::UInt domain) const {
-        using namespace lc;
-        return gather(p,n,domain,lc::make_float3(0.f),lc::make_float3(0.f),false,true).sky;
     }
     lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
     lc::Float3 material_emission(lc::UInt m) const{return source_emission_->read(lc::min(m,materials_-1u)).xyz();}
@@ -991,13 +993,19 @@ public:
         using namespace lc;
         Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
         if(exact_visibility_){
-            Float vis=0.f;
-            if_(dot(normal,d.xyz())>1.e-4f,[&]{
-                Float4 origin=lo_;
-                auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),d.xyz(),
-                    trace_distance_,0u,lc::make_float3(0.f),false,true);
-                if_(!h.hit,[&]{vis=1.f;});
-            });
+            Float vis=0.f;Float4 origin=lo_;
+            // Four deterministic directions across the physical solar disk
+            // (angular radius ~0.266 degrees), not a receiver-position blur.
+            for(auto j:lc::dynamic_range(4u)){
+                Float sx=-1.f,sy=-1.f;
+                if_((j&1u)!=0u,[&]{sx=1.f;});if_((j&2u)!=0u,[&]{sy=1.f;});
+                Float3 direction=normalize(d.xyz()+(u.xyz()*sx+v.xyz()*sy)*.0023213f);
+                if_(dot(normal,direction)>1.e-4f,[&]{
+                    auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),direction,
+                        trace_distance_,0u,lc::make_float3(0.f),false,true);
+                    if_(!h.hit,[&]{vis+=.25f;});
+                });
+            }
             return vis;
         }
         Float3 q=p-center.xyz();
@@ -1028,12 +1036,12 @@ public:
         return vis;
     }
     lc::Float3 direct(lc::Float3 p,lc::Float3 geometric_normal,lc::Float3 shading_normal,
-                      lc::UInt material,lc::Float sky_factor,lc::Float3 sun,lc::Float3 sky) const {
+                      lc::UInt material,lc::Float3 sun) const {
         using namespace lc;
         Float4 d=shadow_d_;
         Float vis=shadow_visibility(p,geometric_normal);
         Float3 irradiance=sun*(vis*max(0.f,dot(shading_normal,d.xyz()))*float(1./pi));
-        return material_rho(material)*(irradiance+sky*sky_factor);
+        return material_rho(material)*irradiance;
     }
 };
 } // namespace gst
