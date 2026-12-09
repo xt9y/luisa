@@ -78,7 +78,8 @@ namespace init
     Shader SHADERS[] = {
         {"Direct", 1u}, {"Indirect (GST)", 2u}, {"Normals", 3u},
         {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u},
-        {"Sun visibility", 7u}, {"Depth consistency", 8u}
+        {"Sun visibility", 7u}, {"Depth consistency", 8u},
+        {"Sky visibility", 9u}, {"GST energy", 10u}
     };
     Nanite *NANITE;
 
@@ -247,6 +248,13 @@ namespace renderer
                 UInt2 vxy = lc::make_uint2(cast<uint32_t>(pixel.x), cast<uint32_t>(pixel.y));
                 UInt px = vxy.y * vis.width + vxy.x;
                 UInt id = ids->read(px);
+                if (mode == 8u) {
+                    // Magenta: a depth hit exists, but ID resolution failed.
+                    Float raw_depth=as<float>(depth->read(px));
+                    if_((id==NANITE_INVALID_ID)&(raw_depth>0.f)&(raw_depth<1.e20f),[&]{
+                        color=lc::make_float3(1.f,0.f,1.f);
+                    });
+                }
                 if_(id != NANITE_INVALID_ID, [&]
                 {
                     UInt ci = id / NANITE_CLUSTER_TRIANGLES;
@@ -361,10 +369,25 @@ namespace renderer
                                 }
                                 else {
                                     auto sample=gi.sample(p,geometric,meta.w,sun.xyz(),sky.xyz(),
-                                        mode==0u||mode==2u,mode==0u||mode==1u);
+                                        mode==0u||mode==2u||mode==10u,mode==0u||mode==1u||mode==9u);
                                     if (mode == 5u) {
                                         color=lc::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{color=lc::make_float3(.08f,.75f,.2f);});
+                                    }
+                                    else if (mode == 9u) {
+                                        color=lc::make_float3(sample.sky);
+                                    }
+                                    else if (mode == 10u) {
+                                        // Magenta: no valid support. Red: valid support
+                                        // but effectively zero transported energy.
+                                        // Green: valid, nonzero indirect illumination.
+                                        color=lc::make_float3(1.f,0.f,1.f);
+                                        if_(sample.weight>1.e-8f,[&]{
+                                            color=lc::make_float3(1.f,.04f,.02f);
+                                            if_(dot(sample.indirect,lc::make_float3(1.f))>1.e-6f,[&]{
+                                                color=lc::make_float3(.03f,.7f,.08f);
+                                            });
+                                        });
                                     }
                                     else {
                                         color=lc::make_float3(0.f);
@@ -443,6 +466,8 @@ namespace renderer
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
             ImGui::Text("GST: %u directions / two-sided static transport",GI->stats.directions);
             ImGui::Text("Unmapped sun samples: %llu",(unsigned long long)GI->stats.unmapped_sun_samples);
+            ImGui::Text("Coincident layer groups: %llu",(unsigned long long)GI->stats.coincident_layers);
+            ImGui::Text("Max exchange row: %.6f",GI->stats.max_row);
             ImGui::Text("Unresolved columns: %llu",(unsigned long long)GI->stats.overflow_columns);
             ImGui::Text("Dropped pairs/patches: %llu / %llu",
                 (unsigned long long)GI->stats.dropped_pairs,(unsigned long long)GI->stats.dropped_patches);
