@@ -207,6 +207,8 @@ int nanite_add_spatial_assembly_instance(
 int nanite_get_chunk_info(const nanite_scene *scene, uint32_t chunk_id,
                           nanite_chunk_info *info);
 int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info);
+/* CPU-only finalization; may run on a worker before GPU renderer creation. */
+int nanite_prepare_scene(nanite_scene *scene);
 
 /* Freezes scene construction on success. Renderer retains scene data so the
  * builder may be destroyed immediately. Multiple renderers may share a scene. */
@@ -17626,6 +17628,7 @@ struct nanite_scene {
     std::shared_ptr<nanite_detail::Scene> data = std::make_shared<nanite_detail::Scene>();
     bool sealed = false;
     bool failed = false;
+    bool prepared = false;
 };
 
 struct nanite_renderer {
@@ -18012,6 +18015,29 @@ int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info)
     });
 }
 
+int nanite_prepare_scene(nanite_scene *scene)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && !scene->failed, "Invalid Nanite scene");
+        if (scene->prepared) return 1;
+        require(!scene->sealed, "Scene already frozen");
+        try {
+            if (has_shared_instances(*scene->data)) {
+                sort_chunk_assembly_instances_spatially(*scene->data);
+                if (!env_enabled("NANITE_DISABLE_CHUNK_PROXIES"))
+                    build_spatial_chunk_proxies(*scene->data);
+            }
+            scene->prepared = true;
+            scene->sealed = true;
+            return 1;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
 nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                                const nanite_config *config)
 {
@@ -18033,10 +18059,8 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                 "Visible cluster capacity exceeds the supported limit");
         require(std::isfinite(c.streaming_radius) && c.streaming_radius >= 0.f,
                 "Invalid streaming radius");
-        if (shared)
-            sort_chunk_assembly_instances_spatially(*scene->data);
-        if (shared && !env_enabled("NANITE_DISABLE_CHUNK_PROXIES"))
-            build_spatial_chunk_proxies(*scene->data);
+        if (!nanite_prepare_scene(scene))
+            throw std::runtime_error(nanite_error());
         size_t root_pool_mib = required_root_pool_mib(*scene->data);
         if (root_pool_mib > 4096u)
             throw std::runtime_error(
