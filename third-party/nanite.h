@@ -14188,6 +14188,10 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
         assembly.root_work_count += part_root_work;
     }
 
+    // A one-part assembly already has its own virtualized mesh LOD.
+    // Rebuilding a second triangle hierarchy cannot reduce placement work.
+    if (assembly.parts.size() == 1u) return;
+
     struct ProxyMeshInput {
         uint material{};
         float color[4]{};
@@ -14372,11 +14376,32 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
                     simplification_error_world >= 0.f,
                 "Assembly proxy simplification error is invalid");
 
+        // Compact unused source vertices before constructing the new
+        // hierarchy; otherwise simplification still pays for source-sized
+        // remap arrays, bounds and attribute scans.
+        std::vector<uint> remap(input.positions.size() / 3u, INVALID);
+        std::vector<float> positions, normals, uvs;
+        positions.reserve(std::min(input.positions.size(), simplified_indices.size() * 3u));
+        for (auto &index : simplified_indices) {
+            uint &mapped = remap[index];
+            if (mapped == INVALID) {
+                mapped = narrow(positions.size() / 3u);
+                positions.insert(positions.end(), input.positions.begin() + size_t(index) * 3u,
+                    input.positions.begin() + size_t(index) * 3u + 3u);
+                if (input.has_normals)
+                    normals.insert(normals.end(), input.normals.begin() + size_t(index) * 3u,
+                        input.normals.begin() + size_t(index) * 3u + 3u);
+                if (input.has_uvs)
+                    uvs.insert(uvs.end(), input.uvs.begin() + size_t(index) * 2u,
+                        input.uvs.begin() + size_t(index) * 2u + 2u);
+            }
+            index = mapped;
+        }
         nanite_mesh mesh{};
-        mesh.vertex_count = input.positions.size() / 3u;
-        mesh.positions = input.positions.data();
-        mesh.normals = input.has_normals ? input.normals.data() : nullptr;
-        mesh.uvs = input.has_uvs ? input.uvs.data() : nullptr;
+        mesh.vertex_count = positions.size() / 3u;
+        mesh.positions = positions.data();
+        mesh.normals = input.has_normals ? normals.data() : nullptr;
+        mesh.uvs = input.has_uvs ? uvs.data() : nullptr;
         mesh.index_count = simplified_indices.size();
         mesh.indices = simplified_indices.data();
         mesh.material_id = input.material;
