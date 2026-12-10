@@ -48,6 +48,7 @@ class RegionalReader {
     std::shared_ptr<Impl> _impl;
 public:
     explicit RegionalReader(const char *path);
+    std::array<float, 3> suggest_start() const;
     void stream(const Region &region, const MeshReceiver &mesh_receiver,
                 const InstanceReceiver &instance_receiver,
                 const AssemblyReceiver &assembly_receiver,
@@ -964,6 +965,8 @@ namespace openusd
                 auto gather = [&](const auto &source, const std::vector<size_t> &indices) {
                     using Array = std::decay_t<decltype(source)>;
                     if (source.empty()) return Array{};
+                    if (source.size() != protoIndices.size())
+                        throw std::runtime_error("USD PointInstancer array count mismatch");
                     Array result(indices.size());
                     for (size_t j = 0; j < indices.size(); ++j)
                         result[j] = source[indices[j]];
@@ -1118,6 +1121,25 @@ namespace openusd
     };
     RegionalReader::RegionalReader(const char *path)
         : _impl(std::make_shared<Impl>(path)) {}
+    std::array<float, 3> RegionalReader::suggest_start() const
+    {
+        // Only used when an unspecified origin contains no supported mesh.
+        // Authored extents hints can avoid evaluating the full world bound.
+        UsdGeomBBoxCache cache(UsdTimeCode::Default(),
+            {UsdGeomTokens->default_, UsdGeomTokens->render,
+             UsdGeomTokens->proxy, UsdGeomTokens->guide}, true, true);
+        auto box = cache.ComputeWorldBound(_impl->stage->GetPseudoRoot());
+        const auto range = box.ComputeAlignedRange();
+        if (range.IsEmpty())
+            throw std::runtime_error("Cannot infer a USD start position; set NANITE_START_POSITION=x,y,z");
+        const auto center = detail::scene_conversion(_impl->stage).Transform(
+            (range.GetMin() + range.GetMax()) * .5);
+        std::array<float, 3> result{float(center[0]), float(center[1]), float(center[2])};
+        for (float v : result)
+            if (!std::isfinite(v)) throw std::runtime_error("USD bounds are not finite");
+        return result;
+    }
+
     void RegionalReader::stream(const Region &region,
                                 const MeshReceiver &mesh_receiver,
                                 const InstanceReceiver &instance_receiver,
