@@ -475,11 +475,15 @@ namespace init
                 std::chrono::steady_clock::now() - gpu_begin).count());
         renderer::CAMERA = new Camera(renderer::SCENE_INFO);
         if (CHUNK_MODE) {
-            // Preserve the actual spawn; do not jump to the chunk center.
+            // The default origin lies on a cell corner, which can put the
+            // first view outside the boot cell. Start at its center unless
+            // the caller supplied an exact world-space spawn.
             auto &pos = renderer::CAMERA->pos;
-            pos.x = spawn[0];
-            pos.z = spawn[2];
-            if (EXPLICIT_SPAWN || prepared.scene->empty())
+            const auto center = world_chunks::center(ACTIVE_WINDOW.cell, CHUNK_SIZE);
+            pos.x = float(center[0]);
+            pos.z = float(center[1]);
+            if (prepared.scene->empty()) pos.y = spawn[1];
+            if (EXPLICIT_SPAWN)
                 pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
         } else if (EXPLICIT_SPAWN) {
             renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
@@ -1008,12 +1012,16 @@ int main(int, char **argv)
                 init::timeline_mark("frame=" + std::to_string(frame) + "/page_service");
 #endif
             }
-            service_world_region();
 #if NANITE_DEBUG_TIMING
-            const auto frame_done = init::debug_clock::now();
+            // The frame's timing data belongs to the renderer that drew
+            // it, not to the next renderer installed at the frame boundary.
             nanite_debug_timings timings{};
             if (init::NANITE->renderer)
                 model::check(nanite_get_debug_timings(init::NANITE->renderer, &timings));
+#endif
+            service_world_region();
+#if NANITE_DEBUG_TIMING
+            const auto frame_done = init::debug_clock::now();
             init::TIMING_CSV
                 << frame << ','
                 << std::fixed << std::setprecision(3)
