@@ -10,6 +10,7 @@ namespace scene
     struct Material
     {
         std::string name;
+        std::string source_path;
         std::array<float, 4> base_color{0.7f, 0.7f, 0.7f, 1.0f};
         float metallic{};
         float roughness{1.0f};
@@ -17,6 +18,7 @@ namespace scene
 
     struct Mesh
     {
+        std::string source_path;
         std::vector<float> positions;
         std::vector<float> normals;
         std::vector<float> uvs;
