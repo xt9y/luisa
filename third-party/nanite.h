@@ -15022,8 +15022,30 @@ static auto setup(
     // chunks are known. Do not multiply renderer capacity by the largest
     // hierarchy in the whole scene: that rejects valid scenes even when their
     // visible roots fit the bounded queue.
-    const uint shared_root_work_capacity = shared
-        ? MAX_SHARED_GROUP_QUEUE_ENTRIES : 1u;
+    // Small resident regions do not need world-sized queues. These are
+    // conservative upper bounds over every possible chunk representation.
+    uint64_t total_group_states = 0u, total_root_work = 0u;
+    auto capped_add = [](uint64_t total, uint64_t value, uint64_t cap) {
+        return total + std::min(value, cap - total);
+    };
+    if (shared) {
+        for (const auto &chunk : scene.chunks) {
+            total_group_states = capped_add(total_group_states,
+                std::max(chunk.group_state_bound, uint64_t(chunk.aggregate_group_state_bound)),
+                MAX_SHARED_GROUP_STATES);
+            total_root_work = capped_add(total_root_work,
+                std::max(chunk.root_work_bound, chunk.aggregate_root_work_bound),
+                MAX_SHARED_GROUP_QUEUE_ENTRIES);
+        }
+    }
+    const uint shared_root_work_capacity = static_cast<uint>(
+        std::max<uint64_t>(1u, total_root_work));
+    const uint shared_state_capacity_words = static_cast<uint>(
+        std::max<uint64_t>(1u, (total_group_states + 31u) / 32u));
+    const uint64_t shared_state_limit = uint64_t(shared_state_capacity_words) * 32u;
+    const uint shared_group_queue_entries = static_cast<uint>(
+        std::max<uint64_t>(1u, std::min<uint64_t>(total_group_states,
+            MAX_SHARED_GROUP_QUEUE_ENTRIES)));
     const auto shared_chunk_bounds_cpu = shared_cpu.chunk_bounds;
     // Cull full-frustum views without scanning every chunk each frame.
     struct ChunkCullNode {
@@ -15365,15 +15387,11 @@ static auto setup(
 
     stream << synchronize();
 
-    const uint shared_state_capacity_words = shared
-        ? MAX_SHARED_STATE_WORDS : 1u;
     auto shared_active = gpu.create_buffer<uint>(shared_state_capacity_words);
     auto shared_group_visible = gpu.create_buffer<uint>(shared_state_capacity_words);
     // Scheduling is not acceptance: a queued child is not a valid refinement
     // until its dependencies and residency have been evaluated.
     auto shared_scheduled = gpu.create_buffer<uint>(shared_state_capacity_words);
-    const uint shared_group_queue_entries = shared
-        ? MAX_SHARED_GROUP_QUEUE_ENTRIES : 1u;
     std::vector<uint2> shared_group_queue_layout_cpu(
         std::max(1u, shared_max_levels), u2(0u, 0u));
     if (shared) {
@@ -15636,7 +15654,7 @@ static auto setup(
             UInt state_base = shared_instance_counts->atomic(2u)
                 .fetch_add(group_state_count);
             if_(state_base + group_state_count >
-                    MAX_SHARED_STATE_WORDS * 32u, [&] {
+                    shared_state_capacity_words * 32u, [&] {
                 shared_instance_counts->atomic(3u).fetch_add(1u);
                 vis.debug_counts->atomic(23u).fetch_add(1u);
             }).else_([&] {
@@ -15704,7 +15722,7 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args) {
         UInt words = min(
             (shared_instance_counts->read(5u) + 31u) / 32u,
-            MAX_SHARED_STATE_WORDS);
+            shared_state_capacity_words);
         set_indirect_linear64(dispatch_args, words);
     });
 
@@ -15713,7 +15731,7 @@ static auto setup(
         UInt word = first + dispatch_id().x;
         UInt words = min(
             (shared_instance_counts->read(5u) + 31u) / 32u,
-            MAX_SHARED_STATE_WORDS);
+            shared_state_capacity_words);
         if_(word < words, [&] {
             shared_active->write(word, 0u);
             shared_group_visible->write(word, 0u);
@@ -16099,7 +16117,7 @@ static auto setup(
         UInt2 group_clusters = shared_group_cluster_ranges->read(group_id);
         if_(group_active & visible_group & (group_clusters.y > 0u), [&] {
             draw_group_slot = shared_draw_group_count->atomic(0u).fetch_add(1u);
-            if_(draw_group_slot >= MAX_SHARED_GROUP_QUEUE_ENTRIES, [&] {
+            if_(draw_group_slot >= shared_group_queue_entries, [&] {
                 // Keep the nearest available parent representation active if
                 // the final cut queue fills. Descendants are not traversed.
                 group_active = false;
@@ -16132,7 +16150,7 @@ static auto setup(
         if_(visible_group, [&] {
             shared_group_visible->atomic(state_index >> 5u).fetch_or(state_bit);
         });
-        if_(draw_group_slot < MAX_SHARED_GROUP_QUEUE_ENTRIES, [&] {
+        if_(draw_group_slot < shared_group_queue_entries, [&] {
             shared_draw_group_queue->write(draw_group_slot,
                 make_uint2(instance_id, local_group));
         });
@@ -16255,7 +16273,7 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args)
     {
         UInt total = min(shared_draw_group_count->read(0u),
-                         MAX_SHARED_GROUP_QUEUE_ENTRIES);
+                         shared_group_queue_entries);
         set_indirect_linear64(dispatch_args, total);
     });
 
@@ -16266,7 +16284,7 @@ static auto setup(
         set_block_size(64u, 1u, 1u);
         UInt work = first + dispatch_id().x;
         UInt queue_work_count = min(shared_draw_group_count->read(0u),
-                                    MAX_SHARED_GROUP_QUEUE_ENTRIES);
+                                    shared_group_queue_entries);
         if_(work >= queue_work_count, [&] { return_(); });
         UInt2 queued = shared_draw_group_queue->read(work);
         UInt instance_id = queued.x;
@@ -17073,7 +17091,7 @@ static auto setup(
             }
             const uint64_t output_part_limit =
                 shared_instance_capacity_value;
-            const uint64_t group_state_limit = MAX_SHARED_GROUP_STATES;
+            const uint64_t group_state_limit = shared_state_limit;
             const uint64_t assembly_candidate_limit =
                 shared_assembly_candidate_capacity;
             auto over_capacity = [&] {
@@ -17192,7 +17210,7 @@ static auto setup(
                         "Visible instance capacity exceeded; increase "
                         "visible_cluster_capacity or reduce streaming_radius");
                 const auto &asset = scene.assets[mesh_id];
-                require(asset.groups.size() <= MAX_SHARED_GROUP_STATES -
+                require(asset.groups.size() <= shared_state_limit -
                             frame_group_state_count,
                         "Visible shared hierarchy exceeds the 64M group-state limit; "
                         "reduce the visible instance capacity or streaming radius");
