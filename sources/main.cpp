@@ -93,10 +93,11 @@ namespace init
         if (REGION_JOB.valid()) return;
         REQUEST_CENTER = center;
         const openusd::Region region{center, radius};
+        const bool infer_spawn = !EXPLICIT_SPAWN && !ACTIVE_SOURCE && radius > 0.f;
         REGION_STATUS = "Preparing nearby USD geometry";
         const std::string path = MODEL_PATH;
         REGION_JOB = std::async(std::launch::async,
-            [region, path, reader = REGION_READER, previous = ACTIVE_SOURCE]() mutable {
+            [region, path, infer_spawn, reader = REGION_READER, previous = ACTIVE_SOURCE]() mutable {
                 const auto begin = std::chrono::steady_clock::now();
                 std::shared_ptr<model::Scene> scene;
                 if (region.radius > 0.f) {
@@ -106,8 +107,18 @@ namespace init
                 } else {
                     scene = std::make_shared<model::Scene>(path);
                 }
-                scene->prepare();
-                return PreparedRegion{region, std::move(reader), std::move(scene),
+                auto actual = region;
+                try {
+                    scene->prepare();
+                } catch (const std::exception &error) {
+                    if (!infer_spawn || std::string(error.what()) !=
+                        "USD stage contains no supported UsdGeomMesh instances")
+                        throw;
+                    actual.center = reader->suggest_start();
+                    scene = std::make_shared<model::Scene>(reader, actual);
+                    scene->prepare();
+                }
+                return PreparedRegion{actual, std::move(reader), std::move(scene),
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - begin).count()};
             });
@@ -241,9 +252,13 @@ namespace renderer
         ImGui::Begin("debug");
         ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
         if (init::REGION_RADIUS > 0.f) {
-            ImGui::Text("Region: %.0f m", init::REGION_RADIUS);
+            ImGui::Text("Resident region: %.0f / %.0f m",
+                init::ACTIVE_REGION.radius, init::REGION_RADIUS);
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
         }
+        const float actual_radius = nanite_get_effective_streaming_radius(init::NANITE->renderer);
+        if (actual_radius != init::NANITE->config.streaming_radius)
+            ImGui::Text("Capacity-limited render radius: %.1f m", actual_radius);
         if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
         {
             nanite_set_lod_pixels(
@@ -363,6 +378,8 @@ namespace init
         REGION_READER = std::move(prepared.reader);
         ACTIVE_SOURCE = prepared.scene;
         ACTIVE_REGION = prepared.region;
+        REQUEST_CENTER = ACTIVE_REGION.center;
+        spawn = ACTIVE_REGION.center;
         model::check(nanite_get_scene_info(prepared.scene->get(), &renderer::SCENE_INFO));
         init::NANITE->info = renderer::SCENE_INFO;
         std::fprintf(stderr, "[nanite] initial region CPU preparation %.1f ms\n", prepared.milliseconds);
@@ -498,7 +515,7 @@ static void service_world_region()
 {
     using namespace init;
     if (!(REGION_RADIUS > 0.f)) return;
-    const auto pos = renderer::CAMERA->pos;
+    const auto pos = ::renderer::CAMERA->pos;
     auto distance_squared = [&](const std::array<float, 3> &center) {
         const float dx = pos.x - center[0], dz = pos.z - center[2];
         return dx * dx + dz * dz;
@@ -530,7 +547,7 @@ static void service_world_region()
             NANITE->renderer = next.release();
             nanite_destroy(old);
             NANITE->info = info;
-            renderer::SCENE_INFO = info;
+            ::renderer::SCENE_INFO = info;
             ACTIVE_REGION = prepared.region;
             ACTIVE_SOURCE = std::move(prepared.scene);
             REGION_STATUS = "Ready";
