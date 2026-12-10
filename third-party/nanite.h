@@ -222,6 +222,8 @@ void nanite_destroy(nanite_renderer *renderer);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius);
+/* Actual radius after bounded-workload fallback (zero = unlimited). */
+float nanite_get_effective_streaming_radius(const nanite_renderer *renderer);
 int nanite_service(nanite_renderer *renderer);
 nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
 #if NANITE_DEBUG_TIMING
@@ -11705,6 +11707,9 @@ static double debug_elapsed_ms(debug_clock::time_point begin) noexcept
 #endif
 
 // Geometry configuration and CPU-side scene data
+struct CapacityExceeded : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 constexpr uint INVALID = NANITE_INVALID_ID;
 constexpr uint LANES = NANITE_CLUSTER_TRIANGLES;
 constexpr uint FAR_DEPTH = 0x7f800000u;
@@ -17186,10 +17191,10 @@ static auto setup(
             }
             capacity_overflow_predicted = over_capacity();
             visible_root_work_bound = estimated_root_work;
-            require(!capacity_overflow_predicted,
-                    "Visible scene work exceeds Nanite's bounded GPU "
-                    "capacity and no eligible chunk aggregates remain; "
-                    "set a finite streaming radius, increase visible_cluster_capacity or split the scene");
+            if (capacity_overflow_predicted)
+                throw CapacityExceeded(
+                    "Visible scene work exceeds Nanite's bounded GPU capacity "
+                    "after aggregate selection");
             if (capacity_fallback_chunks != 0u &&
                 capacity_fallback_error_pixels_max > lod_pixels &&
                 !capacity_fallback_warned) {
@@ -17666,6 +17671,8 @@ struct nanite_renderer {
 #endif
     std::function<void(const nanite_camera &, float, float)> dispatch;
     bool rendered = false;
+    float effective_streaming_radius{};
+    uint32_t radius_recovery_frames{};
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
@@ -17683,6 +17690,7 @@ struct nanite_renderer {
 #endif
           ))
     {
+        effective_streaming_radius = c.streaming_radius;
 #if NANITE_DEBUG_TIMING
         if (nanite_detail::indexed_benchmark_requested()) {
             auto account_instance = [&](uint32_t mesh) {
@@ -18156,8 +18164,16 @@ void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels)
 
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius)
 {
-    if (renderer && std::isfinite(radius) && radius >= 0.f)
+    if (renderer && std::isfinite(radius) && radius >= 0.f) {
         renderer->config.streaming_radius = radius;
+        renderer->effective_streaming_radius = radius;
+        renderer->radius_recovery_frames = 0u;
+    }
+}
+
+float nanite_get_effective_streaming_radius(const nanite_renderer *renderer)
+{
+    return renderer ? renderer->effective_streaming_radius : 0.f;
 }
 
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
@@ -18229,8 +18245,39 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         for (int i = 0; i < 3; ++i)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
-        renderer->dispatch(*camera, renderer->config.lod_pixels,
-                           renderer->config.streaming_radius);
+        // A preflight capacity failure occurs before any commands are
+        // submitted. Retry with a bounded radius rather than aborting the
+        // application. Never hide this degraded mode: expose the radius
+        // and periodically probe for recovery. Strict tests opt out.
+        const bool allow_fallback = !env_enabled("NANITE_STRICT_LOD") &&
+            !env_enabled("NANITE_DISABLE_CAPACITY_FALLBACK") &&
+            !env_enabled("NANITE_BENCHMARK_FRAMES");
+        const float requested_radius = renderer->config.streaming_radius;
+        const float previous_radius = renderer->effective_streaming_radius;
+        float radius = allow_fallback ? previous_radius : requested_radius;
+        if (allow_fallback && radius != requested_radius &&
+            ++renderer->radius_recovery_frames >= 120u) {
+            radius = requested_radius > 0.f
+                ? std::min(requested_radius, radius * 1.25f)
+                : (radius >= 128.f ? 0.f : radius * 1.25f);
+            renderer->radius_recovery_frames = 0u;
+        }
+        for (;;) {
+            try {
+                renderer->dispatch(*camera, renderer->config.lod_pixels, radius);
+                break;
+            } catch (const CapacityExceeded &) {
+                if (!allow_fallback || (radius > 0.f && radius <= .5f))
+                    throw;
+                radius = radius == 0.f
+                    ? 64.f : std::max(.5f, radius * .65f);
+            }
+        }
+        renderer->effective_streaming_radius = radius;
+        if (radius != previous_radius)
+            std::fprintf(stderr,
+                "[nanite] capacity-adjusted render radius %.2f (requested %.2f; zero = unlimited)\n",
+                radius, requested_radius);
 #if NANITE_DEBUG_TIMING
         renderer->debug_timings.cpu_render_api_ms =
             debug_elapsed_ms(render_begin);
