@@ -185,6 +185,10 @@ nanite_config nanite_default_config(void);
 nanite_scene *nanite_scene_create(void);
 void nanite_scene_destroy(nanite_scene *scene);
 uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh);
+/* Reuse a compiled mesh from an immutable prepared scene. Geometry and
+ * compressed pages are copied, not rebuilt; material IDs are scene-local. */
+uint32_t nanite_copy_mesh(nanite_scene *destination, const nanite_scene *source,
+                         uint32_t mesh_id, const nanite_mesh *metadata);
 /* Legacy flattened insertion. Shared chunk instances use the API below. */
 int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float transform[16]);
 uint32_t nanite_add_chunk(nanite_scene *scene);
@@ -17752,6 +17756,47 @@ uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh)
             return id;
         } catch (...) {
             scene->failed = true;
+            throw;
+        }
+    });
+}
+
+uint32_t nanite_copy_mesh(nanite_scene *destination, const nanite_scene *source,
+                         uint32_t mesh_id, const nanite_mesh *metadata)
+{
+    using namespace nanite_detail;
+    return checked<uint32_t>(INVALID, [&] {
+        require(destination && source && metadata && destination != source &&
+                !destination->sealed && !destination->failed && source->prepared &&
+                !source->failed && mesh_id < source->data->assets.size(),
+                "Invalid compiled mesh reuse");
+        try {
+            auto &dst = *destination->data;
+            const auto &src = *source->data;
+            Asset asset = src.assets[mesh_id];
+            const size_t page_count = asset.groups.size();
+            require(asset.page_base <= src.pages.size() &&
+                    page_count <= src.pages.size() - asset.page_base,
+                    "Compiled mesh page range is invalid");
+            require(asset.double_sided == (metadata->double_sided != 0u),
+                    "Compiled mesh sidedness mismatch");
+            const uint new_base = narrow(dst.pages.size());
+            dst.pages.insert(dst.pages.end(), src.pages.begin() + asset.page_base,
+                             src.pages.begin() + asset.page_base + page_count);
+            asset.page_base = new_base;
+            asset.material = metadata->material_id;
+            asset.color = f4(metadata->base_color[0], metadata->base_color[1],
+                             metadata->base_color[2], metadata->base_color[3]);
+            dst.source_triangles += (metadata->indices ? metadata->index_count :
+                                     metadata->vertex_count) / 3u;
+            for (const auto &cluster : asset.clusters)
+                dst.stored_triangles += cluster.triangles;
+            const uint id = narrow(dst.assets.size());
+            dst.assets.push_back(std::move(asset));
+            dst.shared_mesh_usage.push_back(0u);
+            return id;
+        } catch (...) {
+            destination->failed = true;
             throw;
         }
     });
