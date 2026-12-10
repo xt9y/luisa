@@ -8,6 +8,9 @@
 #include <vector>
 
 namespace world_chunks {
+    struct Cancelled : std::exception {
+        const char *what() const noexcept override { return "Chunk request superseded"; }
+    };
     struct Cell {
         int64_t x{}, z{};
         bool operator==(const Cell &) const = default;
