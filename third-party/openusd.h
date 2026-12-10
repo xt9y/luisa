@@ -6,9 +6,36 @@
 
 #include "sources/scene.h"
 
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <utility>
+
 namespace openusd
 {
+using MeshReceiver = std::function<void(
+    uint32_t, scene::Mesh &&, const scene::Material &)>;
+using InstanceReceiver = std::function<void(
+    uint32_t, const std::array<float, 12> &)>;
+struct AssemblyPart {
+    uint32_t mesh_id;
+    std::array<float, 12> transform;
+};
+using AssemblyReceiver = std::function<void(
+    uint32_t, std::vector<AssemblyPart> &&)>;
+using AssemblyInstanceReceiver = std::function<void(
+    uint32_t, const std::array<float, 12> &)>;
+
 scene::Data load_scene(const char *path);
+void stream_scene(const char *path, const MeshReceiver &mesh_receiver,
+                  const InstanceReceiver &instance_receiver);
+void stream_scene_hierarchical(
+    const char *path, const MeshReceiver &mesh_receiver,
+    const InstanceReceiver &instance_receiver,
+    const AssemblyReceiver &assembly_receiver,
+    const AssemblyInstanceReceiver &assembly_instance_receiver);
 void register_plugins(const char *executable);
 }
 
@@ -33,6 +60,7 @@ void register_plugins(const char *executable);
 #include <pxr/usd/usdGeom/mesh.h>
 #include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
+#include "OpenUSD/pxr/usd/usdGeom/samplingUtils.h"
 #include <pxr/usd/usdGeom/subset.h>
 #include <pxr/usd/usdGeom/tokens.h>
 #include <pxr/usd/usdGeom/xformCache.h>
@@ -62,6 +90,22 @@ namespace openusd
     namespace detail
     {
         constexpr uint32_t no_attribute = std::numeric_limits<uint32_t>::max();
+
+        static FILE *debug_usd_stats_file() noexcept
+        {
+            static FILE *file = [] {
+                const char *path = std::getenv("NANITE_DEBUG_USD_STATS");
+                if (!path || !*path) return static_cast<FILE *>(nullptr);
+                FILE *output = std::fopen(path, "w");
+                if (output)
+                    std::fprintf(output,
+                        "instancer,prototype_index,prototype_path,"
+                        "active_point_instances,mesh_prims,mesh_assets,"
+                        "expanded_mesh_instances\n");
+                return output;
+            }();
+            return file;
+        }
 
         struct Vec2
         {
@@ -556,12 +600,13 @@ namespace openusd
             return meshIds;
         }
 
-        static std::array<float, 16> to_nanite_matrix(const GfMatrix4d &matrix)
+        static std::array<float, 12> to_nanite_transform(const GfMatrix4d &matrix)
         {
-            std::array<float, 16> result{};
-            for (size_t column = 0; column < 4u; ++column)
-                for (size_t row = 0; row < 4u; ++row)
-                    result[column * 4u + row] = static_cast<float>(matrix[column][row]);
+            std::array<float, 12> result{};
+            for (size_t row = 0; row < 3u; ++row)
+                for (size_t column = 0; column < 4u; ++column)
+                    result[row * 4u + column] =
+                        static_cast<float>(matrix[column][row]);
             return result;
         }
 
@@ -585,20 +630,79 @@ namespace openusd
 
         static void add_instance(
             scene::Data &data, const std::vector<uint32_t> &meshIds,
-            const GfMatrix4d &transform)
+            const GfMatrix4d &transform,
+            const InstanceReceiver *receiver,
+            uint64_t &emitted_instances)
         {
-            const auto packed = to_nanite_matrix(transform);
-            for (uint32_t meshId : meshIds)
-                data.instances.push_back({meshId, packed, 8.0f});
+            const auto packed = to_nanite_transform(transform);
+            for (uint32_t meshId : meshIds) {
+                if (receiver) {
+                    (*receiver)(meshId, packed);
+                    ++emitted_instances;
+                } else {
+                    data.instances.push_back({meshId, packed});
+                }
+            }
         }
 
-        static scene::Data import_stage(const UsdStageRefPtr &stage)
+        static std::vector<uint32_t> import_mesh_and_deliver(
+            const UsdGeomMesh &mesh, scene::Data &data,
+            std::unordered_map<std::string, uint32_t> &materials,
+            std::unordered_map<std::string, std::vector<uint32_t>> &mesh_cache,
+            const MeshReceiver *receiver)
         {
+            const size_t first_new_mesh = data.meshes.size();
+            auto ids = import_mesh(mesh, data, materials, mesh_cache);
+            if (receiver) {
+                for (size_t i = first_new_mesh; i < data.meshes.size(); ++i) {
+                    auto &source = data.meshes[i];
+                    const uint32_t material_id = source.material_id;
+                    const auto &material = material_id < data.materials.size()
+                        ? data.materials[material_id] : data.materials.front();
+                    (*receiver)(static_cast<uint32_t>(i),
+                                std::move(source), material);
+                }
+            }
+            return ids;
+        }
+
+        template<typename T>
+        static VtArray<T> slice_array(
+            const VtArray<T> &source, size_t first, size_t count)
+        {
+            if (source.empty()) return {};
+            if (first > source.size() || count > source.size() - first)
+                throw std::runtime_error("USD PointInstancer array range is invalid");
+            VtArray<T> result(count);
+            std::copy_n(source.begin() + static_cast<std::ptrdiff_t>(first),
+                        count, result.begin());
+            return result;
+        }
+
+        static scene::Data import_stage(
+            const UsdStageRefPtr &stage,
+            const MeshReceiver *mesh_receiver = nullptr,
+            const InstanceReceiver *instance_receiver = nullptr,
+            const AssemblyReceiver *assembly_receiver = nullptr,
+            const AssemblyInstanceReceiver *assembly_instance_receiver = nullptr)
+        {
+            if ((mesh_receiver == nullptr) != (instance_receiver == nullptr))
+                throw std::runtime_error("USD streaming requires both scene receivers");
+            if ((assembly_receiver == nullptr) !=
+                (assembly_instance_receiver == nullptr))
+                throw std::runtime_error(
+                    "USD assembly streaming requires both assembly receivers");
+            if (assembly_receiver && !mesh_receiver)
+                throw std::runtime_error(
+                    "USD assembly streaming requires mesh receivers");
+            const bool streaming = mesh_receiver != nullptr;
             scene::Data data;
             data.materials.emplace_back(); // Stable fallback material at index zero.
             std::unordered_map<std::string, uint32_t> materialCache;
             materialCache.emplace(std::string{}, 0u);
             std::unordered_map<std::string, std::vector<uint32_t>> meshCache;
+            uint64_t emitted_instances = 0u;
+            uint32_t next_assembly_id = 0u;
             const GfMatrix4d conversion = scene_conversion(stage);
             UsdGeomXformCache xforms(UsdTimeCode::Default());
 
@@ -637,9 +741,11 @@ namespace openusd
                 if (!sourceMesh)
                     throw std::runtime_error("USD instance proxy has no source mesh: " +
                                              prim.GetPath().GetString());
-                auto meshIds = import_mesh(sourceMesh, data, materialCache, meshCache);
+                auto meshIds = import_mesh_and_deliver(
+                    sourceMesh, data, materialCache, meshCache, mesh_receiver);
                 add_instance(data, meshIds,
-                    xforms.GetLocalToWorldTransform(prim) * conversion);
+                    xforms.GetLocalToWorldTransform(prim) * conversion,
+                    instance_receiver, emitted_instances);
             }
 
             for (const auto &instancer : pointInstancers)
@@ -649,22 +755,19 @@ namespace openusd
                         &protoIndices, UsdTimeCode::Default()))
                     throw std::runtime_error("USD PointInstancer is missing protoIndices: " +
                                              instancer.GetPath().GetString());
-                VtArray<GfMatrix4d> instanceTransforms;
-                if (!instancer.ComputeInstanceTransformsAtTime(
-                        &instanceTransforms, UsdTimeCode::Default(), UsdTimeCode::Default(),
-                        UsdGeomPointInstancer::IncludeProtoXform,
-                        UsdGeomPointInstancer::IgnoreMask))
-                    throw std::runtime_error("Could not evaluate USD PointInstancer transforms: " +
-                                             instancer.GetPath().GetString());
-                if (instanceTransforms.size() != protoIndices.size())
-                    throw std::runtime_error("USD PointInstancer transform count mismatch: " +
-                                             instancer.GetPath().GetString());
                 const auto mask = instancer.ComputeMaskAtTime(UsdTimeCode::Default());
                 if (!mask.empty() && mask.size() != protoIndices.size())
                     throw std::runtime_error("USD PointInstancer mask count mismatch: " +
                                              instancer.GetPath().GetString());
                 SdfPathVector prototypePaths;
                 instancer.GetPrototypesRel().GetTargets(&prototypePaths);
+                for (int prototypeIndex : protoIndices) {
+                    if (prototypeIndex < 0 ||
+                        static_cast<size_t>(prototypeIndex) >= prototypePaths.size())
+                        throw std::runtime_error(
+                            "USD PointInstancer protoIndex is out of range: " +
+                            instancer.GetPath().GetString());
+                }
                 std::vector<std::vector<std::pair<std::vector<uint32_t>, GfMatrix4d>>> prototypes;
                 prototypes.resize(prototypePaths.size());
                 for (size_t prototypeIndex = 0; prototypeIndex < prototypePaths.size(); ++prototypeIndex)
@@ -679,30 +782,184 @@ namespace openusd
                         if (!mesh) continue;
                         UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
                         UsdGeomMesh sourceMesh(sourcePrim);
-                        auto meshIds = import_mesh(sourceMesh, data, materialCache, meshCache);
+                        auto meshIds = import_mesh_and_deliver(
+                            sourceMesh, data, materialCache, meshCache,
+                            mesh_receiver);
                         bool resets = false;
                         GfMatrix4d relative = xforms.ComputeRelativeTransform(prim, root, &resets);
                         prototypes[prototypeIndex].emplace_back(std::move(meshIds), relative);
                     }
                 }
 
+                std::vector<uint32_t> assemblyIds(prototypes.size(),
+                                                   std::numeric_limits<uint32_t>::max());
+                if (assembly_receiver) {
+                    for (size_t prototypeIndex = 0;
+                         prototypeIndex < prototypes.size(); ++prototypeIndex) {
+                        std::vector<AssemblyPart> parts;
+                        for (const auto &[meshIds, relative] :
+                             prototypes[prototypeIndex]) {
+                            const auto localTransform = to_nanite_transform(relative);
+                            for (uint32_t meshId : meshIds)
+                                parts.push_back({meshId, localTransform});
+                        }
+                        if (parts.empty()) continue;
+                        if (next_assembly_id ==
+                            std::numeric_limits<uint32_t>::max())
+                            throw std::runtime_error(
+                                "USD scene contains too many point-instancer prototypes");
+                        const uint32_t id = next_assembly_id++;
+                        assemblyIds[prototypeIndex] = id;
+                        (*assembly_receiver)(id, std::move(parts));
+                    }
+                }
+
+                if (FILE *stats = debug_usd_stats_file()) {
+                    std::vector<uint64_t> points_per_prototype(
+                        prototypes.size(), 0u);
+                    for (size_t i = 0; i < protoIndices.size(); ++i) {
+                        if (!mask.empty() && !mask[i]) continue;
+                        ++points_per_prototype[
+                            static_cast<size_t>(protoIndices[i])];
+                    }
+                    for (size_t prototypeIndex = 0;
+                         prototypeIndex < prototypes.size(); ++prototypeIndex) {
+                        size_t mesh_assets = 0u;
+                        for (const auto &[meshIds, relative] :
+                             prototypes[prototypeIndex]) {
+                            (void)relative;
+                            mesh_assets += meshIds.size();
+                        }
+                        const uint64_t expanded =
+                            points_per_prototype[prototypeIndex] * mesh_assets;
+                        std::fprintf(stats, "%s,%zu,%s,%llu,%zu,%zu,%llu\n",
+                            instancer.GetPath().GetString().c_str(),
+                            prototypeIndex,
+                            prototypePaths[prototypeIndex].GetString().c_str(),
+                            static_cast<unsigned long long>(
+                                points_per_prototype[prototypeIndex]),
+                            prototypes[prototypeIndex].size(), mesh_assets,
+                            static_cast<unsigned long long>(expanded));
+                    }
+                    std::fflush(stats);
+                }
+
                 const GfMatrix4d instancerWorld =
                     xforms.GetLocalToWorldTransform(instancer.GetPrim());
-                for (size_t i = 0; i < protoIndices.size(); ++i)
+                VtVec3fArray positions, velocities, accelerations, scales;
+                UsdTimeCode velocitiesSampleTime, angularVelocitiesSampleTime;
+                if (!UsdGeom_GetPositionsVelocitiesAndAccelerations(
+                        instancer.GetPositionsAttr(), instancer.GetVelocitiesAttr(),
+                        instancer.GetAccelerationsAttr(), UsdTimeCode::Default(),
+                        protoIndices.size(), &positions, &velocities,
+                        &velocitiesSampleTime, &accelerations,
+                        instancer.GetPrim()))
+                    throw std::runtime_error("Could not read USD PointInstancer positions: " +
+                                             instancer.GetPath().GetString());
+                (void)UsdGeom_GetScales(
+                    instancer.GetScalesAttr(), UsdTimeCode::Default(),
+                    protoIndices.size(), &scales, instancer.GetPrim());
+
+                VtVec3fArray angularVelocities;
+                UsdAttribute orientationsAttr;
+                const bool orientationsAreFloat =
+                    instancer.UsesOrientationsf(&orientationsAttr);
+                VtQuatfArray orientationsFloat;
+                VtQuathArray orientationsHalf;
+                if (orientationsAreFloat) {
+                    (void)UsdGeom_GetOrientationsAndAngularVelocities(
+                        orientationsAttr, instancer.GetAngularVelocitiesAttr(),
+                        UsdTimeCode::Default(), protoIndices.size(),
+                        &orientationsFloat, &angularVelocities,
+                        &angularVelocitiesSampleTime, instancer.GetPrim());
+                } else {
+                    (void)UsdGeom_GetOrientationsAndAngularVelocities(
+                        orientationsAttr, instancer.GetAngularVelocitiesAttr(),
+                        UsdTimeCode::Default(), protoIndices.size(),
+                        &orientationsHalf, &angularVelocities,
+                        &angularVelocitiesSampleTime, instancer.GetPrim());
+                }
+
+                UsdStageWeakPtr weakStage = instancer.GetPrim().GetStage();
+                std::vector<bool> noMask;
+                constexpr size_t transformBatchSize = 131072u;
+                auto compute_transform_batch = [&](size_t first, size_t count,
+                                                    const auto &sourceOrientations) {
+                    VtIntArray batchIndices = slice_array(protoIndices, first, count);
+                    VtVec3fArray batchPositions = slice_array(positions, first, count);
+                    VtVec3fArray batchVelocities = slice_array(velocities, first, count);
+                    VtVec3fArray batchAccelerations = slice_array(accelerations, first, count);
+                    VtVec3fArray batchScales = slice_array(scales, first, count);
+                    VtVec3fArray batchAngularVelocities =
+                        slice_array(angularVelocities, first, count);
+                    auto batchOrientations = slice_array(
+                        sourceOrientations, first, count);
+                    VtArray<GfMatrix4d> result;
+                    if (!UsdGeomPointInstancer::ComputeInstanceTransformsAtTime(
+                            &result, weakStage, UsdTimeCode::Default(),
+                            batchIndices, batchPositions, batchVelocities,
+                            velocitiesSampleTime, batchAccelerations, batchScales,
+                            batchOrientations, batchAngularVelocities,
+                            angularVelocitiesSampleTime, prototypePaths, noMask))
+                        throw std::runtime_error(
+                            "Could not evaluate USD PointInstancer transforms: " +
+                            instancer.GetPath().GetString());
+                    if (result.size() != count)
+                        throw std::runtime_error(
+                            "USD PointInstancer transform count mismatch: " +
+                            instancer.GetPath().GetString());
+                    return result;
+                };
+
+                for (size_t first = 0; first < protoIndices.size();
+                     first += transformBatchSize)
                 {
-                    if (!mask.empty() && !mask[i]) continue;
-                    const int prototypeIndex = protoIndices[i];
-                    if (prototypeIndex < 0 ||
-                        static_cast<size_t>(prototypeIndex) >= prototypes.size())
-                        throw std::runtime_error("USD PointInstancer protoIndex is out of range: " +
-                                                 instancer.GetPath().GetString());
-                    for (const auto &[meshIds, relative] : prototypes[prototypeIndex])
-                        add_instance(data, meshIds,
-                            relative * instanceTransforms[i] * instancerWorld * conversion);
+                    const size_t count = std::min(
+                        transformBatchSize, protoIndices.size() - first);
+                    VtArray<GfMatrix4d> instanceTransforms = orientationsAreFloat
+                        ? compute_transform_batch(first, count, orientationsFloat)
+                        : compute_transform_batch(first, count, orientationsHalf);
+                    for (size_t local = 0; local < count; ++local)
+                    {
+                        const size_t i = first + local;
+                        if (!mask.empty() && !mask[i]) continue;
+                        const int prototypeIndex = protoIndices[i];
+                        if (prototypeIndex < 0 ||
+                            static_cast<size_t>(prototypeIndex) >= prototypes.size())
+                            throw std::runtime_error(
+                                "USD PointInstancer protoIndex is out of range: " +
+                                instancer.GetPath().GetString());
+                        if (assembly_instance_receiver) {
+                            if (assemblyIds[prototypeIndex] ==
+                                std::numeric_limits<uint32_t>::max())
+                                continue;
+                            const GfMatrix4d world =
+                                instanceTransforms[local] * instancerWorld * conversion;
+                            (*assembly_instance_receiver)(
+                                assemblyIds[prototypeIndex],
+                                to_nanite_transform(world));
+                            for (const auto &[meshIds, relative] :
+                                 prototypes[prototypeIndex]) {
+                                (void)relative;
+                                emitted_instances += meshIds.size();
+                            }
+                        } else {
+                            for (const auto &[meshIds, relative] :
+                                 prototypes[prototypeIndex])
+                                add_instance(data, meshIds,
+                                    relative * instanceTransforms[local] *
+                                    instancerWorld * conversion,
+                                    instance_receiver, emitted_instances);
+                        }
+                    }
                 }
             }
 
-            if (data.meshes.empty() || data.instances.empty())
+            const bool has_meshes = streaming
+                ? !meshCache.empty() : !data.meshes.empty();
+            const bool has_instances = streaming
+                ? emitted_instances != 0u : !data.instances.empty();
+            if (!has_meshes || !has_instances)
                 throw std::runtime_error("USD stage contains no supported UsdGeomMesh instances");
             return data;
         }
@@ -725,7 +982,7 @@ namespace openusd
         }
     }
 
-    scene::Data load_scene(const char *path)
+    static UsdStageRefPtr open_scene_stage(const char *path)
     {
         if (!path || !*path) throw std::runtime_error("A USD scene path is required");
         const std::filesystem::path file(path);
@@ -736,14 +993,41 @@ namespace openusd
             throw std::runtime_error(
                 "GLB is an interchange format. Convert the scene to USD before runtime loading.");
 
-        // This first importer intentionally loads the composed stage in full;
-        // Nanite's geometry pages then stream from CPU storage to GPU residency.
-        // USD payload-to-Nanite asynchronous streaming is a separate follow-up.
         UsdStageRefPtr stage = UsdStage::Open(
             std::filesystem::absolute(file).string(), UsdStage::LoadAll);
         if (!stage)
             throw std::runtime_error("OpenUSD could not open scene: " + file.string());
-        return detail::import_stage(stage);
+        return stage;
+    }
+
+    scene::Data load_scene(const char *path)
+    {
+        return detail::import_stage(open_scene_stage(path));
+    }
+
+    void stream_scene(
+        const char *path, const MeshReceiver &mesh_receiver,
+        const InstanceReceiver &instance_receiver)
+    {
+        if (!mesh_receiver || !instance_receiver)
+            throw std::runtime_error("USD scene receivers must both be provided");
+        (void)detail::import_stage(
+            open_scene_stage(path), &mesh_receiver, &instance_receiver);
+    }
+
+    void stream_scene_hierarchical(
+        const char *path, const MeshReceiver &mesh_receiver,
+        const InstanceReceiver &instance_receiver,
+        const AssemblyReceiver &assembly_receiver,
+        const AssemblyInstanceReceiver &assembly_instance_receiver)
+    {
+        if (!mesh_receiver || !instance_receiver || !assembly_receiver ||
+            !assembly_instance_receiver)
+            throw std::runtime_error(
+                "USD hierarchical scene receivers must all be provided");
+        (void)detail::import_stage(open_scene_stage(path), &mesh_receiver,
+            &instance_receiver, &assembly_receiver,
+            &assembly_instance_receiver);
     }
 }
 #endif

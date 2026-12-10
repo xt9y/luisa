@@ -1,8 +1,21 @@
 diff --git a/include/luisa/backends/ext/native_shader_ext.h b/include/luisa/backends/ext/native_shader_ext.h
-index ba43acd9302eb3fab0abdf397dcec093ea0e6d38..ee37e76095727d2d7f2d688ae22ce23b8141a1e5 100644
+index ba43acd93..51d24fcbf 100644
 --- a/include/luisa/backends/ext/native_shader_ext.h
 +++ b/include/luisa/backends/ext/native_shader_ext.h
-@@ -845,6 +845,29 @@ public:
+@@ -479,6 +479,12 @@ public:
+     static constexpr luisa::string_view name = "NativeShaderExt";
+     explicit NativeShaderExt(DeviceInterface *device) noexcept : _device{device} {}
+ 
++    // Graphics backends may allow indirect commands to use a nonzero
++    // firstInstance value. The default keeps the single-draw fallback valid.
++    [[nodiscard]] virtual bool supports_indirect_base_instance() const noexcept {
++        return false;
++    }
++
+     // Compile native source to bytecode + reflection. Never throws: a failure
+     // is reported through `NativeShaderCompileResult::error` with an empty
+     // binary (fail-closed).
+@@ -845,6 +851,63 @@ public:
          command->set_native_shader(std::move(plan.usages));
          return command;
      }
@@ -29,29 +42,69 @@ index ba43acd9302eb3fab0abdf397dcec093ea0e6d38..ee37e76095727d2d7f2d688ae22ce23b
 +            indirect_arguments.size_bytes()});
 +        return command;
 +    }
++
++    // Builds GPU-driven draws from a contiguous array of VkDrawIndirectCommand
++    // records. `stride` is in bytes and may exceed the native command size.
++    template<typename... Rtv>
++        requires(sizeof...(Rtv) == 0u || detail::LegalDst<Rtv...>())
++    [[nodiscard]] luisa::unique_ptr<DrawRasterSceneCommand>
++    draw_indirect_batch(luisa::vector<RasterMesh> &&scene,
++                        BufferView<uint> indirect_arguments,
++                        uint32_t draw_count, uint32_t stride,
++                        MeshFormat const &mesh_format, Viewport viewport,
++                        const RasterState &raster_state,
++                        DepthBuffer const *dsv, Rtv const &...rtv) && noexcept {
++        constexpr uint32_t command_size = 4u * sizeof(uint32_t);
++        LUISA_ASSERT(scene.size() == 1u,
++                     "A GPU-driven raster draw needs exactly one RasterMesh.");
++        LUISA_ASSERT(draw_count != 0u,
++                     "A batched GPU-driven raster draw needs at least one command.");
++        LUISA_ASSERT(stride >= command_size && stride % alignof(uint32_t) == 0u,
++                     "A batched GPU-driven raster draw has an invalid command stride.");
++        auto required_bytes =
++            uint64_t(draw_count - 1u) * uint64_t(stride) + command_size;
++        LUISA_ASSERT(indirect_arguments.size_bytes() >= required_bytes,
++                     "The indirect argument buffer is too small for the requested draw batch.");
++        LUISA_ASSERT(indirect_arguments.offset_bytes() % alignof(uint32_t) == 0u,
++                     "A GPU-driven raster draw argument offset must be four-byte aligned.");
++        auto command = std::move(*this).draw(
++            std::move(scene), mesh_format, viewport, raster_state, dsv, rtv...);
++        command->set_indirect_arguments(
++            Argument::Buffer{indirect_arguments.handle(),
++                             indirect_arguments.offset_bytes(),
++                             static_cast<size_t>(required_bytes)},
++            draw_count, stride);
++        return command;
++    }
  };
  
  // RAII owner of a shader instance created through `NativeShaderExt::load`;
 diff --git a/include/luisa/backends/ext/raster_cmd.h b/include/luisa/backends/ext/raster_cmd.h
-index 6b3802a1b8397be8b4a0c39c9b88de8a2f13d24d..db3d9ef762942a804e5bf0515979caf225411725 100644
+index 6b3802a1b..ad96fd18a 100644
 --- a/include/luisa/backends/ext/raster_cmd.h
 +++ b/include/luisa/backends/ext/raster_cmd.h
-@@ -19,6 +19,8 @@ private:
+@@ -19,6 +19,10 @@ private:
      Viewport _viewport;
      MeshFormat const *_mesh_format;
      RasterState _raster_state;
 +    Argument::Buffer _indirect_arguments{};
 +    bool _indirect_draw{false};
++    uint32_t _indirect_draw_count{1u};
++    uint32_t _indirect_draw_stride{4u * sizeof(uint32_t)};
      // A raster draw built from a native (hand-written) shader has no
      // saved-argument ABI: there is no `Function` behind it, so the backend
      // cannot read the per-resource usages from the shader. Its launcher
-@@ -56,6 +58,16 @@ public:
+@@ -56,6 +60,26 @@ public:
      void set_scene(luisa::vector<RasterMesh> &&scene) noexcept {
          _scene = std::move(scene);
      }
-+    void set_indirect_arguments(Argument::Buffer arguments) noexcept {
++    void set_indirect_arguments(Argument::Buffer arguments,
++                                uint32_t draw_count = 1u,
++                                uint32_t stride = 4u * sizeof(uint32_t)) noexcept {
 +        _indirect_arguments = arguments;
 +        _indirect_draw = true;
++        _indirect_draw_count = draw_count;
++        _indirect_draw_stride = stride;
 +    }
 +    [[nodiscard]] bool is_indirect_draw() const noexcept {
 +        return _indirect_draw;
@@ -59,11 +112,17 @@ index 6b3802a1b8397be8b4a0c39c9b88de8a2f13d24d..db3d9ef762942a804e5bf0515979caf2
 +    [[nodiscard]] Argument::Buffer const &indirect_arguments() const noexcept {
 +        return _indirect_arguments;
 +    }
++    [[nodiscard]] uint32_t indirect_draw_count() const noexcept {
++        return _indirect_draw_count;
++    }
++    [[nodiscard]] uint32_t indirect_draw_stride() const noexcept {
++        return _indirect_draw_stride;
++    }
      // Marks this draw as native-shader backed and adopts its declared usages
      // (one per non-uniform resource argument). Called by
      // `NativeShaderLauncher::draw()`; a DSL raster draw never calls it.
 diff --git a/src/backends/common/command_reorder_visitor.h b/src/backends/common/command_reorder_visitor.h
-index 758dd45c6ffe98b5178efb8a0725eb87a4077863..7442a67bbb0f9a594dfdd64c9bb0f7434d4aab43 100644
+index 758dd45c6..7442a67bb 100644
 --- a/src/backends/common/command_reorder_visitor.h
 +++ b/src/backends/common/command_reorder_visitor.h
 @@ -2100,6 +2100,14 @@ public:
@@ -82,7 +141,7 @@ index 758dd45c6ffe98b5178efb8a0725eb87a4077863..7442a67bbb0f9a594dfdd64c9bb0f743
      }
  
 diff --git a/src/backends/validation/stream.cpp b/src/backends/validation/stream.cpp
-index 4951d6454cb990a007f80ff020f004c1975a6552..443e06b3d4c15726961350dca5e146f0fcc2cc91 100644
+index 4951d6454..443e06b3d 100644
 --- a/src/backends/validation/stream.cpp
 +++ b/src/backends/validation/stream.cpp
 @@ -393,6 +393,12 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
@@ -99,7 +158,7 @@ index 4951d6454cb990a007f80ff020f004c1975a6552..443e06b3d4c15726961350dca5e146f0
          } break;
          case to_underlying(CustomCommandUUID::DSTORAGE_READ): {
 diff --git a/src/backends/vk/device.cpp b/src/backends/vk/device.cpp
-index 65b014d684be8caca0124009605c05d4d1f19952..edfaf099f16a9705389f7c9037b779e06b959c17 100644
+index 65b014d68..edfaf099f 100644
 --- a/src/backends/vk/device.cpp
 +++ b/src/backends/vk/device.cpp
 @@ -60,10 +60,11 @@
@@ -155,8 +214,36 @@ index 65b014d684be8caca0124009605c05d4d1f19952..edfaf099f16a9705389f7c9037b779e0
      _exts.try_emplace(
  #ifdef LUISA_USE_SYSTEM_STL
          luisa::string{NativeResourceExt::name},
+diff --git a/src/backends/vk/native_shader_ext.cpp b/src/backends/vk/native_shader_ext.cpp
+index 432824760..87617b22e 100644
+--- a/src/backends/vk/native_shader_ext.cpp
++++ b/src/backends/vk/native_shader_ext.cpp
+@@ -392,6 +392,10 @@ namespace native_shader_ext_detail {
+ VkNativeShaderExt::VkNativeShaderExt(Device *device) noexcept
+     : NativeShaderExt{device}, _vk_device{device} {}
+ 
++bool VkNativeShaderExt::supports_indirect_base_instance() const noexcept {
++    return _vk_device->enabled_features().drawIndirectFirstInstance == VK_TRUE;
++}
++
+ VkNativeShaderExt::~VkNativeShaderExt() noexcept {
+     luisa::vector<std::pair<uint64_t, NativeShader *>> shaders;
+     luisa::vector<std::pair<uint64_t, NativeRasterShader *>> raster_shaders;
+diff --git a/src/backends/vk/native_shader_ext.h b/src/backends/vk/native_shader_ext.h
+index 95b3ab900..d1b2e16a9 100644
+--- a/src/backends/vk/native_shader_ext.h
++++ b/src/backends/vk/native_shader_ext.h
+@@ -62,6 +62,8 @@ public:
+     VkNativeShaderExt(VkNativeShaderExt &&) = delete;
+     ~VkNativeShaderExt() noexcept;
+ 
++    [[nodiscard]] bool supports_indirect_base_instance() const noexcept override;
++
+     [[nodiscard]] NativeShaderCompileResult compile(
+         const NativeShaderCompileInfo &info) noexcept override;
+     [[nodiscard]] NativeShaderMetadata load(
 diff --git a/src/backends/vk/stream.cpp b/src/backends/vk/stream.cpp
-index 42d12d81498eedfa8558a61d7b6098f1f0fd0fb7..ceb1d96469e1599f06ef362d7701ecb3a1a44821 100644
+index 42d12d814..48738349a 100644
 --- a/src/backends/vk/stream.cpp
 +++ b/src/backends/vk/stream.cpp
 @@ -2219,6 +2219,14 @@ void CommandBufferState::reset_host_visible(Stream *stream, Device &device) {
@@ -200,7 +287,7 @@ index 42d12d81498eedfa8558a61d7b6098f1f0fd0fb7..ceb1d96469e1599f06ef362d7701ecb3
              if (tl_active) {
                  TimelineCmdInfo info{};
                  info.tag = static_cast<uint32_t>(cmd->tag());
-@@ -6196,7 +6216,14 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
+@@ -6196,7 +6216,25 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                      } break;
                      case Command::Tag::ECustomCommand: {
                          auto c = static_cast<CustomCommand const *>(cmd);
@@ -211,12 +298,23 @@ index 42d12d81498eedfa8558a61d7b6098f1f0fd0fb7..ceb1d96469e1599f06ef362d7701ecb3
 +                            // timed and attributed like compute dispatches.
 +                            auto draw = static_cast<DrawRasterSceneCommand const *>(c);
 +                            info.handle = draw->handle();
-+                            info.dx = static_cast<uint32_t>(draw->scene().size());
++                            info.dx = draw->is_indirect_draw()
++                                ? draw->indirect_draw_count()
++                                : static_cast<uint32_t>(draw->scene().size());
++                            info.dy = draw->is_indirect_draw()
++                                ? draw->indirect_draw_stride()
++                                : 0u;
++                            if (draw->is_indirect_draw()) {
++                                auto const &features = device()->enabled_features();
++                                info.dz = features.multiDrawIndirect == VK_TRUE
++                                    ? device()->properties().limits.maxDrawIndirectCount
++                                    : 1u;
++                            }
 +                        } else if (c->custom_cmd_uuid() == to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY)) {
                              auto bc = static_cast<BatchBufferToTextureCopyCommand const *>(c);
                              info.tag = static_cast<uint32_t>(Command::Tag::EBufferToTextureCopyCommand);
                              info.handle = bc->buffer();
-@@ -6208,6 +6235,17 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
+@@ -6208,6 +6246,17 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                      default: break;
                  }
                  tl_layer_cmds.emplace_back(info);
@@ -234,7 +332,7 @@ index 42d12d81498eedfa8558a61d7b6098f1f0fd0fb7..ceb1d96469e1599f06ef362d7701ecb3
              }
              switch (cmd->tag()) {
                  case Command::Tag::EBufferUploadCommand: {
-@@ -7231,31 +7269,39 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
+@@ -7231,31 +7280,56 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                              0u, value);
                                      }
                                  };
@@ -259,19 +357,35 @@ index 42d12d81498eedfa8558a61d7b6098f1f0fd0fb7..ceb1d96469e1599f06ef362d7701ecb3
 -                                            0,
 -                                            mesh.vertex_offset(),
 -                                            mesh.base_instance());
--                                    }
--                                    // Draw indexed
--                                },
--                                             mesh.index());
 +                                if (cmd->is_indirect_draw()) {
 +                                    auto const &arguments = cmd->indirect_arguments();
 +                                    auto buffer = reinterpret_cast<Buffer *>(
 +                                        arguments.handle);
 +                                    before_draw();
-+                                    vkCmdDrawIndirect(
-+                                        _cmdbuffer, buffer->vk_buffer(),
-+                                        arguments.offset, 1u,
-+                                        sizeof(VkDrawIndirectCommand));
++                                    auto draw_count = cmd->indirect_draw_count();
++                                    auto draw_stride = cmd->indirect_draw_stride();
++                                    auto const &features = device()->enabled_features();
++                                    auto max_draw_count = features.multiDrawIndirect == VK_TRUE
++                                        ? device()->properties().limits.maxDrawIndirectCount
++                                        : 1u;
++                                    max_draw_count = std::max(max_draw_count, 1u);
++                                    for (uint32_t first = 0u; first < draw_count;) {
++                                        auto count = std::min(max_draw_count,
++                                                              draw_count - first);
++                                        if (count > 1u &&
++                                            features.multiDrawIndirect != VK_TRUE) {
++                                            count = 1u;
++                                        }
++                                        vkCmdDrawIndirect(
++                                            _cmdbuffer, buffer->vk_buffer(),
++                                            arguments.offset +
++                                                VkDeviceSize(first) * draw_stride,
++                                            count, draw_stride);
++                                        first += count;
+                                     }
+-                                    // Draw indexed
+-                                },
+-                                             mesh.index());
 +                                } else {
 +                                    luisa::visit([&]<typename T>(T const &t) {
 +                                        if constexpr (std::is_integral_v<T>) {
@@ -299,7 +413,7 @@ index 42d12d81498eedfa8558a61d7b6098f1f0fd0fb7..ceb1d96469e1599f06ef362d7701ecb3
                              }
                              vkCmdEndRenderPass(_cmdbuffer);
                              _state->dispose_pool.emplace_back(fb, [](Stream *stream, CommandBufferState *state, void *ptr) {
-@@ -7364,6 +7410,17 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
+@@ -7364,6 +7438,17 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                  } break;
                  default: break;
              }
@@ -318,7 +432,7 @@ index 42d12d81498eedfa8558a61d7b6098f1f0fd0fb7..ceb1d96469e1599f06ef362d7701ecb3
          LUISA_ASSERT(
              dispatch_offset_index == dispatch_offsets->size(),
 diff --git a/src/backends/vk/vk_gpu_timeline.h b/src/backends/vk/vk_gpu_timeline.h
-index 3e94eff4785e4422ba8f177492f4fab68650dc10..20471348be299265799cd6c3e2e0b1f3f28e2007 100644
+index 3e94eff47..20471348b 100644
 --- a/src/backends/vk/vk_gpu_timeline.h
 +++ b/src/backends/vk/vk_gpu_timeline.h
 @@ -23,6 +23,11 @@ struct TimelineCmdInfo {
@@ -357,7 +471,7 @@ index 3e94eff4785e4422ba8f177492f4fab68650dc10..20471348be299265799cd6c3e2e0b1f3
                  buf.append("]}");
 diff --git a/src/backends/vk/vk_native_raster_ext.cpp b/src/backends/vk/vk_native_raster_ext.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef96bd85b5f83574ebe80c584be50862abb7108a
+index 000000000..ef96bd85b
 --- /dev/null
 +++ b/src/backends/vk/vk_native_raster_ext.cpp
 @@ -0,0 +1,44 @@
@@ -407,7 +521,7 @@ index 0000000000000000000000000000000000000000..ef96bd85b5f83574ebe80c584be50862
 +}// namespace lc::vk
 diff --git a/src/backends/vk/vk_native_raster_ext.h b/src/backends/vk/vk_native_raster_ext.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b445179be464236a0caad5111ede1cb68172c09b
+index 000000000..b445179be
 --- /dev/null
 +++ b/src/backends/vk/vk_native_raster_ext.h
 @@ -0,0 +1,41 @@

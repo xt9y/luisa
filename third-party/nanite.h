@@ -40,16 +40,63 @@ typedef struct nanite_debug_timings {
     double cpu_chunk_cull_ms;
     double cpu_instance_lod_ms;
     double cpu_command_build_ms;
+    double cpu_command_commit_ms;
+    double cpu_stream_enqueue_ms;
     double cpu_stream_submit_ms;
     double cpu_render_api_ms;
     double cpu_page_service_ms;
+    double cpu_page_service_event_poll_ms;
+    double cpu_page_service_upload_ms;
+    double cpu_page_service_request_ms;
+    double cpu_page_service_decode_ms;
+    double cpu_page_service_submit_ms;
+    uint32_t gpu_counters_valid;
+    uint64_t gpu_counters_frame;
+    uint32_t early_hzb_culled_assemblies;
+    uint32_t candidate_blocks;
+    uint32_t candidate_blocks_queued;
+    uint32_t early_hzb_culled_candidate_blocks;
+    uint32_t candidate_block_queue_overflows;
     uint32_t visible_chunks;
     uint32_t visible_instances;
+    uint32_t visible_direct_instances;
+    uint32_t visible_assemblies;
+    uint64_t visible_chunk_assembly_candidates;
+    uint64_t gpu_assembly_candidates;
+    uint64_t assembly_candidates_skipped;
+    uint64_t visible_root_work_bound;
+    uint32_t aggregate_chunks_selected;
+    uint32_t aggregate_proxy_candidates;
+    uint32_t aggregate_proxy_rejected;
+    uint32_t aggregate_proxy_error_bins[8];
+    uint32_t capacity_fallback_chunks;
+    float capacity_fallback_error_pixels_max;
+    uint32_t capacity_overflow_predicted;
     uint32_t selected_clusters;
+    uint32_t groups_visited;
+    uint32_t group_cluster_candidates;
+    uint32_t group_queue_overflows;
+    uint32_t root_queue_overflows;
+    uint32_t groups_active;
+    uint32_t groups_refined;
+    uint32_t groups_lod_stopped;
+    uint32_t groups_page_wait;
+    uint32_t root_groups_visited;
+    uint32_t groups_terminal;
+    uint32_t group_lod_error_bins[7];
+    uint32_t visible_instance_overflow;
+    uint32_t selected_triangles;
+    uint32_t visible_triangles;
+    uint32_t recovered_triangles;
+    uint64_t submitted_vertex_invocations;
     uint32_t initial_visible_clusters;
     uint32_t recovered_clusters;
     uint32_t cluster_overflow;
     uint32_t requested_pages;
+    uint32_t page_request_queue_overflows;
+    uint32_t assembly_proxy_selected;
+    uint32_t assembly_proxy_available_but_rejected;
+    uint32_t assembly_proxy_error_bins[8];
     uint32_t indexed_reference_draws;
     uint64_t indexed_reference_triangles;
 } nanite_debug_timings;
@@ -65,6 +112,13 @@ typedef struct nanite_mesh {
     uint32_t material_id;
     float base_color[4];
 } nanite_mesh;
+
+/* A mesh part in a reusable assembly. The affine transform is a row-major
+ * 3x4 matrix in assembly-local space. Mesh data and hierarchy remain shared. */
+typedef struct nanite_assembly_part {
+    uint32_t mesh_id;
+    float transform[12];
+} nanite_assembly_part;
 
 typedef struct nanite_config {
     uint32_t width, height;
@@ -102,8 +156,10 @@ typedef struct nanite_chunk_info {
  * Depth: positive camera-space float bits, infinity for background.
  * ID: cluster * NANITE_CLUSTER_TRIANGLES + triangle; NANITE_INVALID_ID if empty.
  * Clusters: uint4(page, local cluster, group, refined group).
- * Cluster info: uint4(triangle count, instance, level, material).
- * Transforms: three float4 affine rows per instance. Colors: float4 per instance.
+ * Cluster info: uint4(triangle count, frame-local visible instance, level, material).
+ * Transforms: three float4 affine rows per visible instance. Colors: float4 per
+ * visible instance. These frame-local indices and tables are valid until the next
+ * nanite_render call.
  * Page table: uint slot or NANITE_INVALID_ID. Page pool: uint4 words;
  * position xyz bits + packed local triangle indices, followed by normal/UV words.
  */
@@ -136,6 +192,15 @@ int nanite_add_chunk_instance(nanite_scene *scene, uint32_t chunk_id,
 /* Assigns the instance to a Nanite-owned spatial cell of chunk_size units. */
 int nanite_add_spatial_instance(nanite_scene *scene, uint32_t mesh_id,
                                 const float transform[16], float chunk_size);
+/* Adds a reusable group of mesh references. Each assembly instance applies
+ * one world transform to the complete group; part transforms are composed
+ * with it during visible traversal. */
+uint32_t nanite_add_assembly(nanite_scene *scene,
+                             const nanite_assembly_part *parts,
+                             size_t part_count);
+int nanite_add_spatial_assembly_instance(
+    nanite_scene *scene, uint32_t assembly_id, const float transform[16],
+    float chunk_size);
 int nanite_get_chunk_info(const nanite_scene *scene, uint32_t chunk_id,
                           nanite_chunk_info *info);
 int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info);
@@ -167,6 +232,7 @@ int nanite_get_debug_timings(const nanite_renderer *renderer,
 #endif
 
 #include <luisa/luisa-compute.h>
+#include <luisa/runtime/event.h>
 #include <luisa/dsl/syntax.h>
 #include <luisa/backends/ext/native_shader_ext.h>
 
@@ -11582,20 +11648,22 @@ int nanite_meshopt_decodeVertexBuffer(void* destination, size_t vertex_count, si
 #include <array>
 #include <bit>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#if NANITE_DEBUG_TIMING
-#include <chrono>
-#endif
+#include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -11612,6 +11680,14 @@ using luisa::uint;
 #if NANITE_DEBUG_TIMING
 using debug_clock = std::chrono::steady_clock;
 
+struct PageServiceCpuTimings {
+    double event_poll_ms{};
+    double upload_ms{};
+    double request_ms{};
+    double decode_ms{};
+    double submit_ms{};
+};
+
 static double debug_elapsed_ms(debug_clock::time_point begin) noexcept
 {
     return std::chrono::duration<double, std::milli>(
@@ -11624,6 +11700,21 @@ constexpr uint INVALID = NANITE_INVALID_ID;
 constexpr uint LANES = NANITE_CLUSTER_TRIANGLES;
 constexpr uint FAR_DEPTH = 0x7f800000u;
 constexpr uint WORDS_PER_CLUSTER = NANITE_WORDS_PER_CLUSTER;
+// Transient shared-instance selection state is bounded independently of total
+// scene size. Two bitsets at this limit consume 16 MiB and only the active
+// prefix is cleared each frame.
+constexpr uint64_t MAX_SHARED_GROUP_STATES = 64ull * 1024ull * 1024ull;
+constexpr uint MAX_SHARED_STATE_WORDS =
+    static_cast<uint>(MAX_SHARED_GROUP_STATES / 32ull);
+constexpr uint MAX_SHARED_GROUP_QUEUE_ENTRIES = 4'194'240u;
+constexpr uint MAX_PAGE_REQUESTS_PER_FRAME = 32768u;
+constexpr uint SHARED_CANDIDATE_BLOCK_SIZE = 64u;
+// Four-triangle buckets keep tail padding bounded while reducing the number
+// of indirect records submitted through MoltenVK. The count was benchmarked on
+// Jungle Ruins; exact per-triangle buckets were slower on the M2.
+constexpr uint RASTER_TRIANGLE_BUCKET_COUNT = 32u;
+constexpr uint RASTER_TRIANGLES_PER_BUCKET =
+    LANES / RASTER_TRIANGLE_BUCKET_COUNT;
 
 struct Page {
     std::vector<unsigned char> compressed;
@@ -11646,6 +11737,7 @@ struct Cluster {
 struct Asset {
     std::vector<nanite_clodGroup> groups;
     std::vector<std::vector<uint>> group_levels;
+    std::vector<std::vector<uint>> root_group_levels;
     std::vector<std::vector<uint>> parents;
     std::vector<Cluster> clusters;
     std::vector<nanite_clodNode> nodes;
@@ -11657,6 +11749,18 @@ struct Asset {
     float4 color = luisa::make_float4(.7f, .7f, .7f, 1.f);
     float3 bounds_min = luisa::make_float3(std::numeric_limits<float>::max());
     float3 bounds_max = luisa::make_float3(-std::numeric_limits<float>::max());
+    float3 bounds_center{};
+    float3 bounds_extent{};
+
+    // Compact coarse geometry retained for prototype-level aggregation.
+    // This contains only terminal/root triangles, not the source mesh.
+    bool root_has_normals{};
+    bool root_has_uvs{};
+    std::vector<float> root_positions;
+    std::vector<float> root_normals;
+    std::vector<float> root_uvs;
+    std::vector<uint> root_indices;
+    float root_error{};
 #if NANITE_DEBUG_TIMING
     std::vector<float4> benchmark_positions;
     std::vector<uint> benchmark_indices;
@@ -11665,12 +11769,251 @@ struct Asset {
 
 struct ChunkInstance {
     uint mesh;
+    uint cone_valid;
+    float scale;
     std::array<float, 12> transform;
-    float4 bounds;
 };
+
+struct AssemblyPart {
+    uint mesh;
+    uint gpu_index;
+    uint cone_valid;
+    std::array<float, 12> transform;
+    float3 bounds_center;
+    float3 bounds_extent;
+};
+
+static void require(bool condition, const char *message);
+
+struct Assembly {
+    std::vector<AssemblyPart> parts;
+    std::vector<AssemblyPart> proxy_parts;
+    float3 bounds_center{};
+    float3 bounds_extent{};
+    uint group_state_count{};
+    uint proxy_group_state_count{};
+    uint64_t root_work_count{};
+    uint64_t proxy_root_work_count{};
+    float proxy_source_error{};
+    bool proxy_only{};
+};
+
+static uint64_t asset_root_work_count(const Asset &asset)
+{
+    uint64_t count = 0u;
+    for (const auto &roots_at_depth : asset.root_group_levels) {
+        require(roots_at_depth.size() <=
+                    std::numeric_limits<uint64_t>::max() - count,
+                "Root group work count overflow");
+        count += roots_at_depth.size();
+    }
+    return count;
+}
+
+static uint64_t assembly_root_work_bound(const Assembly &assembly) noexcept
+{
+    if (assembly.proxy_only) return assembly.proxy_root_work_count;
+    return std::max(assembly.root_work_count,
+                    assembly.proxy_root_work_count);
+}
+
+struct AssemblyInstance {
+    uint assembly;
+    uint cone_valid;
+    std::array<float, 12> transform;
+};
+static void require(bool condition, const char *message);
+static_assert(sizeof(AssemblyInstance) == 56u);
+static_assert(offsetof(AssemblyInstance, transform) == 8u);
+static_assert(std::is_trivially_copyable_v<AssemblyInstance>);
+
+struct CandidateUpload {
+    uint record_offset;
+    uint record_count;
+    const AssemblyInstance *source;
+};
+
+struct AssemblyCandidateCache {
+    struct Entry {
+        uint record_offset;
+        uint record_count;
+        uint64_t last_used;
+    };
+    struct FreeRange {
+        uint record_offset;
+        uint record_count;
+    };
+
+    uint capacity{};
+    uint64_t frame{};
+    std::map<uint64_t, Entry> entries;
+    std::vector<FreeRange> free_ranges;
+
+    explicit AssemblyCandidateCache(uint capacity_value) :
+        capacity(capacity_value) {
+        if (capacity) free_ranges.push_back({0u, capacity});
+    }
+
+    void begin_frame() {
+        if (frame == std::numeric_limits<uint64_t>::max()) {
+            for (auto &[chunk, entry] : entries) {
+                (void)chunk;
+                entry.last_used = 0u;
+            }
+            frame = 1u;
+        } else {
+            ++frame;
+        }
+    }
+
+    void touch(uint64_t chunk, uint count) {
+        auto it = entries.find(chunk);
+        if (it == entries.end()) return;
+        require(it->second.record_count == count,
+                "Cached assembly chunk changed after scene creation");
+        it->second.last_used = frame;
+    }
+
+    void release(uint offset, uint count) {
+        if (!count) return;
+        free_ranges.push_back({offset, count});
+        std::sort(free_ranges.begin(), free_ranges.end(),
+            [](const FreeRange &a, const FreeRange &b) {
+                return a.record_offset < b.record_offset;
+            });
+        size_t write = 0u;
+        for (const auto range : free_ranges) {
+            if (write &&
+                free_ranges[write - 1u].record_offset +
+                    free_ranges[write - 1u].record_count ==
+                        range.record_offset) {
+                free_ranges[write - 1u].record_count += range.record_count;
+            } else {
+                free_ranges[write++] = range;
+            }
+        }
+        free_ranges.resize(write);
+    }
+
+    uint allocate(uint count) {
+        require(count <= capacity,
+                "Assembly chunk exceeds the bounded GPU transform cache");
+        for (;;) {
+            auto range = std::find_if(free_ranges.begin(), free_ranges.end(),
+                [&](const FreeRange &candidate) {
+                    return candidate.record_count >= count;
+                });
+            if (range != free_ranges.end()) {
+                const uint offset = range->record_offset;
+                range->record_offset += count;
+                range->record_count -= count;
+                if (!range->record_count)
+                    free_ranges.erase(range);
+                return offset;
+            }
+
+            auto victim = entries.end();
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (it->second.last_used == frame) continue;
+                if (victim == entries.end() ||
+                    it->second.last_used < victim->second.last_used)
+                    victim = it;
+            }
+            require(victim != entries.end(),
+                    "Visible assembly chunks exceed the bounded GPU transform cache");
+            const uint offset = victim->second.record_offset;
+            const uint released_count = victim->second.record_count;
+            entries.erase(victim);
+            release(offset, released_count);
+        }
+    }
+
+    std::pair<uint, bool> reserve(uint64_t chunk, uint count) {
+        auto it = entries.find(chunk);
+        if (it != entries.end()) {
+            require(it->second.record_count == count,
+                    "Cached assembly chunk changed after scene creation");
+            it->second.last_used = frame;
+            return {it->second.record_offset, false};
+        }
+        const uint offset = allocate(count);
+        entries.emplace(chunk, Entry{offset, count, frame});
+        return {offset, true};
+    }
+};
+
+static void transform_box(
+    float3 center, float3 extent, const std::array<float, 12> &m,
+    float3 &world_center, float3 &world_extent)
+{
+    world_center = luisa::make_float3(
+        m[0] * center.x + m[1] * center.y + m[2] * center.z + m[3],
+        m[4] * center.x + m[5] * center.y + m[6] * center.z + m[7],
+        m[8] * center.x + m[9] * center.y + m[10] * center.z + m[11]);
+    world_extent = luisa::make_float3(
+        std::abs(m[0]) * extent.x + std::abs(m[1]) * extent.y +
+            std::abs(m[2]) * extent.z,
+        std::abs(m[4]) * extent.x + std::abs(m[5]) * extent.y +
+            std::abs(m[6]) * extent.z,
+        std::abs(m[8]) * extent.x + std::abs(m[9]) * extent.y +
+            std::abs(m[10]) * extent.z);
+}
+
+static void compose_transform(
+    const std::array<float, 12> &parent,
+    const std::array<float, 12> &child,
+    std::array<float, 12> &result)
+{
+    for (uint row = 0u; row < 3u; ++row) {
+        for (uint column = 0u; column < 3u; ++column) {
+            result[row * 4u + column] =
+                parent[row * 4u + 0u] * child[0u * 4u + column] +
+                parent[row * 4u + 1u] * child[1u * 4u + column] +
+                parent[row * 4u + 2u] * child[2u * 4u + column];
+        }
+        result[row * 4u + 3u] =
+            parent[row * 4u + 0u] * child[3u] +
+            parent[row * 4u + 1u] * child[7u] +
+            parent[row * 4u + 2u] * child[11u] +
+            parent[row * 4u + 3u];
+    }
+}
+
+static void row_transform_to_column_major(
+    const std::array<float, 12> &source, float destination[16])
+{
+    for (uint row = 0u; row < 3u; ++row) {
+        for (uint column = 0u; column < 3u; ++column)
+            destination[column * 4u + row] = source[row * 4u + column];
+        destination[12u + row] = source[row * 4u + 3u];
+    }
+    destination[3] = destination[7] = destination[11] = 0.f;
+    destination[15] = 1.f;
+}
+
+static float4 transformed_instance_sphere(
+    const Asset &asset, const ChunkInstance &instance)
+{
+    float3 center, extent;
+    transform_box(asset.bounds_center, asset.bounds_extent,
+                  instance.transform, center, extent);
+    return luisa::make_float4(center.x, center.y, center.z,
+        std::sqrt(extent.x * extent.x + extent.y * extent.y +
+                  extent.z * extent.z));
+}
 
 struct Chunk {
     std::vector<ChunkInstance> instances;
+    std::vector<AssemblyInstance> assemblies;
+    AssemblyInstance aggregate_instance{};
+    uint aggregate_assembly{INVALID};
+    float aggregate_error{};
+    uint64_t output_part_bound{};
+    uint64_t group_state_bound{};
+    uint64_t root_work_bound{};
+    uint aggregate_output_part_bound{};
+    uint aggregate_group_state_bound{};
+    uint64_t aggregate_root_work_bound{};
     float3 lo = luisa::make_float3(std::numeric_limits<float>::max());
     float3 hi = luisa::make_float3(-std::numeric_limits<float>::max());
     bool has_bounds = false;
@@ -11695,8 +12038,11 @@ struct DebugMeshInstance {
 
 struct Scene {
     std::vector<Asset> assets;
+    std::vector<Assembly> assemblies;
+    size_t shared_assembly_part_count{};
     std::vector<Chunk> chunks;
     std::vector<uint8_t> shared_mesh_usage;
+    size_t shared_instance_count{};
     std::map<std::array<int64_t, 3>, uint> spatial_chunks;
     float spatial_chunk_size = 0.f;
 
@@ -11732,6 +12078,20 @@ struct Scene {
 #endif
 };
 
+static float4 transformed_assembly_sphere(
+    const Scene &scene, const AssemblyInstance &instance)
+{
+    require(instance.assembly < scene.assemblies.size(),
+            "Assembly instance references an invalid assembly");
+    const auto &assembly = scene.assemblies[instance.assembly];
+    float3 center, extent;
+    transform_box(assembly.bounds_center, assembly.bounds_extent,
+                  instance.transform, center, extent);
+    return luisa::make_float4(center.x, center.y, center.z,
+        std::sqrt(extent.x * extent.x + extent.y * extent.y +
+                  extent.z * extent.z));
+}
+
 static uint narrow(size_t n)
 {
     if (n >= INVALID)
@@ -11755,6 +12115,53 @@ static bool indexed_benchmark_requested() noexcept
 {
     const char *value = std::getenv("NANITE_DEBUG_INDEXED_BENCHMARK");
     return value && value[0] != '\0' && value[0] != '0';
+}
+
+static FILE *debug_mesh_stats_file() noexcept
+{
+    static FILE *file = [] {
+        const char *path = std::getenv("NANITE_DEBUG_MESH_STATS");
+        if (!path || !*path) return static_cast<FILE *>(nullptr);
+        FILE *output = std::fopen(path, "w");
+        if (output)
+            std::fprintf(output,
+                "mesh_id,vertices,source_triangles,clusters,groups,pages,levels,"
+                "root_groups,root_triangles,terminal_groups,root_terminal_groups,"
+                "max_finite_group_error,max_group_error\n");
+        return output;
+    }();
+    return file;
+}
+
+static FILE *debug_assembly_stats_file() noexcept
+{
+    static FILE *file = [] {
+        const char *path = std::getenv("NANITE_DEBUG_ASSEMBLY_STATS");
+        if (!path || !*path) return static_cast<FILE *>(nullptr);
+        FILE *output = std::fopen(path, "w");
+        if (output)
+            std::fprintf(output,
+                "assembly_id,source_parts,proxy_parts,source_root_triangles,"
+                "proxy_root_triangles,proxy_source_error,proxy_groups\n");
+        return output;
+    }();
+    return file;
+}
+
+static FILE *debug_chunk_proxy_stats_file() noexcept
+{
+    static FILE *file = [] {
+        const char *path = std::getenv("NANITE_DEBUG_CHUNK_PROXY_STATS");
+        if (!path || !*path) return static_cast<FILE *>(nullptr);
+        FILE *output = std::fopen(path, "w");
+        if (output)
+            std::fprintf(output,
+                "chunk_id,source_placements,source_parts,proxy_parts,"
+                "source_root_triangles,proxy_root_triangles,proxy_error,"
+                "proxy_groups\n");
+        return output;
+    }();
+    return file;
 }
 #endif
 
@@ -11797,7 +12204,8 @@ static uint pack_normal(float x, float y, float z)
 }
 
 // Cluster DAG and compressed pages
-static Asset cluster(const nanite_mesh &p, Scene &scene)
+static Asset cluster(
+    const nanite_mesh &p, Scene &scene, bool count_source_triangles = true)
 {
     Asset a;
     a.page_base = narrow(scene.pages.size());
@@ -11857,7 +12265,11 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
         );
     }
 
-    scene.source_triangles += index_count / 3;
+    a.bounds_center = (a.bounds_min + a.bounds_max) * .5f;
+    a.bounds_extent = (a.bounds_max - a.bounds_min) * .5f;
+
+    if (count_source_triangles)
+        scene.source_triangles += index_count / 3;
 
     const float *normal = p.normals;
     const float *uv = p.uvs;
@@ -11878,6 +12290,8 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
 
     read_attribute(normal, 3, 0);
     read_attribute(uv, 2, 3);
+    a.root_has_normals = normal != nullptr;
+    a.root_has_uvs = uv != nullptr;
 
     const float weights[5] = {
         .25f, .25f, .25f, 1.f, 1.f
@@ -11897,13 +12311,21 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
 
     mesh.attribute_weights = weights;
     mesh.attribute_count = 5;
-    mesh.attribute_protect_mask = (normal || uv) ? 31u : 0u;
+    // Attribute-aware error already penalizes normal and UV changes. Locking
+    // every duplicated seam vertex prevents the hierarchy builder from
+    // simplifying most authored meshes, since UV seams are ubiquitous.
+    mesh.attribute_protect_mask = 0u;
 
     auto config = nanite_clodDefaultConfig(LANES);
 
-    config.simplify_permissive = false;
+    config.simplify_permissive = true;
     config.simplify_fallback_sloppy = false;
+    if (const char *sloppy = std::getenv(
+            "NANITE_DEBUG_SLOPPY_FALLBACK"))
+        config.simplify_fallback_sloppy = std::strcmp(sloppy, "1") == 0;
     config.optimize_bounds = true;
+
+    std::vector<uint> root_vertex_remap(p.vertex_count, INVALID);
 
     nanite_clodBuild(config, mesh, [&](
         nanite_clodGroup group,
@@ -11911,6 +12333,39 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
         size_t count)
     {
         uint id = narrow(a.groups.size());
+
+        // A terminal group is a root representation in this DAG. Retain its
+        // compact triangle soup so assemblies can build a shared, coarser
+        // hierarchy across their mesh parts without keeping source meshes.
+        if (group.simplified.error == FLT_MAX) {
+            for (size_t j = 0u; j < count; ++j) {
+                const auto &cluster = cs[j];
+                for (size_t k = 0u; k < cluster.index_count; ++k) {
+                    const uint vertex = cluster.indices[k];
+                    uint &root_vertex = root_vertex_remap[vertex];
+                    if (root_vertex == INVALID) {
+                        root_vertex = narrow(a.root_positions.size() / 3u);
+                        a.root_positions.insert(
+                            a.root_positions.end(),
+                            positions + size_t(vertex) * 3u,
+                            positions + size_t(vertex) * 3u + 3u);
+                        if (normal) {
+                            const float *value =
+                                attrs.data() + size_t(vertex) * 5u;
+                            a.root_normals.insert(
+                                a.root_normals.end(), value, value + 3u);
+                        }
+                        if (uv) {
+                            const float *value =
+                                attrs.data() + size_t(vertex) * 5u + 3u;
+                            a.root_uvs.insert(
+                                a.root_uvs.end(), value, value + 2u);
+                        }
+                    }
+                    a.root_indices.push_back(root_vertex);
+                }
+            }
+        }
 
         a.groups.push_back(group);
         a.levels = std::max(a.levels, uint(group.depth + 1));
@@ -12021,9 +12476,21 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
             if (c.refined >= a.groups.size() ||
                 a.groups[c.refined].depth >= a.groups[c.page].depth)
                 throw std::runtime_error("Invalid DAG edge");
+            if (a.groups[c.page].depth !=
+                a.groups[c.refined].depth + 1u)
+                throw std::runtime_error(
+                    "Cluster LOD refinement edge skips a hierarchy level");
 
             a.parents[c.refined].push_back(c.page);
         }
+    }
+
+    for (uint child = 0u; child < a.parents.size(); ++child) {
+        const float error = a.groups[child].simplified.error;
+        if (!std::isfinite(error)) continue;
+        for (uint parent : a.parents[child])
+            if (a.parents[parent].empty())
+                a.root_error = std::max(a.root_error, error);
     }
 
     for (uint i = 0; i < a.groups.size(); ++i)
@@ -12039,6 +12506,10 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
     a.group_levels.resize(a.levels);
     for (uint i = 0; i < a.groups.size(); ++i)
         a.group_levels[a.groups[i].depth].push_back(i);
+    a.root_group_levels.resize(a.levels);
+    for (uint i = 0; i < a.groups.size(); ++i)
+        if (a.parents[i].empty())
+            a.root_group_levels[a.groups[i].depth].push_back(i);
 
     a.nodes.resize(
         nanite_clodBuildHierarchyBound(
@@ -12303,6 +12774,37 @@ static lcompute::Buffer<T> upload_async(
     return buffer;
 }
 
+template<typename T>
+static void append_upload_chunks(
+    lcompute::CommandList &commands, const lcompute::Buffer<T> &buffer,
+    const T *source, size_t count)
+{
+    if (count == 0u) return;
+    if (!source)
+        throw std::runtime_error("Missing source for GPU buffer upload");
+    constexpr size_t upload_chunk_bytes = 8u * 1024u * 1024u;
+    constexpr size_t values_per_chunk = std::max<size_t>(
+        1u, upload_chunk_bytes / sizeof(T));
+    for (size_t first = 0u; first < count; first += values_per_chunk) {
+        const size_t chunk_count = std::min(values_per_chunk, count - first);
+        commands << buffer.view(first, chunk_count).copy_from(source + first);
+    }
+}
+
+template<typename T>
+static lcompute::Buffer<T> upload_async_chunked(
+    lcompute::Device &gpu, lcompute::Stream &stream,
+    const std::vector<T> &values)
+{
+    auto buffer = gpu.create_buffer<T>(std::max<size_t>(1u, values.size()));
+    if (!values.empty()) {
+        lcompute::CommandList commands;
+        append_upload_chunks(commands, buffer, values.data(), values.size());
+        stream << commands.commit();
+    }
+    return buffer;
+}
+
 static std::vector<uint> flatten(
     const std::vector<std::vector<uint>> &levels,
     std::vector<Range> &ranges)
@@ -12330,6 +12832,36 @@ struct Residency {
         uint count;
     };
 
+    struct TableUpdate {
+        uint page;
+        uint slot;
+    };
+
+    struct DecodedPage {
+        uint page;
+        uint priority;
+        std::vector<uint4> words;
+    };
+
+    struct DecodedBatch {
+        std::vector<DecodedPage> pages;
+    };
+
+    struct EvictionKey {
+        uint priority;
+        uint depth;
+        uint page;
+    };
+
+    struct EvictionKeyLess {
+        bool operator()(const EvictionKey &a,
+                        const EvictionKey &b) const noexcept {
+            if (a.priority != b.priority) return a.priority < b.priority;
+            if (a.depth != b.depth) return a.depth > b.depth;
+            return a.page < b.page;
+        }
+    };
+
     const Scene &scene;
     lcompute::Stream &stream;
 
@@ -12338,9 +12870,34 @@ struct Residency {
     lcompute::Buffer<uint4> pool;
     lcompute::Buffer<uint> table;
     lcompute::Buffer<uint> requests;
+    lcompute::Buffer<uint> request_epochs;
+    lcompute::Buffer<uint> request_queue;
+    lcompute::Buffer<uint> request_queue_count;
+    lcompute::Buffer<uint> request_queue_overflow;
+    lcompute::Buffer<uint2> compact_requests;
+    uint request_queue_capacity;
+    lcompute::Event request_readback_event;
+    uint64_t request_readback_fence{};
+    uint64_t request_readback_frame{};
+    uint64_t debug_count_readback_frame{};
+    uint64_t revision = 1u;
+    bool request_readback_pending{};
 
     std::vector<uint> offsets;
     std::vector<uint> priority;
+    std::vector<uint> resident_pages;
+    std::vector<uint> resident_positions;
+    std::set<EvictionKey, EvictionKeyLess> evictable_pages;
+    std::vector<uint> requested_resident_pages;
+    std::vector<std::vector<uint4>> upload_staging;
+    std::vector<TableUpdate> table_updates;
+    std::vector<uint> pending_page_requests;
+    std::future<DecodedBatch> decode_future;
+    std::vector<uint2> request_readback;
+    uint request_count_readback{};
+    uint request_overflow_readback{};
+    std::array<uint, 4> debug_count_readback{};
+    std::array<uint, 38> group_debug_count_readback{};
     std::vector<Run> free;
 
     Residency(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream, uint pool_mib) :
@@ -12355,10 +12912,32 @@ struct Residency {
         )),
         table(gpu.create_buffer<uint>(s.pages.size())),
         requests(gpu.create_buffer<uint>(s.pages.size())),
+        request_epochs(gpu.create_buffer<uint>(
+            std::max<size_t>(1u, s.pages.size()))),
+        request_queue(gpu.create_buffer<uint>(std::max<size_t>(1u,
+            std::min<size_t>(s.pages.size(), MAX_PAGE_REQUESTS_PER_FRAME)))),
+        request_queue_count(gpu.create_buffer<uint>(1u)),
+        request_queue_overflow(gpu.create_buffer<uint>(1u)),
+        compact_requests(gpu.create_buffer<uint2>(std::max<size_t>(1u,
+            std::min<size_t>(s.pages.size(), MAX_PAGE_REQUESTS_PER_FRAME)))),
+        request_queue_capacity(narrow(std::max<size_t>(1u,
+            std::min<size_t>(s.pages.size(), MAX_PAGE_REQUESTS_PER_FRAME)))),
+        request_readback_event(gpu.create_event()),
         offsets(s.pages.size(), INVALID),
         priority(s.pages.size(), 0u),
+        resident_positions(s.pages.size(), INVALID),
+        upload_staging(),
+        table_updates(),
+        pending_page_requests(),
+        decode_future(),
+        request_readback(request_queue_capacity, u2(0u, 0u)),
         free{{0, capacity}}
     {
+        resident_pages.reserve(std::min<size_t>(s.pages.size(), capacity));
+        requested_resident_pages.reserve(MAX_PAGE_REQUESTS_PER_FRAME);
+        upload_staging.reserve(1024u);
+        table_updates.reserve(8192u);
+        pending_page_requests.reserve(request_queue_capacity);
         size_t root_slots = 0;
 
         for (const auto &p : s.pages)
@@ -12369,6 +12948,8 @@ struct Residency {
             throw std::runtime_error("Root geometry exceeds GPU pool");
 
         std::vector<std::vector<uint4>> staging;
+        lcompute::CommandList initial_uploads;
+        initial_uploads.reserve(s.pages.size() + 3u, 0u);
 
         for (uint i = 0; i < s.pages.size(); ++i)
         {
@@ -12380,11 +12961,16 @@ struct Residency {
             if (slot == INVALID)
                 throw std::runtime_error("Root allocation failed");
 
-            upload_page(i, slot, staging);
+            upload_page(i, slot, staging, initial_uploads);
         }
 
-        stream << table.copy_from(offsets.data())
-                     << lcompute::synchronize();
+        std::vector<uint> zero_requests(
+            std::max<size_t>(1u, s.pages.size()), 0u);
+        initial_uploads << table.copy_from(offsets.data())
+                        << requests.copy_from(zero_requests.data())
+                        << request_epochs.copy_from(zero_requests.data());
+        stream << std::move(initial_uploads.commit())
+               << lcompute::synchronize();
     }
 
     uint allocate(uint n)
@@ -12410,35 +12996,85 @@ struct Residency {
 
     void release(uint page)
     {
-        free.push_back({
-            offsets[page], scene.pages[page].count
-        });
+        if (!scene.pages[page].pinned) {
+            const size_t erased = evictable_pages.erase(EvictionKey{
+                priority[page], scene.pages[page].depth, page});
+            require(erased == 1u,
+                    "Resident page is missing from the eviction set");
+        }
+        const uint start = offsets[page];
+        const uint count = scene.pages[page].count;
+        auto position = std::lower_bound(
+            free.begin(), free.end(), start,
+            [](const Run &run, uint value) { return run.begin < value; });
+        size_t merged = size_t(position - free.begin());
+        free.insert(position, Run{start, count});
 
-        offsets[page] = INVALID;
-
-        std::sort(free.begin(), free.end(),
-            [](Run a, Run b) {
-                return a.begin < b.begin;
-            }
-        );
-
-        size_t n = 0;
-
-        for (auto r : free)
-        {
-            if (n && free[n-1].begin + free[n-1].count == r.begin)
-                free[n-1].count += r.count;
-            else
-                free[n++] = r;
+        if (merged > 0u &&
+            free[merged - 1u].begin + free[merged - 1u].count ==
+                free[merged].begin) {
+            free[merged - 1u].count += free[merged].count;
+            free.erase(free.begin() + merged);
+            --merged;
+        }
+        if (merged + 1u < free.size() &&
+            free[merged].begin + free[merged].count ==
+                free[merged + 1u].begin) {
+            free[merged].count += free[merged + 1u].count;
+            free.erase(free.begin() + merged + 1u);
         }
 
-        free.resize(n);
+        const uint resident_index = resident_positions[page];
+        require(resident_index != INVALID &&
+                    resident_index < resident_pages.size(),
+                "Page residency index is inconsistent");
+        const uint moved_page = resident_pages.back();
+        resident_pages[resident_index] = moved_page;
+        resident_positions[moved_page] = resident_index;
+        resident_pages.pop_back();
+        resident_positions[page] = INVALID;
+        table_updates.push_back({page, INVALID});
+        offsets[page] = INVALID;
+    }
+
+    void mark_resident(uint page, uint slot)
+    {
+        require(offsets[page] == INVALID &&
+                    resident_positions[page] == INVALID,
+                "Page is already marked resident");
+        require(resident_pages.size() <
+                    std::numeric_limits<uint>::max(),
+                "Resident page list exceeds GPU indexing");
+        offsets[page] = slot;
+        resident_positions[page] = narrow(resident_pages.size());
+        resident_pages.push_back(page);
+        if (!scene.pages[page].pinned) {
+            const bool inserted = evictable_pages.emplace(EvictionKey{
+                priority[page], scene.pages[page].depth, page}).second;
+            require(inserted,
+                    "Resident page is already in the eviction set");
+        }
+    }
+
+    void queue_page_upload(uint page, uint slot, std::vector<uint4> &&words,
+                           lcompute::CommandList &commands)
+    {
+        require(words.size() ==
+                    size_t(scene.pages[page].count) * WORDS_PER_CLUSTER,
+                "Decoded page has an invalid word count");
+        auto &staged = upload_staging.emplace_back(std::move(words));
+        commands << pool.view(
+            size_t(slot) * WORDS_PER_CLUSTER, staged.size()
+        ).copy_from(staged.data());
+        mark_resident(page, slot);
+        table_updates.push_back({page, slot});
     }
 
     void upload_page(
         uint page,
         uint slot,
-        std::vector<std::vector<uint4>> &staging)
+        std::vector<std::vector<uint4>> &staging,
+        lcompute::CommandList &commands)
     {
         const auto &p = scene.pages[page];
 
@@ -12455,102 +13091,240 @@ struct Residency {
         ) != 0)
             throw std::runtime_error("Page decode failed");
 
-        stream << pool.view(
+        commands << pool.view(
             size_t(slot) * WORDS_PER_CLUSTER,
             words.size()
         ).copy_from(words.data());
 
-        offsets[page] = slot;
+        mark_resident(page, slot);
     }
 
-    void service(
-        const lcompute::Buffer<uint> *debug_counts = nullptr,
-        uint *debug_count_values = nullptr)
+    void enqueue_requests(const uint2 *compact, uint compact_count)
     {
-        if (debug_counts && debug_count_values) {
-            stream << requests.copy_to(priority.data())
-                   << debug_counts->copy_to(debug_count_values)
-                   << lcompute::synchronize();
-        } else {
-            stream << requests.copy_to(priority.data())
-                   << lcompute::synchronize();
+        for (uint page : requested_resident_pages) {
+            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
+                const size_t erased = evictable_pages.erase(EvictionKey{
+                    priority[page], scene.pages[page].depth, page});
+                require(erased == 1u,
+                        "Requested resident page is missing from the eviction set");
+            }
+            priority[page] = 0u;
+            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
+                const bool inserted = evictable_pages.emplace(EvictionKey{
+                    0u, scene.pages[page].depth, page}).second;
+                require(inserted,
+                        "Resident page is already in the eviction set");
+            }
         }
-
-        std::vector<uint> pending;
-        std::vector<uint> victims;
-
-        for (uint i = 0; i < scene.pages.size(); ++i)
-        {
-            if (offsets[i] == INVALID && priority[i])
-                pending.push_back(i);
-
-            if (offsets[i] != INVALID && !scene.pages[i].pinned)
-                victims.push_back(i);
+        requested_resident_pages.clear();
+        for (uint i = 0u; i < compact_count; ++i) {
+            const uint page = compact[i].x;
+            if (page >= scene.pages.size()) continue;
+            const uint request_priority = compact[i].y;
+            const bool was_unrequested = priority[page] == 0u;
+            if (was_unrequested && offsets[page] == INVALID)
+                pending_page_requests.push_back(page);
+            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
+                const size_t erased = evictable_pages.erase(EvictionKey{
+                    priority[page], scene.pages[page].depth, page});
+                require(erased == 1u,
+                        "Resident page is missing from the eviction set");
+            }
+            priority[page] = std::max(priority[page], request_priority);
+            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
+                const bool inserted = evictable_pages.emplace(EvictionKey{
+                    priority[page], scene.pages[page].depth, page}).second;
+                require(inserted,
+                        "Resident page is already in the eviction set");
+            }
+            if (was_unrequested && offsets[page] != INVALID &&
+                !scene.pages[page].pinned)
+                requested_resident_pages.push_back(page);
         }
+    }
 
-        std::sort(pending.begin(), pending.end(),
+    void start_decode_job()
+    {
+        if (decode_future.valid() || pending_page_requests.empty()) return;
+
+        std::sort(pending_page_requests.begin(), pending_page_requests.end(),
             [&](uint a, uint b) {
                 if (priority[a] != priority[b])
                     return priority[a] > priority[b];
-
-                return scene.pages[a].depth >
-                       scene.pages[b].depth;
-            }
-        );
-
-        std::sort(victims.begin(), victims.end(),
-            [&](uint a, uint b) {
-                return priority[a] < priority[b];
-            }
-        );
-
-        size_t victim = 0;
-        size_t bytes = 0;
+                return scene.pages[a].depth > scene.pages[b].depth;
+            });
 
         constexpr size_t budget = 4u * 1024u * 1024u;
-
-        std::vector<std::vector<uint4>> staging;
-
-        bool changed = false;
-
-        for (uint page : pending)
-        {
-            uint count = scene.pages[page].count;
-
-            size_t size =
-                size_t(count) * WORDS_PER_CLUSTER * sizeof(uint4);
-
-            if (count > capacity || (bytes && bytes + size > budget))
+        size_t bytes = 0u;
+        std::vector<uint2> decode_requests;
+        std::vector<uint> deferred_requests;
+        decode_requests.reserve(pending_page_requests.size());
+        deferred_requests.reserve(pending_page_requests.size());
+        for (uint page : pending_page_requests) {
+            if (offsets[page] != INVALID || priority[page] == 0u) {
+                priority[page] = 0u;
                 continue;
+            }
+            const uint count = scene.pages[page].count;
+            const size_t size = size_t(count) * WORDS_PER_CLUSTER *
+                                sizeof(uint4);
+            if (count > capacity) {
+                priority[page] = 0u;
+                continue;
+            }
+            if (bytes != 0u && bytes + size > budget) {
+                deferred_requests.push_back(page);
+                continue;
+            }
+            decode_requests.push_back(u2(page, priority[page]));
+            priority[page] = 0u;
+            bytes += size;
+        }
+        pending_page_requests.swap(deferred_requests);
+        if (decode_requests.empty()) return;
 
+        const Scene *source = &scene;
+        decode_future = std::async(std::launch::async,
+            [source, requests = std::move(decode_requests)]() mutable {
+                DecodedBatch batch;
+                batch.pages.reserve(requests.size());
+                for (uint2 request : requests) {
+                    const auto &page = source->pages[request.x];
+                    DecodedPage decoded{
+                        request.x, request.y,
+                        std::vector<uint4>(
+                            size_t(page.count) * WORDS_PER_CLUSTER)};
+                    if (nanite_meshopt_decodeVertexBuffer(
+                            decoded.words.data(), decoded.words.size(),
+                            sizeof(uint4), page.compressed.data(),
+                            page.compressed.size()) != 0)
+                        throw std::runtime_error("Page decode failed");
+                    batch.pages.push_back(std::move(decoded));
+                }
+                return batch;
+            });
+    }
+
+    void upload_decoded_pages(lcompute::CommandList &commands)
+    {
+        if (!decode_future.valid() ||
+            decode_future.wait_for(std::chrono::seconds(0)) !=
+                std::future_status::ready)
+            return;
+
+        DecodedBatch batch = decode_future.get();
+        commands.reserve(commands.commands().size() + batch.pages.size() +
+                             table_updates.size() + batch.pages.size(),
+                         commands.callbacks().size());
+        for (auto &decoded : batch.pages) {
+            const uint page = decoded.page;
+            if (offsets[page] != INVALID) continue;
+            const uint count = scene.pages[page].count;
             uint slot = allocate(count);
-
-            while (slot == INVALID &&
-                   victim < victims.size() &&
-                   priority[victims[victim]] < priority[page])
-            {
-                release(victims[victim++]);
-
-                changed = true;
+            while (slot == INVALID && !evictable_pages.empty() &&
+                   evictable_pages.begin()->priority < decoded.priority) {
+                release(evictable_pages.begin()->page);
                 slot = allocate(count);
             }
-
-            if (slot == INVALID)
-                continue;
-
-            upload_page(page, slot, staging);
-
-            changed = true;
-            bytes += size;
-
-            if (bytes >= budget)
-                break;
+            if (slot != INVALID)
+                queue_page_upload(
+                    page, slot, std::move(decoded.words), commands);
         }
 
-        if (changed)
-            stream << table.copy_from(offsets.data())
-                         << lcompute::synchronize();
+        for (const auto &update : table_updates)
+            commands << table.view(update.page, 1u)
+                .copy_from(&update.slot);
+        if (!table_updates.empty()) ++revision;
     }
+
+    // The request copy is ordered on the render stream and polled on the next
+    // service call. This keeps normal page servicing from synchronizing the
+    // GPU just to read back the per-page priority array.
+    bool service_async(
+        const lcompute::Buffer<uint> *debug_counts = nullptr,
+        const lcompute::Buffer<uint> *group_debug_counts = nullptr,
+#if NANITE_DEBUG_TIMING
+        PageServiceCpuTimings *cpu_timings = nullptr,
+#endif
+        uint64_t frame = 0u)
+    {
+        lcompute::CommandList service_commands;
+        bool readback_ready = false;
+        if (request_readback_pending)
+        {
+            const auto event_poll_begin =
+#if NANITE_DEBUG_TIMING
+                debug_clock::now();
+#else
+                std::chrono::steady_clock::time_point{};
+#endif
+            const bool completed = request_readback_event.is_completed(
+                request_readback_fence);
+#if NANITE_DEBUG_TIMING
+            if (cpu_timings)
+                cpu_timings->event_poll_ms =
+                    debug_elapsed_ms(event_poll_begin);
+#endif
+            if (!completed)
+                return false;
+            request_readback_pending = false;
+            debug_count_readback_frame = request_readback_frame;
+            // This fence follows both the page uploads and their table
+            // updates, so their host staging can now be reused safely.
+            upload_staging.clear();
+            table_updates.clear();
+#if NANITE_DEBUG_TIMING
+            const auto upload_begin = debug_clock::now();
+#endif
+            upload_decoded_pages(service_commands);
+#if NANITE_DEBUG_TIMING
+            if (cpu_timings)
+                cpu_timings->upload_ms = debug_elapsed_ms(upload_begin);
+            const auto request_begin = debug_clock::now();
+#endif
+            enqueue_requests(
+                request_readback.data(),
+                std::min(request_count_readback, request_queue_capacity));
+#if NANITE_DEBUG_TIMING
+            if (cpu_timings)
+                cpu_timings->request_ms = debug_elapsed_ms(request_begin);
+            const auto decode_begin = debug_clock::now();
+#endif
+            start_decode_job();
+#if NANITE_DEBUG_TIMING
+            if (cpu_timings)
+                cpu_timings->decode_ms = debug_elapsed_ms(decode_begin);
+#endif
+            readback_ready = true;
+        }
+
+#if NANITE_DEBUG_TIMING
+        const auto submit_begin = debug_clock::now();
+#endif
+        auto signal = request_readback_event.signal();
+        auto fence = signal.fence;
+        service_commands
+            << compact_requests.view(0u, request_queue_capacity)
+                   .copy_to(request_readback.data())
+            << request_queue_count.copy_to(&request_count_readback)
+            << request_queue_overflow.copy_to(&request_overflow_readback);
+        if (debug_counts)
+            service_commands << debug_counts->copy_to(
+                debug_count_readback.data());
+        if (group_debug_counts)
+            service_commands << group_debug_counts->copy_to(
+                group_debug_count_readback.data());
+        stream << std::move(service_commands.commit()) << std::move(signal);
+#if NANITE_DEBUG_TIMING
+        if (cpu_timings)
+            cpu_timings->submit_ms = debug_elapsed_ms(submit_begin);
+#endif
+        request_readback_fence = fence;
+        request_readback_frame = frame;
+        request_readback_pending = true;
+        return readback_ready;
+    }
+
 };
 
 // Shared per-pixel visibility data
@@ -12558,6 +13332,7 @@ struct Visibility {
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
     lcompute::Buffer<uint> counts;
+    lcompute::Buffer<uint> debug_counts;
 
     lcompute::Buffer<uint4> clusters;
     lcompute::Buffer<uint4> cluster_info;
@@ -12569,10 +13344,11 @@ struct Visibility {
 
     Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream,
                uint pixels, uint shared_capacity = 0u,
-               uint shared_instance_capacity = 0u) :
+               uint shared_transform_count = 0u) :
         depth(gpu.create_buffer<uint>(pixels)),
         id(gpu.create_buffer<uint>(pixels)),
         counts(gpu.create_buffer<uint>(4u)),
+        debug_counts(gpu.create_buffer<uint>(38u)),
         clusters(gpu.create_buffer<uint4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.clusters.size()))),
         cluster_info(gpu.create_buffer<uint4>(std::max<size_t>(1u,
@@ -12580,10 +13356,10 @@ struct Visibility {
         cluster_bounds(gpu.create_buffer<float4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.cluster_bounds.size()))),
         transforms(gpu.create_buffer<float4>(std::max<size_t>(3u,
-            size_t(shared_capacity ? shared_instance_capacity :
-                   s.transforms.size() / 3u) * 3u))),
+            shared_capacity ? size_t(shared_transform_count) * 3u :
+                              s.transforms.size()))),
         colors(gpu.create_buffer<float4>(std::max<size_t>(1u,
-            shared_capacity ? shared_instance_capacity : s.colors.size()))),
+            shared_capacity ? shared_transform_count : s.colors.size()))),
         capacity(shared_capacity ? shared_capacity :
             narrow(std::max<size_t>(1u, s.clusters.size())))
     {
@@ -12638,10 +13414,34 @@ static lcompute::Bool in_frustum(
         (abs(p.y) <= p.z*up.w + r*sqrt(1.f + up.w*up.w));
 }
 
-static bool sphere_in_frustum_cpu(
-    const nanite_camera &camera, float4 sphere,
-    uint width, uint height, float streaming_radius)
+struct CpuFrustum {
+    const nanite_camera *camera;
+    float tan_x;
+    float tan_y;
+    float radius_x;
+    float radius_y;
+    float streaming_radius;
+};
+
+static CpuFrustum make_cpu_frustum(
+    const nanite_camera &camera, uint width, uint height,
+    float streaming_radius)
 {
+    const float tan_x = camera.tan_half_fov_y *
+                        float(width) / float(height);
+    const float tan_y = camera.tan_half_fov_y;
+    return {
+        &camera,
+        tan_x,
+        tan_y,
+        std::sqrt(1.f + tan_x * tan_x),
+        std::sqrt(1.f + tan_y * tan_y),
+        streaming_radius};
+}
+
+static bool sphere_in_frustum_cpu(const CpuFrustum &frustum, float4 sphere)
+{
+    const auto &camera = *frustum.camera;
     const float dx = sphere.x - camera.position[0];
     const float dy = sphere.y - camera.position[1];
     const float dz = sphere.z - camera.position[2];
@@ -12652,17 +13452,29 @@ static bool sphere_in_frustum_cpu(
     const float z = dx * camera.forward[0] + dy * camera.forward[1] +
                     dz * camera.forward[2];
     const float radius = sphere.w;
-    const float tan_x = camera.tan_half_fov_y *
-                        float(width) / float(height);
-    const float tan_y = camera.tan_half_fov_y;
     if (z + radius < camera.near_plane ||
-        std::abs(x) > z * tan_x + radius * std::sqrt(1.f + tan_x * tan_x) ||
-        std::abs(y) > z * tan_y + radius * std::sqrt(1.f + tan_y * tan_y))
+        std::abs(x) > z * frustum.tan_x + radius * frustum.radius_x ||
+        std::abs(y) > z * frustum.tan_y + radius * frustum.radius_y)
         return false;
-    if (streaming_radius > 0.f &&
-        std::sqrt(dx * dx + dy * dy + dz * dz) > streaming_radius + radius)
-        return false;
+    if (frustum.streaming_radius > 0.f) {
+        const float reach = frustum.streaming_radius + radius;
+        if (dx * dx + dy * dy + dz * dz > reach * reach)
+            return false;
+    }
     return true;
+}
+
+static float projected_error_cpu(
+    float4 sphere, float error, const nanite_camera &camera, uint height)
+{
+    const float dx = sphere.x - camera.position[0];
+    const float dy = sphere.y - camera.position[1];
+    const float dz = sphere.z - camera.position[2];
+    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float denominator = std::max(
+        distance - sphere.w, camera.near_plane);
+    return std::min(error / denominator, 1.e30f) *
+           (float(height) * .5f / camera.tan_half_fov_y);
 }
 
 static lcompute::Float projected_error(
@@ -12737,11 +13549,13 @@ struct RasterCameraConstants {
 };
 
 static std::shared_ptr<lcompute::NativeRasterShader>
-create_hardware_raster_shader(lcompute::Device &gpu)
+create_hardware_raster_shader(
+    lcompute::Device &gpu, bool indirect_base_instance)
 {
     using namespace lcompute;
-    constexpr char vertex_source[] = R"(
-#version 450
+    std::string vertex_source = "#version 450\n#define NANITE_INDIRECT_BASE_INSTANCE ";
+    vertex_source += indirect_base_instance ? "1\n" : "0\n";
+    vertex_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
     vec4 forward;
@@ -12751,41 +13565,38 @@ layout(push_constant) uniform Camera {
     uint height;
     uvec2 padding;
 } camera;
-layout(set = 0, binding = 0, std430) readonly buffer ClusterList { uint values[]; } cluster_list;
-layout(set = 0, binding = 1, std430) readonly buffer Clusters { uvec4 values[]; } clusters;
-layout(set = 0, binding = 2, std430) readonly buffer ClusterInfo { uvec4 values[]; } cluster_info;
-layout(set = 0, binding = 3, std430) readonly buffer PageTable { uint values[]; } page_table;
+layout(set = 0, binding = 0, std430) readonly buffer RasterClusters { uvec4 values[]; } raster_clusters;
 layout(set = 0, binding = 4, std430) readonly buffer PagePool { uvec4 values[]; } page_pool;
 layout(set = 0, binding = 5, std430) readonly buffer Transforms { vec4 values[]; } transforms;
+#if !NANITE_INDIRECT_BASE_INSTANCE
+layout(set = 0, binding = 8, std430) readonly buffer BucketOffsets { uint values[]; } bucket_offsets;
+#endif
 layout(location = 0) flat out uint visibility_id;
 layout(location = 1) out float camera_z;
 
 void main() {
     uint triangle = uint(gl_VertexIndex) / 3u;
     uint corner = uint(gl_VertexIndex) % 3u;
-    uint cluster_id = cluster_list.values[uint(gl_InstanceIndex)];
-    uvec4 cluster = clusters.values[cluster_id];
-    uvec4 info = cluster_info.values[cluster_id];
-    if (triangle >= info.x) {
+#if NANITE_INDIRECT_BASE_INSTANCE
+    uint raster_index = uint(gl_InstanceIndex);
+#else
+    uint raster_index = bucket_offsets.values[camera.padding.x] + uint(gl_InstanceIndex);
+#endif
+    uvec4 raster_cluster = raster_clusters.values[
+        raster_index];
+    if (raster_cluster.x == 0xffffffffu || triangle >= raster_cluster.z) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         camera_z = 0.0;
         visibility_id = 0xffffffffu;
         return;
     }
-    uint page_slot = page_table.values[cluster.x];
-    if (page_slot == 0xffffffffu) {
-        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
-        camera_z = 0.0;
-        visibility_id = 0xffffffffu;
-        return;
-    }
-    uint base = (page_slot + cluster.y) * 256u;
-    uint packed = page_pool.values[base + triangle].w;
+    uint packed = page_pool.values[raster_cluster.x + triangle].w;
     uint vertex_index = (packed >> (corner * 8u)) & 255u;
-    vec3 local_position = uintBitsToFloat(page_pool.values[base + vertex_index].xyz);
-    vec4 r0 = transforms.values[info.y * 3u + 0u];
-    vec4 r1 = transforms.values[info.y * 3u + 1u];
-    vec4 r2 = transforms.values[info.y * 3u + 2u];
+    vec3 local_position = uintBitsToFloat(
+        page_pool.values[raster_cluster.x + vertex_index].xyz);
+    vec4 r0 = transforms.values[raster_cluster.y * 3u + 0u];
+    vec4 r1 = transforms.values[raster_cluster.y * 3u + 1u];
+    vec4 r2 = transforms.values[raster_cluster.y * 3u + 2u];
     vec3 world_position = vec3(
         dot(r0.xyz, local_position) + r0.w,
         dot(r1.xyz, local_position) + r1.w,
@@ -12797,7 +13608,7 @@ void main() {
         dot(delta, camera.forward.xyz));
     float z = view_position.z;
     camera_z = z;
-    visibility_id = cluster_id * 128u + triangle;
+    visibility_id = raster_cluster.w + triangle;
     gl_Position = vec4(
         view_position.x / camera.right.w,
         -view_position.y / camera.up.w,
@@ -12816,17 +13627,13 @@ layout(push_constant) uniform Camera {
     uint height;
     uvec2 padding;
 } camera;
-layout(set = 0, binding = 6, std430) buffer OutputDepth { uint values[]; } output_depth;
-layout(set = 0, binding = 7, std430) buffer OutputId { uint values[]; } output_id;
 layout(location = 0) flat in uint visibility_id;
 layout(location = 1) in float camera_z;
+layout(location = 0) out uvec2 output_visibility;
 layout(early_fragment_tests) in;
 
 void main() {
-    uvec2 pixel_xy = uvec2(gl_FragCoord.xy);
-    uint pixel = pixel_xy.y * camera.width + pixel_xy.x;
-    output_depth.values[pixel] = floatBitsToUint(camera_z);
-    output_id.values[pixel] = visibility_id;
+    output_visibility = uvec2(visibility_id, floatBitsToUint(camera_z));
 }
 )";
 
@@ -12971,6 +13778,9 @@ void main() {
 
 struct SharedGpuData {
     std::vector<uint4> mesh_info;
+    std::vector<float4> mesh_colors;
+    std::vector<uint2> mesh_root_group_ranges;
+    std::vector<uint> mesh_root_groups;
 #if NANITE_DEBUG_TIMING
     std::vector<uint4> instances;
 #endif
@@ -12978,27 +13788,33 @@ struct SharedGpuData {
     std::vector<float4> group_bounds;
     std::vector<float> group_errors;
     std::vector<uint> parents;
+    std::vector<uint> group_children;
+    std::vector<uint2> group_children_ranges;
+    std::vector<uint2> group_cluster_ranges;
     std::vector<uint4> clusters;
     std::vector<uint4> cluster_info;
     std::vector<float4> cluster_bounds;
     std::vector<float4> cluster_cones;
+    std::vector<float4> assembly_part_transforms;
+    std::vector<float4> assembly_part_bounds;
+    std::vector<uint4> assembly_part_info;
+    std::vector<uint4> assembly_info;
+    std::vector<uint2> assembly_group_state_counts;
+    std::vector<uint> assembly_proxy_only;
+    std::vector<float4> assembly_bounds;
+    std::vector<float> assembly_proxy_source_errors;
 #if NANITE_DEBUG_TIMING
     std::vector<float4> transforms;
 #endif
     std::vector<float4> chunk_bounds;
-    std::vector<uint> chunk_active_bases;
     std::vector<SpatialChunkRef> spatial_chunk_index;
     float spatial_chunk_size{};
-    std::vector<uint> group_order;
-    std::vector<uint2> mesh_group_ranges;
-    uint active_count{};
     uint instance_count{};
     uint chunk_count{};
     uint max_levels{};
-    std::vector<uint> max_groups_per_depth;
-    uint max_clusters_per_mesh{};
 };
 
+static void require(bool condition, const char *message);
 static void unpack_transform(const ChunkInstance &instance, float m[16]);
 
 static SharedGpuData build_shared_gpu_data(const Scene &scene)
@@ -13041,33 +13857,122 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
                 cluster.bounds.center[2], cluster.bounds.radius));
             data.cluster_cones.push_back(cluster.cone);
         }
+
+        std::vector<uint> cluster_counts(asset.groups.size(), 0u);
+        for (const auto &cluster : asset.clusters) {
+            require(cluster.page < cluster_counts.size(),
+                    "Cluster references an invalid shared group");
+            ++cluster_counts[cluster.page];
+        }
+        uint cluster_offset = cluster_base;
+        for (uint local = 0u; local < asset.groups.size(); ++local) {
+            data.group_cluster_ranges.push_back(
+                u2(cluster_offset, cluster_counts[local]));
+            cluster_offset += cluster_counts[local];
+        }
+        require(cluster_offset == data.clusters.size(),
+                "Shared cluster groups are not contiguous");
+
+        std::vector<std::vector<uint>> local_children(asset.groups.size());
+        for (uint child = 0u; child < asset.parents.size(); ++child)
+            for (uint parent : asset.parents[child])
+                local_children[parent].push_back(child);
+        for (uint parent = 0u; parent < local_children.size(); ++parent) {
+            uint begin = narrow(data.group_children.size());
+            for (uint child : local_children[parent])
+                data.group_children.push_back(group_base + child);
+            data.group_children_ranges.push_back(u2(
+                begin, narrow(data.group_children.size()) - begin));
+        }
+
         data.mesh_info.push_back(u4(
             group_base, narrow(asset.groups.size()),
             cluster_base, narrow(asset.clusters.size())));
+        data.mesh_colors.push_back(asset.color);
 
-        data.max_clusters_per_mesh = std::max(
-            data.max_clusters_per_mesh, narrow(asset.clusters.size()));
     }
 
+    for (const auto &assembly : scene.assemblies) {
+        auto append_parts = [&](const std::vector<AssemblyPart> &parts) {
+            const uint part_begin = narrow(data.assembly_part_info.size());
+            uint group_offset = 0u;
+            for (const auto &part : parts) {
+                require(part.gpu_index ==
+                            data.assembly_part_transforms.size() / 3u,
+                        "Shared assembly part IDs are not dense");
+                data.assembly_part_info.push_back(u4(
+                    part.mesh, part.cone_valid, group_offset, 0u));
+                const uint part_group_count = narrow(
+                    scene.assets[part.mesh].groups.size());
+                require(part_group_count <=
+                            std::numeric_limits<uint>::max() - group_offset,
+                        "Assembly hierarchy state count overflow");
+                group_offset += part_group_count;
+                for (uint row = 0u; row < 3u; ++row)
+                    data.assembly_part_transforms.push_back(f4(
+                        part.transform[row * 4u + 0u],
+                        part.transform[row * 4u + 1u],
+                        part.transform[row * 4u + 2u],
+                        part.transform[row * 4u + 3u]));
+                data.assembly_part_bounds.push_back(f4(
+                    part.bounds_center.x, part.bounds_center.y,
+                    part.bounds_center.z,
+                    std::sqrt(part.bounds_extent.x * part.bounds_extent.x +
+                              part.bounds_extent.y * part.bounds_extent.y +
+                              part.bounds_extent.z * part.bounds_extent.z)));
+            }
+            return std::pair{part_begin, group_offset};
+        };
+        const auto [part_begin, group_offset] = append_parts(assembly.parts);
+        const auto [proxy_begin, proxy_group_offset] =
+            append_parts(assembly.proxy_parts);
+        require(group_offset == assembly.group_state_count,
+                "Assembly hierarchy state count is inconsistent");
+        require(proxy_group_offset == assembly.proxy_group_state_count,
+                "Assembly proxy state count is inconsistent");
+        data.assembly_info.push_back(u4(
+            part_begin, narrow(assembly.parts.size()),
+            proxy_begin, narrow(assembly.proxy_parts.size())));
+        data.assembly_group_state_counts.push_back(u2(
+            assembly.group_state_count, assembly.proxy_group_state_count));
+        data.assembly_proxy_only.push_back(uint(assembly.proxy_only));
+        data.assembly_bounds.push_back(f4(
+            assembly.bounds_center.x, assembly.bounds_center.y,
+            assembly.bounds_center.z,
+            std::sqrt(assembly.bounds_extent.x * assembly.bounds_extent.x +
+                      assembly.bounds_extent.y * assembly.bounds_extent.y +
+                      assembly.bounds_extent.z * assembly.bounds_extent.z)));
+        data.assembly_proxy_source_errors.push_back(
+            assembly.proxy_source_error);
+    }
+    require(data.assembly_part_transforms.size() / 3u ==
+                scene.shared_assembly_part_count,
+            "Shared assembly part table has an inconsistent size");
+
     data.max_levels = max_levels;
+    data.mesh_root_group_ranges.resize(
+        scene.assets.size() * size_t(max_levels), u2(0u, 0u));
+    for (uint mesh = 0u; mesh < scene.assets.size(); ++mesh) {
+        const auto &asset = scene.assets[mesh];
+        for (uint depth = 0u;
+             depth < std::min<uint>(max_levels,
+                                    narrow(asset.root_group_levels.size()));
+             ++depth) {
+            const uint begin = narrow(data.mesh_root_groups.size());
+            for (uint local_group : asset.root_group_levels[depth])
+                data.mesh_root_groups.push_back(local_group);
+            data.mesh_root_group_ranges[size_t(mesh) * max_levels + depth] =
+                u2(begin, narrow(data.mesh_root_groups.size()) - begin);
+        }
+    }
     data.spatial_chunk_size = scene.spatial_chunk_size;
     data.spatial_chunk_index.reserve(scene.spatial_chunks.size());
     for (const auto &[cell, id] : scene.spatial_chunks)
         data.spatial_chunk_index.push_back({cell, id});
-    data.max_groups_per_depth.resize(max_levels, 0u);
-    for (const auto &asset : scene.assets) {
-        for (uint depth = 0u; depth < max_levels; ++depth) {
-            uint begin = narrow(data.group_order.size());
-            if (depth < asset.group_levels.size()) {
-                for (uint local_group : asset.group_levels[depth])
-                    data.group_order.push_back(local_group);
-            }
-            uint count = narrow(data.group_order.size()) - begin;
-            data.mesh_group_ranges.push_back(u2(begin, count));
-            data.max_groups_per_depth[depth] = std::max(
-                data.max_groups_per_depth[depth], count);
-        }
-    }
+    require(scene.shared_instance_count <=
+                std::numeric_limits<size_t>::max() / 3u,
+            "Shared transform table size overflow");
+    data.instance_count = narrow(scene.shared_instance_count);
 
     for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
         const auto &chunk = scene.chunks[chunk_id];
@@ -13083,35 +13988,26 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
         ++data.chunk_count;
     }
 
-    data.chunk_active_bases.reserve(scene.chunks.size());
-    for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
-        const auto &chunk = scene.chunks[chunk_id];
-        data.chunk_active_bases.push_back(data.active_count);
-        for (const auto &instance : chunk.instances) {
-            const auto &asset = scene.assets[instance.mesh];
-            uint active_base = data.active_count;
-            if (asset.groups.size() > INVALID - data.active_count)
-                throw std::runtime_error("Shared active-group count overflow");
-            data.active_count += narrow(asset.groups.size());
-
 #if NANITE_DEBUG_TIMING
-            float transform[16];
-            unpack_transform(instance, transform);
-            data.instances.push_back(u4(
-                instance.mesh, active_base,
-                uint(transform_supports_cone_culling(transform)), chunk_id));
-            for (uint row = 0u; row < 3u; ++row)
-                data.transforms.push_back(f4(
-                    transform[row], transform[row + 4u],
-                    transform[row + 8u], transform[row + 12u]));
-#endif
-            ++data.instance_count;
+    if (indexed_benchmark_requested()) {
+        for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
+            const auto &chunk = scene.chunks[chunk_id];
+            for (const auto &instance : chunk.instances) {
+                float transform[16];
+                unpack_transform(instance, transform);
+                data.instances.push_back(u4(
+                    instance.mesh, 0u,
+                    uint(transform_supports_cone_culling(transform)), chunk_id));
+                for (uint row = 0u; row < 3u; ++row)
+                    data.transforms.push_back(f4(
+                        transform[row], transform[row + 4u],
+                        transform[row + 8u], transform[row + 12u]));
+            }
         }
     }
+#endif
     return data;
 }
-
-static void require(bool condition, const char *message);
 
 static void unpack_transform(const ChunkInstance &instance, float m[16])
 {
@@ -13128,8 +14024,375 @@ static void unpack_transform(const ChunkInstance &instance, float m[16])
 static bool has_shared_instances(const Scene &scene)
 {
     for (const auto &chunk : scene.chunks)
-        if (!chunk.instances.empty()) return true;
+        if (!chunk.instances.empty() || !chunk.assemblies.empty()) return true;
     return false;
+}
+
+static bool inverse_transpose_normal_matrix(
+    const std::array<float, 12> &m, float result[9]) noexcept {
+    const float a = m[0], b = m[1], c = m[2];
+    const float d = m[4], e = m[5], f = m[6];
+    const float g = m[8], h = m[9], i = m[10];
+    const float c00 = e * i - f * h;
+    const float c01 = f * g - d * i;
+    const float c02 = d * h - e * g;
+    const float c10 = c * h - b * i;
+    const float c11 = a * i - c * g;
+    const float c12 = b * g - a * h;
+    const float c20 = b * f - c * e;
+    const float c21 = c * d - a * f;
+    const float c22 = a * e - b * d;
+    const float determinant = a * c00 + b * c01 + c * c02;
+    if (!std::isfinite(determinant) || std::abs(determinant) < 1.e-20f)
+        return false;
+    const float orientation = std::copysign(1.f, determinant) / determinant;
+    const float values[9] = {
+        c00, c01, c02,
+        c10, c11, c12,
+        c20, c21, c22};
+    for (uint j = 0u; j < 9u; ++j) {
+        result[j] = values[j] * orientation;
+        if (!std::isfinite(result[j])) return false;
+    }
+    return true;
+}
+
+static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
+    if (assembly.parts.empty()) return;
+
+    assembly.root_work_count = 0u;
+    assembly.proxy_root_work_count = 0u;
+    for (const auto &part : assembly.parts) {
+        const uint64_t part_root_work =
+            asset_root_work_count(scene.assets[part.mesh]);
+        require(part_root_work <= std::numeric_limits<uint64_t>::max() -
+                    assembly.root_work_count,
+                "Assembly root work count overflow");
+        assembly.root_work_count += part_root_work;
+    }
+
+    struct ProxyMeshInput {
+        uint material{};
+        float color[4]{};
+        bool has_normals{};
+        bool has_uvs{};
+        float source_error{};
+        std::vector<float> positions;
+        std::vector<float> normals;
+        std::vector<float> uvs;
+        std::vector<uint> indices;
+    };
+    using ProxyKey = std::array<uint, 7>;
+    std::map<ProxyKey, ProxyMeshInput> inputs;
+    float source_error = 0.f;
+
+    for (const auto &part : assembly.parts) {
+        const auto &asset = scene.assets[part.mesh];
+        if (asset.root_indices.empty() ||
+            asset.root_positions.empty() ||
+            asset.root_positions.size() % 3u != 0u)
+            return;
+
+        float part_matrix[16];
+        row_transform_to_column_major(part.transform, part_matrix);
+        const float part_source_error =
+            asset.root_error * transform_scale(part_matrix);
+        source_error = std::max(source_error, part_source_error);
+
+        float normal_matrix[9]{};
+        const size_t root_vertex_count = asset.root_positions.size() / 3u;
+        const bool has_normals = asset.root_has_normals &&
+            asset.root_normals.size() == root_vertex_count * 3u &&
+            inverse_transpose_normal_matrix(part.transform, normal_matrix);
+        const bool has_uvs = asset.root_has_uvs &&
+            asset.root_uvs.size() == root_vertex_count * 2u;
+        ProxyKey key{
+            asset.material,
+            bits(asset.color.x), bits(asset.color.y),
+            bits(asset.color.z), bits(asset.color.w),
+            uint(has_normals), uint(has_uvs)};
+        auto [it, inserted] = inputs.try_emplace(key);
+        auto &input = it->second;
+        if (inserted) {
+            input.material = asset.material;
+            input.color[0] = asset.color.x;
+            input.color[1] = asset.color.y;
+            input.color[2] = asset.color.z;
+            input.color[3] = asset.color.w;
+            input.has_normals = has_normals;
+            input.has_uvs = has_uvs;
+        }
+        input.source_error = std::max(input.source_error, part_source_error);
+
+        std::vector<uint> part_vertex_remap(root_vertex_count, INVALID);
+        for (uint source_index : asset.root_indices) {
+            require(source_index < asset.root_positions.size() / 3u,
+                    "Assembly proxy root index is out of range");
+            uint &proxy_vertex = part_vertex_remap[source_index];
+            if (proxy_vertex == INVALID) {
+                proxy_vertex = narrow(input.positions.size() / 3u);
+                const size_t source = size_t(source_index) * 3u;
+                const float x = asset.root_positions[source + 0u];
+                const float y = asset.root_positions[source + 1u];
+                const float z = asset.root_positions[source + 2u];
+                input.positions.push_back(
+                    part.transform[0] * x + part.transform[1] * y +
+                    part.transform[2] * z + part.transform[3]);
+                input.positions.push_back(
+                    part.transform[4] * x + part.transform[5] * y +
+                    part.transform[6] * z + part.transform[7]);
+                input.positions.push_back(
+                    part.transform[8] * x + part.transform[9] * y +
+                    part.transform[10] * z + part.transform[11]);
+
+                if (has_normals) {
+                    const float nx = asset.root_normals[source + 0u];
+                    const float ny = asset.root_normals[source + 1u];
+                    const float nz = asset.root_normals[source + 2u];
+                    float tx = normal_matrix[0] * nx +
+                               normal_matrix[1] * ny +
+                               normal_matrix[2] * nz;
+                    float ty = normal_matrix[3] * nx +
+                               normal_matrix[4] * ny +
+                               normal_matrix[5] * nz;
+                    float tz = normal_matrix[6] * nx +
+                               normal_matrix[7] * ny +
+                               normal_matrix[8] * nz;
+                    const float length = std::sqrt(tx * tx + ty * ty + tz * tz);
+                    if (length > 1.e-20f) {
+                        tx /= length;
+                        ty /= length;
+                        tz /= length;
+                    }
+                    input.normals.push_back(tx);
+                    input.normals.push_back(ty);
+                    input.normals.push_back(tz);
+                }
+                if (has_uvs) {
+                    const size_t uv = size_t(source_index) * 2u;
+                    input.uvs.push_back(asset.root_uvs[uv + 0u]);
+                    input.uvs.push_back(asset.root_uvs[uv + 1u]);
+                }
+            }
+            input.indices.push_back(proxy_vertex);
+        }
+    }
+
+    if (inputs.empty()) return;
+    for (auto &[key, input] : inputs) {
+        (void)key;
+        if (input.indices.empty()) continue;
+
+        const size_t source_triangle_count = input.indices.size() / 3u;
+        const float simplification_error_scale =
+            nanite_meshopt_simplifyScale(
+                input.positions.data(), input.positions.size() / 3u,
+                3u * sizeof(float));
+        require(std::isfinite(simplification_error_scale) &&
+                    simplification_error_scale >= 0.f,
+                "Assembly proxy simplification scale is invalid");
+        std::vector<uint> simplified_indices(input.indices.size());
+        float simplification_error_relative = 0.f;
+        size_t simplified_index_count = 0u;
+        // Prefer a lower-error aggregate at medium distances. The runtime still
+        // checks its measured simplification error against the requested pixel
+        // threshold, so this retains detail whenever the proxy is not valid for
+        // the current projected size.
+        for (size_t divisor : {2u, 4u, 8u}) {
+            const size_t target_triangle_count = std::max<size_t>(
+                1u, source_triangle_count / divisor);
+            float candidate_error = 0.f;
+            const size_t candidate_index_count =
+                nanite_meshopt_simplifySloppy(
+                    simplified_indices.data(), input.indices.data(),
+                    input.indices.size(), input.positions.data(),
+                    input.positions.size() / 3u, 3u * sizeof(float),
+                    target_triangle_count * 3u, FLT_MAX,
+                    &candidate_error);
+            if (candidate_index_count >= 3u &&
+                candidate_index_count < input.indices.size() &&
+                candidate_index_count % 3u == 0u &&
+                std::isfinite(candidate_error)) {
+                simplified_index_count = candidate_index_count;
+                simplification_error_relative = candidate_error;
+                break;
+            }
+        }
+        if (simplified_index_count == 0u)
+            continue;
+        simplified_indices.resize(simplified_index_count);
+        const float simplification_error_world =
+            simplification_error_relative * simplification_error_scale;
+        require(std::isfinite(simplification_error_world) &&
+                    simplification_error_world >= 0.f,
+                "Assembly proxy simplification error is invalid");
+
+        nanite_mesh mesh{};
+        mesh.vertex_count = input.positions.size() / 3u;
+        mesh.positions = input.positions.data();
+        mesh.normals = input.has_normals ? input.normals.data() : nullptr;
+        mesh.uvs = input.has_uvs ? input.uvs.data() : nullptr;
+        mesh.index_count = simplified_indices.size();
+        mesh.indices = simplified_indices.data();
+        mesh.material_id = input.material;
+        std::copy_n(input.color, 4u, mesh.base_color);
+
+        Asset proxy = cluster(mesh, scene, false);
+        assembly.proxy_source_error = std::max(
+            assembly.proxy_source_error, input.source_error +
+                simplification_error_world + proxy.root_error);
+        const uint mesh_id = narrow(scene.assets.size());
+        scene.assets.push_back(std::move(proxy));
+        scene.shared_mesh_usage.push_back(1u);
+
+        AssemblyPart proxy_part{};
+        proxy_part.mesh = mesh_id;
+        proxy_part.gpu_index = narrow(scene.shared_assembly_part_count++);
+        proxy_part.cone_valid = 1u;
+        proxy_part.transform = {
+            1.f, 0.f, 0.f, 0.f,
+            0.f, 1.f, 0.f, 0.f,
+            0.f, 0.f, 1.f, 0.f};
+        const auto &proxy_asset = scene.assets.back();
+        proxy_part.bounds_center = proxy_asset.bounds_center;
+        proxy_part.bounds_extent = proxy_asset.bounds_extent;
+        const uint group_count = narrow(proxy_asset.groups.size());
+        require(group_count <= std::numeric_limits<uint>::max() -
+                                   assembly.proxy_group_state_count,
+                "Assembly proxy hierarchy state count overflow");
+        assembly.proxy_group_state_count += group_count;
+        assembly.proxy_parts.push_back(proxy_part);
+    }
+    for (const auto &part : assembly.proxy_parts) {
+        const uint64_t part_root_work =
+            asset_root_work_count(scene.assets[part.mesh]);
+        require(part_root_work <=
+                    std::numeric_limits<uint64_t>::max() -
+                        assembly.proxy_root_work_count,
+                "Assembly proxy root work count overflow");
+        assembly.proxy_root_work_count += part_root_work;
+    }
+    assembly.proxy_source_error = std::max(
+        assembly.proxy_source_error, source_error);
+}
+
+static void build_spatial_chunk_proxies(Scene &scene) {
+    constexpr size_t minimum_placements = 64u;
+    for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
+        auto &chunk = scene.chunks[chunk_id];
+        const size_t placement_count =
+            chunk.instances.size() + chunk.assemblies.size();
+        if (placement_count < minimum_placements || !chunk.has_bounds)
+            continue;
+
+        size_t part_count = chunk.instances.size();
+        float represented_assembly_error = 0.f;
+        for (const auto &instance : chunk.assemblies) {
+            const auto &assembly = scene.assemblies[instance.assembly];
+            const auto &source_parts = assembly.proxy_parts.empty()
+                ? assembly.parts : assembly.proxy_parts;
+            require(source_parts.size() <=
+                        std::numeric_limits<size_t>::max() - part_count,
+                    "Spatial aggregate source part count overflow");
+            part_count += source_parts.size();
+            if (!assembly.proxy_parts.empty()) {
+                float matrix[16];
+                row_transform_to_column_major(instance.transform, matrix);
+                represented_assembly_error = std::max(
+                    represented_assembly_error,
+                    assembly.proxy_source_error * transform_scale(matrix));
+            }
+        }
+        if (part_count < minimum_placements) continue;
+
+        Assembly aggregate;
+        aggregate.bounds_center = (chunk.lo + chunk.hi) * .5f;
+        aggregate.bounds_extent = (chunk.hi - chunk.lo) * .5f;
+        aggregate.parts.reserve(part_count);
+        auto append_source_part = [&](uint mesh_id,
+                                      const std::array<float, 12> &transform) {
+            AssemblyPart part{};
+            part.mesh = mesh_id;
+            part.transform = transform;
+            part.cone_valid = 1u;
+            aggregate.parts.push_back(part);
+        };
+
+        for (const auto &instance : chunk.instances)
+            append_source_part(instance.mesh, instance.transform);
+
+        for (const auto &instance : chunk.assemblies) {
+            const auto &source_assembly =
+                scene.assemblies[instance.assembly];
+            const auto &source_parts = source_assembly.proxy_parts.empty()
+                ? source_assembly.parts : source_assembly.proxy_parts;
+            for (const auto &source_part : source_parts) {
+                AssemblyPart part{};
+                part.mesh = source_part.mesh;
+                part.cone_valid = source_part.cone_valid &
+                                  instance.cone_valid;
+                compose_transform(
+                    instance.transform, source_part.transform,
+                    part.transform);
+                aggregate.parts.push_back(part);
+            }
+        }
+
+        build_assembly_proxy(scene, aggregate);
+        aggregate.proxy_source_error += represented_assembly_error;
+#if NANITE_DEBUG_TIMING
+        if (FILE *stats = debug_chunk_proxy_stats_file()) {
+            uint64_t source_root_triangles = 0u;
+            uint64_t proxy_root_triangles = 0u;
+            uint64_t proxy_groups = 0u;
+            for (const auto &part : aggregate.parts)
+                source_root_triangles +=
+                    scene.assets[part.mesh].root_indices.size() / 3u;
+            for (const auto &part : aggregate.proxy_parts) {
+                const auto &asset = scene.assets[part.mesh];
+                proxy_root_triangles += asset.root_indices.size() / 3u;
+                proxy_groups += asset.groups.size();
+            }
+            std::fprintf(stats, "%u,%zu,%zu,%zu,%llu,%llu,%.9g,%llu\n",
+                chunk_id, placement_count, aggregate.parts.size(),
+                aggregate.proxy_parts.size(),
+                static_cast<unsigned long long>(source_root_triangles),
+                static_cast<unsigned long long>(proxy_root_triangles),
+                aggregate.proxy_source_error,
+                static_cast<unsigned long long>(proxy_groups));
+            std::fflush(stats);
+        }
+#endif
+        if (aggregate.proxy_parts.empty()) continue;
+
+        aggregate.parts.clear();
+        std::vector<AssemblyPart>().swap(aggregate.parts);
+        aggregate.group_state_count = 0u;
+        aggregate.proxy_only = true;
+
+        require(aggregate.proxy_parts.size() <=
+                    std::numeric_limits<uint>::max(),
+                "Spatial aggregate proxy part count exceeds GPU indexing");
+        chunk.aggregate_output_part_bound = narrow(
+            aggregate.proxy_parts.size());
+        chunk.aggregate_group_state_bound = aggregate.proxy_group_state_count;
+        chunk.aggregate_root_work_bound =
+            aggregate.proxy_root_work_count;
+
+        const uint assembly_id = narrow(scene.assemblies.size());
+        for (const auto &part : aggregate.proxy_parts)
+            scene.shared_mesh_usage[part.mesh] = 1u;
+        chunk.aggregate_assembly = assembly_id;
+        chunk.aggregate_error = aggregate.proxy_source_error;
+        chunk.aggregate_instance = AssemblyInstance{};
+        chunk.aggregate_instance.assembly = assembly_id;
+        chunk.aggregate_instance.cone_valid = 1u;
+        chunk.aggregate_instance.transform = {
+            1.f, 0.f, 0.f, 0.f,
+            0.f, 1.f, 0.f, 0.f,
+            0.f, 0.f, 1.f, 0.f};
+        scene.assemblies.push_back(std::move(aggregate));
+    }
 }
 
 #if NANITE_DEBUG_TIMING
@@ -13196,13 +14459,7 @@ static std::shared_ptr<IndexedBenchmarkResources> create_indexed_benchmark(
 
 static uint shared_instance_count(const Scene &scene)
 {
-    size_t count = 0u;
-    for (const auto &chunk : scene.chunks) {
-        if (chunk.instances.size() > std::numeric_limits<size_t>::max() - count)
-            throw std::runtime_error("Shared instance count overflow");
-        count += chunk.instances.size();
-    }
-    return narrow(count);
+    return narrow(scene.shared_instance_count);
 }
 
 static size_t required_root_pool_mib(const Scene &scene)
@@ -13241,20 +14498,31 @@ static void insert_chunk_instance(
 
     ChunkInstance instance{};
     instance.mesh = mesh_id;
+    narrow(scene.shared_instance_count);
+    ++scene.shared_instance_count;
+    instance.cone_valid = uint(transform_supports_cone_culling(transform));
+    instance.scale = transform_scale(transform);
     for (int row = 0; row < 3; ++row) {
         instance.transform[row * 4 + 0] = transform[row];
         instance.transform[row * 4 + 1] = transform[row + 4];
         instance.transform[row * 4 + 2] = transform[row + 8];
         instance.transform[row * 4 + 3] = transform[row + 12];
     }
-    float3 center = (lo + hi) * .5f;
-    float3 extent = (hi - lo) * .5f;
-    instance.bounds = f4(
-        center.x, center.y, center.z,
-        std::sqrt(extent.x * extent.x +
-                  extent.y * extent.y + extent.z * extent.z)
-    );
     chunk.instances.push_back(instance);
+    require(chunk.output_part_bound !=
+                std::numeric_limits<uint64_t>::max(),
+            "Chunk output part accounting overflow");
+    ++chunk.output_part_bound;
+    require(asset.groups.size() <=
+                std::numeric_limits<uint64_t>::max() -
+                    chunk.group_state_bound,
+            "Chunk group-state accounting overflow");
+    chunk.group_state_bound += asset.groups.size();
+    const uint64_t root_work = asset_root_work_count(asset);
+    require(root_work <=
+                std::numeric_limits<uint64_t>::max() - chunk.root_work_bound,
+            "Chunk root work count overflow");
+    chunk.root_work_bound += root_work;
     scene.shared_mesh_usage[mesh_id] = 1u;
 
     if (!chunk.has_bounds) {
@@ -13272,6 +14540,86 @@ static void insert_chunk_instance(
             std::max(chunk.hi.z, hi.z));
     }
 
+    scene.lo = luisa::make_float3(
+        std::min(scene.lo.x, lo.x),
+        std::min(scene.lo.y, lo.y),
+        std::min(scene.lo.z, lo.z));
+    scene.hi = luisa::make_float3(
+        std::max(scene.hi.x, hi.x),
+        std::max(scene.hi.y, hi.y),
+        std::max(scene.hi.z, hi.z));
+}
+
+static void insert_chunk_assembly_instance(
+    Scene &scene, uint chunk_id, uint assembly_id, const float transform[16])
+{
+    require(chunk_id < scene.chunks.size(), "Invalid chunk ID");
+    require(assembly_id < scene.assemblies.size(), "Invalid assembly ID");
+    for (int i = 0; i < 16; ++i)
+        require(std::isfinite(transform[i]), "Nonfinite assembly transform");
+    require(transform[3] == 0.f && transform[7] == 0.f &&
+            transform[11] == 0.f && transform[15] == 1.f,
+            "Expected affine assembly transform");
+
+    auto &chunk = scene.chunks[chunk_id];
+    const auto &assembly = scene.assemblies[assembly_id];
+    AssemblyInstance instance{};
+    instance.assembly = assembly_id;
+    instance.cone_valid = uint(transform_supports_cone_culling(transform));
+    for (int row = 0; row < 3; ++row) {
+        instance.transform[row * 4 + 0] = transform[row];
+        instance.transform[row * 4 + 1] = transform[row + 4];
+        instance.transform[row * 4 + 2] = transform[row + 8];
+        instance.transform[row * 4 + 3] = transform[row + 12];
+    }
+
+    const size_t output_parts = std::max(
+        assembly.parts.size(), assembly.proxy_parts.size());
+    require(output_parts <=
+                std::numeric_limits<size_t>::max() - scene.shared_instance_count,
+            "Shared instance count overflow");
+    narrow(scene.shared_instance_count + output_parts);
+    scene.shared_instance_count += output_parts;
+    require(output_parts <=
+                std::numeric_limits<uint64_t>::max() -
+                    chunk.output_part_bound,
+            "Chunk output part accounting overflow");
+    chunk.output_part_bound += output_parts;
+    const uint64_t group_state_bound = std::max(
+        assembly.group_state_count, assembly.proxy_group_state_count);
+    require(group_state_bound <=
+                std::numeric_limits<uint64_t>::max() -
+                    chunk.group_state_bound,
+            "Chunk group-state accounting overflow");
+    chunk.group_state_bound += group_state_bound;
+    const uint64_t root_work = assembly_root_work_bound(assembly);
+    require(root_work <=
+                std::numeric_limits<uint64_t>::max() - chunk.root_work_bound,
+            "Chunk root work count overflow");
+    chunk.root_work_bound += root_work;
+    for (const auto &part : assembly.parts)
+        scene.shared_mesh_usage[part.mesh] = 1u;
+    chunk.assemblies.push_back(instance);
+
+    float3 center, extent;
+    transform_box(assembly.bounds_center, assembly.bounds_extent,
+                  instance.transform, center, extent);
+    const float3 lo = center - extent;
+    const float3 hi = center + extent;
+    if (!chunk.has_bounds) {
+        chunk.lo = lo;
+        chunk.hi = hi;
+        chunk.has_bounds = true;
+    } else {
+        chunk.lo = luisa::make_float3(
+            std::min(chunk.lo.x, lo.x),
+            std::min(chunk.lo.y, lo.y),
+            std::min(chunk.lo.z, lo.z));
+        chunk.hi = luisa::make_float3(
+            std::max(chunk.hi.x, hi.x),
+            std::max(chunk.hi.y, hi.y),
+            std::max(chunk.hi.z, hi.z));
+    }
     scene.lo = luisa::make_float3(
         std::min(scene.lo.x, lo.x),
         std::min(scene.lo.y, lo.y),
@@ -13313,6 +14661,62 @@ static uint spatial_chunk_for(
     return id;
 }
 
+static uint spread_morton_10(uint value) noexcept
+{
+    value &= 0x3ffu;
+    value = (value | (value << 16u)) & 0x030000ffu;
+    value = (value | (value << 8u)) & 0x0300f00fu;
+    value = (value | (value << 4u)) & 0x030c30c3u;
+    value = (value | (value << 2u)) & 0x09249249u;
+    return value;
+}
+
+static uint assembly_instance_morton_key(
+    const AssemblyInstance &instance, float chunk_size) noexcept
+{
+    uint quantized[3]{};
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        const double cell_position =
+            double(instance.transform[axis * 4u + 3u]) / chunk_size;
+        const double fraction = cell_position - std::floor(cell_position);
+        quantized[axis] = std::min(
+            1023u, static_cast<uint>(std::max(0.0, fraction) * 1024.0));
+    }
+    return spread_morton_10(quantized[0]) |
+           (spread_morton_10(quantized[1]) << 1u) |
+           (spread_morton_10(quantized[2]) << 2u);
+}
+
+static void sort_chunk_assembly_instances_spatially(Scene &scene)
+{
+    if (!(scene.spatial_chunk_size > 0.f)) return;
+    struct SortEntry {
+        uint key;
+        uint original_index;
+    };
+    std::vector<SortEntry> order;
+    std::vector<AssemblyInstance> sorted;
+    for (auto &chunk : scene.chunks) {
+        if (chunk.assemblies.size() < 2u) continue;
+        require(chunk.assemblies.size() < INVALID,
+                "Chunk assembly count exceeds GPU indexing");
+        order.clear();
+        order.reserve(chunk.assemblies.size());
+        for (uint i = 0u; i < chunk.assemblies.size(); ++i)
+            order.push_back({assembly_instance_morton_key(
+                chunk.assemblies[i], scene.spatial_chunk_size), i});
+        std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) {
+            if (a.key != b.key) return a.key < b.key;
+            return a.original_index < b.original_index;
+        });
+        sorted.clear();
+        sorted.reserve(chunk.assemblies.size());
+        for (const auto &entry : order)
+            sorted.push_back(std::move(chunk.assemblies[entry.original_index]));
+        chunk.assemblies.swap(sorted);
+    }
+}
+
 // GPU geometry pipeline
 static auto setup(
     const Scene &scene,
@@ -13341,13 +14745,97 @@ static auto setup(
     const uint shared_instance_count_value = shared_cpu.instance_count;
     const uint shared_instance_capacity_value = std::min(
         shared_instance_count_value, config.visible_cluster_capacity);
+    uint64_t total_assembly_candidate_count = 0u;
+    for (const auto &chunk : scene.chunks) {
+        require(chunk.assemblies.size() <=
+                    std::numeric_limits<uint64_t>::max() -
+                        total_assembly_candidate_count,
+                "Scene assembly candidate count overflow");
+        total_assembly_candidate_count += chunk.assemblies.size();
+    }
+    require(scene.chunks.size() <=
+                std::numeric_limits<uint64_t>::max() -
+                    total_assembly_candidate_count,
+            "Scene aggregate candidate count overflow");
+    total_assembly_candidate_count += scene.chunks.size();
+    const uint shared_assembly_candidate_capacity = shared
+        ? narrow(std::min<uint64_t>(total_assembly_candidate_count,
+              std::min<uint64_t>(MAX_SHARED_GROUP_QUEUE_ENTRIES,
+                  uint64_t(config.visible_cluster_capacity) + 262144u)))
+        : 1u;
+    const uint64_t shared_candidate_block_capacity_64 = shared
+        ? (uint64_t(shared_assembly_candidate_capacity) +
+              SHARED_CANDIDATE_BLOCK_SIZE - 1u) /
+                  SHARED_CANDIDATE_BLOCK_SIZE +
+              scene.chunks.size()
+        : 1u;
+    require(shared_assembly_candidate_capacity == 0u ||
+                size_t(shared_assembly_candidate_capacity) <=
+                    std::numeric_limits<size_t>::max() / 14u,
+            "Shared assembly candidate buffer size overflow");
+    require(shared_candidate_block_capacity_64 <=
+                std::numeric_limits<uint>::max(),
+            "Shared assembly candidate block map exceeds GPU indexing");
+    const uint shared_candidate_block_capacity = std::max(
+        1u, static_cast<uint>(shared_candidate_block_capacity_64));
     const uint shared_max_levels = shared_cpu.max_levels;
-    const uint shared_cluster_width = shared_cpu.max_clusters_per_mesh;
-    const uint shared_state_word_count = static_cast<uint>(
-        (uint64_t(shared_cpu.active_count) + 31u) / 32u);
-    const auto shared_group_widths = shared_cpu.max_groups_per_depth;
+    require(!shared || shared_max_levels <= MAX_SHARED_GROUP_QUEUE_ENTRIES,
+            "Shared hierarchy has more levels than the bounded group queue supports");
+    // The per-frame visible cut is checked against this queue after spatial
+    // chunks are known. Do not multiply renderer capacity by the largest
+    // hierarchy in the whole scene: that rejects valid scenes even when their
+    // visible roots fit the bounded queue.
+    const uint shared_root_work_capacity = shared
+        ? MAX_SHARED_GROUP_QUEUE_ENTRIES : 1u;
     const auto shared_chunk_bounds_cpu = shared_cpu.chunk_bounds;
-    const auto shared_chunk_active_bases = shared_cpu.chunk_active_bases;
+    std::vector<std::vector<float4>> shared_chunk_candidate_block_bounds;
+    std::vector<float4> shared_chunk_aggregate_bounds;
+    if (shared) {
+        shared_chunk_candidate_block_bounds.resize(scene.chunks.size());
+        shared_chunk_aggregate_bounds.resize(
+            scene.chunks.size(), f4(0.f, 0.f, 0.f, 0.f));
+        for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
+            const auto &chunk = scene.chunks[chunk_id];
+            auto &blocks = shared_chunk_candidate_block_bounds[chunk_id];
+            blocks.resize((chunk.assemblies.size() +
+                SHARED_CANDIDATE_BLOCK_SIZE - 1u) /
+                SHARED_CANDIDATE_BLOCK_SIZE);
+            if (chunk.aggregate_assembly != INVALID)
+                shared_chunk_aggregate_bounds[chunk_id] =
+                    transformed_assembly_sphere(
+                        scene, chunk.aggregate_instance);
+            for (size_t block = 0u; block < blocks.size(); ++block) {
+                const size_t first = block * SHARED_CANDIDATE_BLOCK_SIZE;
+                const size_t end = std::min(
+                    first + SHARED_CANDIDATE_BLOCK_SIZE,
+                    chunk.assemblies.size());
+                float3 lo = luisa::make_float3(
+                    std::numeric_limits<float>::max());
+                float3 hi = luisa::make_float3(
+                    -std::numeric_limits<float>::max());
+                for (size_t i = first; i < end; ++i) {
+                    const float4 sphere = transformed_assembly_sphere(
+                        scene, chunk.assemblies[i]);
+                    const float3 radius = luisa::make_float3(
+                        sphere.w, sphere.w, sphere.w);
+                    lo = luisa::make_float3(
+                        std::min(lo.x, sphere.x - radius.x),
+                        std::min(lo.y, sphere.y - radius.y),
+                        std::min(lo.z, sphere.z - radius.z));
+                    hi = luisa::make_float3(
+                        std::max(hi.x, sphere.x + radius.x),
+                        std::max(hi.y, sphere.y + radius.y),
+                        std::max(hi.z, sphere.z + radius.z));
+                }
+                const float3 center = (lo + hi) * 0.5f;
+                const float3 extent = (hi - lo) * 0.5f;
+                blocks[block] = f4(center.x, center.y, center.z,
+                    std::sqrt(extent.x * extent.x +
+                              extent.y * extent.y +
+                              extent.z * extent.z));
+            }
+        }
+    }
     auto shared_spatial_chunk_index =
         std::move(shared_cpu.spatial_chunk_index);
     const float shared_spatial_chunk_size = shared_cpu.spatial_chunk_size;
@@ -13382,7 +14870,13 @@ static auto setup(
     }
     constexpr uint64_t max_dispatch_work = 64ull * 65535ull;
 
-    auto raster_shader = create_hardware_raster_shader(gpu);
+    auto raster_extension = gpu.extension<NativeShaderExt>();
+    const bool raster_indirect_base_instance = raster_extension &&
+        raster_extension->supports_indirect_base_instance();
+    auto raster_shader = create_hardware_raster_shader(
+        gpu, raster_indirect_base_instance);
+    auto visibility_id_target = gpu.create_image<uint>(
+        PixelStorage::INT2, make_uint2(width, height), 1u, false, true);
     auto depth_attachment = gpu.create_depth_buffer(
         DepthFormat::D32, make_uint2(width, height));
     RasterState raster_state{
@@ -13509,6 +15003,11 @@ static auto setup(
     auto group_visible = gpu.create_buffer<uint>(std::max(1u, ng));
     auto active = gpu.create_buffer<uint>(std::max(1u, ng));
     auto shared_mesh_info = upload_async(gpu, stream, shared_cpu.mesh_info);
+    auto shared_mesh_colors = upload_async(gpu, stream, shared_cpu.mesh_colors);
+    auto shared_mesh_root_group_ranges = upload_async(
+        gpu, stream, shared_cpu.mesh_root_group_ranges);
+    auto shared_mesh_root_groups = upload_async(
+        gpu, stream, shared_cpu.mesh_root_groups);
     auto shared_instances = gpu.create_buffer<uint4>(
         std::max(1u, shared_instance_capacity_value));
     auto shared_groups = upload_async(gpu, stream, shared_cpu.groups);
@@ -13519,27 +15018,105 @@ static auto setup(
     auto shared_cluster_info = upload_async(gpu, stream, shared_cpu.cluster_info);
     auto shared_cluster_bounds = upload_async(gpu, stream, shared_cpu.cluster_bounds);
     auto shared_cluster_cones = upload_async(gpu, stream, shared_cpu.cluster_cones);
+    auto shared_part_transforms = upload_async(
+        gpu, stream, shared_cpu.assembly_part_transforms);
+    auto shared_assembly_part_bounds = upload_async(
+        gpu, stream, shared_cpu.assembly_part_bounds);
+    auto shared_assembly_part_info = upload_async(
+        gpu, stream, shared_cpu.assembly_part_info);
+    auto shared_assembly_info = upload_async(
+        gpu, stream, shared_cpu.assembly_info);
+    auto shared_assembly_group_state_counts = upload_async(
+        gpu, stream, shared_cpu.assembly_group_state_counts);
+    auto shared_assembly_proxy_only = upload_async(
+        gpu, stream, shared_cpu.assembly_proxy_only);
+    auto shared_assembly_bounds = upload_async(
+        gpu, stream, shared_cpu.assembly_bounds);
+    auto shared_assembly_proxy_source_errors = upload_async(
+        gpu, stream, shared_cpu.assembly_proxy_source_errors);
+    auto shared_assembly_instances = gpu.create_buffer<uint4>(
+        std::max(1u, shared_instance_capacity_value));
+    auto shared_assembly_candidate_words = gpu.create_buffer<uint>(
+        std::max<size_t>(14u,
+            size_t(shared_assembly_candidate_capacity) * 14u));
+    auto shared_candidate_block_map = gpu.create_buffer<uint2>(
+        shared_candidate_block_capacity);
+    auto shared_candidate_block_bounds = gpu.create_buffer<float4>(
+        shared_candidate_block_capacity);
+    auto shared_candidate_block_queue = gpu.create_buffer<uint>(
+        shared_candidate_block_capacity);
+    auto shared_candidate_block_count = gpu.create_buffer<uint>(1u);
+    auto shared_instance_counts = gpu.create_buffer<uint>(6u);
+    auto shared_assembly_instance_cone_valid = gpu.create_buffer<uint>(
+        std::max(1u, shared_instance_capacity_value));
     auto shared_instance_scales = gpu.create_buffer<float>(
         std::max(1u, shared_instance_capacity_value));
-    auto shared_group_order = upload_async(gpu, stream, shared_cpu.group_order);
-    auto shared_mesh_group_ranges = upload_async(
-        gpu, stream, shared_cpu.mesh_group_ranges);
+    auto shared_instance_parts = gpu.create_buffer<uint2>(
+        std::max(1u, shared_instance_capacity_value));
+    auto shared_instance_lod_bias = gpu.create_buffer<float>(
+        std::max(1u, shared_instance_capacity_value));
+    auto shared_base_transforms = gpu.create_buffer<float4>(
+        std::max<size_t>(3u,
+            size_t(shared_instance_capacity_value) * 3u));
+    auto shared_base_scales = gpu.create_buffer<float>(
+        std::max(1u, shared_instance_capacity_value));
+    auto shared_group_children = upload_async(
+        gpu, stream, shared_cpu.group_children);
+    auto shared_group_children_ranges = upload_async(
+        gpu, stream, shared_cpu.group_children_ranges);
+    auto shared_group_cluster_ranges = upload_async(
+        gpu, stream, shared_cpu.group_cluster_ranges);
 
     stream << synchronize();
 
-    auto shared_active = gpu.create_buffer<uint>(
-        std::max(1u, shared_state_word_count));
-    auto shared_group_visible = gpu.create_buffer<uint>(
-        std::max(1u, shared_state_word_count));
+    const uint shared_state_capacity_words = shared
+        ? MAX_SHARED_STATE_WORDS : 1u;
+    auto shared_active = gpu.create_buffer<uint>(shared_state_capacity_words);
+    auto shared_group_visible = gpu.create_buffer<uint>(shared_state_capacity_words);
+    const uint shared_group_queue_entries = shared
+        ? MAX_SHARED_GROUP_QUEUE_ENTRIES : 1u;
+    std::vector<uint2> shared_group_queue_layout_cpu(
+        std::max(1u, shared_max_levels), u2(0u, 0u));
+    if (shared) {
+        for (uint depth = 0u; depth < shared_max_levels; ++depth) {
+            shared_group_queue_layout_cpu[depth] = u2(
+                (depth & 1u) * shared_group_queue_entries,
+                shared_group_queue_entries);
+        }
+    }
+    auto shared_group_queue = gpu.create_buffer<uint2>(
+        shared ? size_t(shared_group_queue_entries) * 2u : 1u);
+    auto shared_group_queue_layout = upload_async(
+        gpu, stream, shared_group_queue_layout_cpu);
+    auto shared_root_work = gpu.create_buffer<uint2>(
+        shared_root_work_capacity);
+    auto shared_root_count = gpu.create_buffer<uint>(1u);
+    auto shared_draw_group_queue = gpu.create_buffer<uint2>(
+        shared_group_queue_entries);
+    auto shared_draw_group_count = gpu.create_buffer<uint>(1u);
+    auto shared_group_queue_counts = gpu.create_buffer<uint>(
+        std::max(1u, shared_max_levels * 2u));
     auto shared_selection_indirect = gpu.create_indirect_dispatch_buffer(1u);
+    auto shared_root_indirect = gpu.create_indirect_dispatch_buffer(1u);
+    auto shared_cluster_indirect = gpu.create_indirect_dispatch_buffer(1u);
+    auto shared_candidate_indirect = gpu.create_indirect_dispatch_buffer(1u);
 
     auto selected = gpu.create_buffer<uint>(vis.capacity);
     auto visible = gpu.create_buffer<uint>(vis.capacity);
     auto recovery = gpu.create_buffer<uint>(vis.capacity);
     auto visible_flags = gpu.create_buffer<uint>(vis.capacity);
+    auto raster_bucket_clusters = gpu.create_buffer<uint4>(
+        vis.capacity);
+    auto raster_bucket_counts = gpu.create_buffer<uint>(
+        RASTER_TRIANGLE_BUCKET_COUNT);
+    auto raster_bucket_offsets = gpu.create_buffer<uint>(
+        RASTER_TRIANGLE_BUCKET_COUNT);
+    auto raster_bucket_write_counts = gpu.create_buffer<uint>(
+        RASTER_TRIANGLE_BUCKET_COUNT);
 
     auto counts = vis.counts;
-    auto raster_draw_args = gpu.create_buffer<uint>(8);
+    auto raster_draw_args = gpu.create_buffer<uint>(
+        RASTER_TRIANGLE_BUCKET_COUNT * 4u);
     auto indirect = gpu.create_indirect_dispatch_buffer(1u);
 
     std::vector<uint4> mip_cpu;
@@ -13570,273 +15147,10 @@ static auto setup(
     auto hzb_previous = gpu.create_buffer<uint>(offset);
     auto hzb_current = gpu.create_buffer<uint>(offset);
 
-    auto clear = gpu.compile<1>([&](UInt first) {
-        set_block_size(64u, 1u, 1u);
-        UInt i = first + dispatch_id().x;
 
-        if_(i < pixels, [&] {
-            vis.depth->write(i, FAR_DEPTH);
-            vis.id->write(i, INVALID);
-        });
-
-        if_(i < np, [&] {
-            pages.requests->write(i, 0u);
-        });
-
-        if_(i < 4u, [&] {
-            counts->write(i, 0u);
-        });
-        if_(i < shared_state_word_count, [&] {
-            shared_active->write(i, 0u);
-            shared_group_visible->write(i, 0u);
-        });
-    });
-
-    auto traverse = gpu.compile<1>([&](
-        UInt first,
-        Float4 eye,
-        Float4 fwd,
-        Float4 right,
-        Float4 up)
-    {
-        UInt id = node_order->read(first + dispatch_id().x);
-        UInt4 n = nodes->read(id);
-
-        Bool ok = true;
-
-        if_(n.x != INVALID, [&] {
-            ok = node_visible->read(n.x) != 0u;
-        });
-
-        if_(ok, [&] {
-            ok = in_frustum(
-                node_bounds->read(id),
-                eye, fwd, right, up
-            );
-        });
-
-        node_visible->write(id, cast<uint>(ok));
-
-        if_(n.y != INVALID, [&] {
-            group_visible->write(n.y, cast<uint>(ok));
-        });
-    });
-
-    auto select_groups = gpu.compile<1>([&](
-        UInt first,
-        Float4 eye,
-        Float4 up,
-        Float lod_pixels)
-    {
-        UInt id = group_order->read(first + dispatch_id().x);
-
-        UInt4 g = groups->read(id);
-
-        Float error = projected_error(
-            group_bounds->read(id),
-            group_errors->read(id),
-            eye, up, height
-        );
-
-        Bool want = (g.z == 0u) | (error > lod_pixels);
-
-        for (auto i : dynamic_range(g.z))
-        {
-            if_(active->read(parents->read(g.y+i)) == 0u, [&] {
-                want = false;
-            });
-        }
-
-        Bool resident = pages.table->read(g.x) != INVALID;
-
-        active->write(id, cast<uint>(want & resident));
-
-        if_(want & (group_visible->read(id) != 0u), [&] {
-            pages.requests->atomic(g.x).fetch_max(
-                as<uint>(max(error, 1.f))
-            );
-        });
-    });
-
-    auto select_shared_groups = gpu.compile<3>([&](
-        UInt depth, UInt instance_count,
-        Float4 eye, Float4 fwd, Float4 right, Float4 up,
-        Float lod_pixels)
-    {
-        set_block_size(64u, 1u, 1u);
-        UInt3 work = dispatch_id().xyz();
-        UInt visible_index = work.y + work.z * 65535u;
-        if_(visible_index >= instance_count, [&] { return_(); });
-        UInt instance_id = visible_index;
-        UInt item = work.x;
-
-        UInt4 instance = shared_instances->read(instance_id);
-        UInt4 mesh = shared_mesh_info->read(instance.x);
-        UInt2 range = shared_mesh_group_ranges->read(
-            instance.x * uint(shared_cpu.max_levels) + depth);
-        if_(item >= range.y, [&] { return_(); });
-
-        UInt local_group = shared_group_order->read(range.x + item);
-        UInt group_id = mesh.x + local_group;
-        UInt4 group = shared_groups->read(group_id);
-        Float4 row0 = vis.transforms->read(instance_id * 3u + 0u);
-        Float4 row1 = vis.transforms->read(instance_id * 3u + 1u);
-        Float4 row2 = vis.transforms->read(instance_id * 3u + 2u);
-        Float scale = shared_instance_scales->read(instance_id);
-        Float4 bounds = transformed_sphere(
-            shared_group_bounds->read(group_id), row0, row1, row2, scale);
-        Bool visible_group = in_frustum(bounds, eye, fwd, right, up);
-        Float error = projected_error(
-            bounds, shared_group_errors->read(group_id) * scale,
-            eye, up, height);
-
-        Bool want = (group.z == 0u) | (error > lod_pixels);
-        for (auto i : dynamic_range(group.z)) {
-            UInt parent = shared_parents->read(group.y + i);
-            UInt parent_local = parent - mesh.x;
-            UInt parent_state = instance.y + parent_local;
-            UInt parent_bit = 1u << (parent_state & 31u);
-            if_((shared_active->read(parent_state >> 5u) & parent_bit) == 0u,
-                [&] {
-                want = false;
-            });
-        }
-
-        // Request only the groups that survive the hierarchy selection. Asking
-        // for every independently desirable level floods the page pool with
-        // pages that cannot be drawn while their parent is inactive.
-        Bool request = want & visible_group;
-        Bool resident = pages.table->read(group.x) != INVALID;
-        UInt state_index = instance.y + local_group;
-        UInt state_bit = 1u << (state_index & 31u);
-        if_(want & resident, [&] {
-            shared_active->atomic(state_index >> 5u).fetch_or(state_bit);
-        });
-        if_(visible_group, [&] {
-            shared_group_visible->atomic(state_index >> 5u).fetch_or(state_bit);
-        });
-        if_(request, [&] {
-            pages.requests->atomic(group.x).fetch_max(
-                as<uint>(max(error, 1.f)));
-        });
-    });
-
-    auto select_clusters = gpu.compile<1>([&](
+    auto hzb_occludes_bounds = [&](auto &pyramid, Float4 b,
         Float4 eye, Float4 fwd, Float4 right, Float4 up)
     {
-        UInt id = dispatch_id().x;
-        UInt4 cluster = vis.clusters->read(id);
-        if_((active->read(cluster.z) == 0u) |
-            (group_visible->read(cluster.z) == 0u), [&] { return_(); });
-        if_(cluster.w != INVALID, [&] {
-            if_(active->read(cluster.w) != 0u, [&] { return_(); });
-        });
-
-        Float4 bounds = cluster_bounds->read(id);
-        if_(!in_frustum(bounds, eye, fwd, right, up), [&] { return_(); });
-        UInt4 info = vis.cluster_info->read(id);
-        Float4 cone = cluster_cones->read(id);
-        Float4 row0 = vis.transforms->read(info.y * 3u + 0u);
-        Float4 row1 = vis.transforms->read(info.y * 3u + 1u);
-        Float4 row2 = vis.transforms->read(info.y * 3u + 2u);
-        Bool cone_culled = backface_cone_culled(
-            bounds, cone, eye.xyz(), transformed_axis(cone.xyz(), row0, row1, row2),
-            transform_cone_valid->read(info.y) != 0u);
-        if_(cone_culled, [&] { return_(); });
-
-        UInt dst = counts->atomic(0u).fetch_add(1u);
-        if_(dst < uint(vis.capacity), [&] {
-            selected->write(dst, id);
-        }).else_([&] {
-            counts->atomic(3u).fetch_add(1u);
-        });
-    });
-
-    auto select_shared_clusters = gpu.compile<3>([&](
-        UInt instance_count,
-        Float4 eye, Float4 fwd, Float4 right, Float4 up)
-    {
-        set_block_size(64u, 1u, 1u);
-        UInt3 work = dispatch_id().xyz();
-        UInt visible_index = work.y + work.z * 65535u;
-        if_(visible_index >= instance_count, [&] { return_(); });
-        UInt instance_id = visible_index;
-        UInt local_cluster = work.x;
-
-        UInt4 instance = shared_instances->read(instance_id);
-        UInt4 mesh = shared_mesh_info->read(instance.x);
-        if_(local_cluster >= mesh.w, [&] { return_(); });
-        UInt cluster_id = mesh.z + local_cluster;
-        UInt4 cluster = shared_clusters->read(cluster_id);
-        UInt local_group = cluster.z - mesh.x;
-        UInt active_index = instance.y + local_group;
-        UInt active_bit = 1u << (active_index & 31u);
-        if_(((shared_active->read(active_index >> 5u) & active_bit) == 0u) |
-            ((shared_group_visible->read(active_index >> 5u) & active_bit) == 0u),
-            [&] { return_(); });
-        if_(cluster.w != INVALID, [&] {
-            UInt refined_local = cluster.w - mesh.x;
-            UInt refined_index = instance.y + refined_local;
-            UInt refined_bit = 1u << (refined_index & 31u);
-            if_((shared_active->read(refined_index >> 5u) & refined_bit) != 0u,
-                [&] { return_(); });
-        });
-
-        Float4 row0 = vis.transforms->read(instance_id * 3u + 0u);
-        Float4 row1 = vis.transforms->read(instance_id * 3u + 1u);
-        Float4 row2 = vis.transforms->read(instance_id * 3u + 2u);
-        Float scale = shared_instance_scales->read(instance_id);
-        Float4 bounds = transformed_sphere(
-            shared_cluster_bounds->read(cluster_id), row0, row1, row2, scale);
-        if_(!in_frustum(bounds, eye, fwd, right, up), [&] { return_(); });
-
-        Float4 cone = shared_cluster_cones->read(cluster_id);
-        Float3 axis = transformed_axis(cone.xyz(), row0, row1, row2);
-        Bool cone_culled = backface_cone_culled(
-            bounds, cone, eye.xyz(), axis, instance.z != 0u);
-        if_(cone_culled, [&] { return_(); });
-        if_(pages.table->read(cluster.x) == INVALID, [&] { return_(); });
-
-        UInt dst = counts->atomic(0u).fetch_add(1u);
-        if_(dst < uint(vis.capacity), [&] {
-            UInt4 info = shared_cluster_info->read(cluster_id);
-            vis.clusters->write(dst, cluster);
-            vis.cluster_info->write(dst,
-                make_uint4(info.x, instance_id, info.z, info.y));
-            vis.cluster_bounds->write(dst, bounds);
-            selected->write(dst, dst);
-        }).else_([&] {
-            counts->atomic(3u).fetch_add(1u);
-        });
-    });
-
-    auto build_shared_selection_args = gpu.compile<1>([&](
-        IndirectDispatchBufferVar dispatch_args, UInt width,
-        UInt instance_count)
-    {
-        dispatch_args.set_dispatch_count(1u);
-        UInt y = max(1u, min(instance_count, 65535u));
-        UInt z = max(1u,
-            instance_count / 65535u +
-            cast<uint>(instance_count % 65535u != 0u));
-        dispatch_args.set_kernel(
-            0u, make_uint3(64u, 1u, 1u),
-            make_uint3(max(width, 1u), y, z));
-    });
-
-    auto args = gpu.compile<1>([&](
-        IndirectDispatchBufferVar dispatch_args, UInt count_index)
-    {
-        dispatch_args.set_dispatch_count(1u);
-        UInt count = min(counts->read(count_index), uint(vis.capacity));
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(count, 1u), 1u, 1u));
-    });
-
-    auto hzb_occludes = [&](auto &pyramid, UInt cid,
-        Float4 eye, Float4 fwd, Float4 right, Float4 up)
-    {
-        Float4 b = vis.cluster_bounds->read(cid);
         Float3 p = view_point(b.xyz(), eye, fwd, right, up);
         Float nearz = p.z - b.w;
         Float farz = p.z + b.w;
@@ -13887,21 +15201,995 @@ static auto setup(
         return hidden;
     };
 
+    auto cull_shared_candidate_blocks = gpu.compile<1>([&](
+        UInt first, UInt count,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up,
+        Float streaming_radius, Bool has_previous_hzb,
+        Float4 previous_eye, Float4 previous_fwd,
+        Float4 previous_right, Float4 previous_up) {
+        set_block_size(64u, 1u, 1u);
+        UInt id = first + dispatch_id().x;
+        if_(id >= count, [&] { return_(); });
+        Float4 bounds = shared_candidate_block_bounds->read(id);
+        Float3 delta = bounds.xyz() - eye.xyz();
+        Bool within_streaming_radius = (streaming_radius <= 0.f) |
+            (length(delta) <= streaming_radius + bounds.w);
+        Bool visible = in_frustum(bounds, eye, fwd, right, up) &
+                       within_streaming_radius;
+        Bool hidden = false;
+        if_(visible & has_previous_hzb, [&] {
+            hidden = hzb_occludes_bounds(
+                hzb_previous, bounds, previous_eye, previous_fwd,
+                previous_right, previous_up);
+#if NANITE_DEBUG_TIMING
+            if_(hidden, [&] {
+                vis.debug_counts->atomic(35u).fetch_add(1u);
+            });
+#endif
+        });
+        if_(visible & !hidden, [&] {
+            UInt slot = shared_candidate_block_count->atomic(0u)
+                .fetch_add(1u);
+            if_(slot < uint(shared_candidate_block_capacity), [&] {
+                shared_candidate_block_queue->write(slot, id);
+#if NANITE_DEBUG_TIMING
+                vis.debug_counts->atomic(36u).fetch_add(1u);
+#endif
+            }).else_([&] {
+#if NANITE_DEBUG_TIMING
+                vis.debug_counts->atomic(37u).fetch_add(1u);
+#endif
+            });
+        });
+    });
+
+    auto build_shared_candidate_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args) {
+        UInt blocks = min(shared_candidate_block_count->read(0u),
+                          uint(shared_candidate_block_capacity));
+        UInt workgroups = blocks;
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(workgroups, 1u), 1u, 1u));
+    });
+
+    auto cull_shared_assembly_candidates = gpu.compile<1>([&](
+        UInt first,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up,
+        Float streaming_radius, UInt direct_instance_count,
+        Bool has_previous_hzb, Float4 previous_eye, Float4 previous_fwd,
+        Float4 previous_right, Float4 previous_up) {
+        set_block_size(64u, 1u, 1u);
+        UInt local_id = first + dispatch_id().x;
+        UInt block_count = min(shared_candidate_block_count->read(0u),
+                               uint(shared_candidate_block_capacity));
+        if_(local_id >= block_count * SHARED_CANDIDATE_BLOCK_SIZE,
+            [&] { return_(); });
+        UInt block_slot = local_id >> 6u;
+        UInt block_id = shared_candidate_block_queue->read(block_slot);
+        UInt2 candidate_block = shared_candidate_block_map->read(block_id);
+        UInt candidate_local = local_id & 63u;
+        if_(candidate_local >= candidate_block.y, [&] { return_(); });
+        UInt word = (candidate_block.x + candidate_local) * 14u;
+        UInt assembly_id = shared_assembly_candidate_words->read(word + 0u);
+        UInt cone_valid = shared_assembly_candidate_words->read(word + 1u);
+        Float4 base0 = make_float4(
+            as<float>(shared_assembly_candidate_words->read(word + 2u)),
+            as<float>(shared_assembly_candidate_words->read(word + 3u)),
+            as<float>(shared_assembly_candidate_words->read(word + 4u)),
+            as<float>(shared_assembly_candidate_words->read(word + 5u)));
+        Float4 base1 = make_float4(
+            as<float>(shared_assembly_candidate_words->read(word + 6u)),
+            as<float>(shared_assembly_candidate_words->read(word + 7u)),
+            as<float>(shared_assembly_candidate_words->read(word + 8u)),
+            as<float>(shared_assembly_candidate_words->read(word + 9u)));
+        Float4 base2 = make_float4(
+            as<float>(shared_assembly_candidate_words->read(word + 10u)),
+            as<float>(shared_assembly_candidate_words->read(word + 11u)),
+            as<float>(shared_assembly_candidate_words->read(word + 12u)),
+            as<float>(shared_assembly_candidate_words->read(word + 13u)));
+        Float row_scale = max(
+            max(abs(base0.x) + abs(base0.y) + abs(base0.z),
+                abs(base1.x) + abs(base1.y) + abs(base1.z)),
+            abs(base2.x) + abs(base2.y) + abs(base2.z));
+        Float column_scale = max(
+            max(abs(base0.x) + abs(base1.x) + abs(base2.x),
+                abs(base0.y) + abs(base1.y) + abs(base2.y)),
+            abs(base0.z) + abs(base1.z) + abs(base2.z));
+        Float base_scale = sqrt(row_scale * column_scale);
+        Float4 bounds = transformed_sphere(
+            shared_assembly_bounds->read(assembly_id),
+            base0, base1, base2, base_scale);
+        Float3 delta = bounds.xyz() - eye.xyz();
+        Bool within_streaming_radius = (streaming_radius <= 0.f) |
+            (length(delta) <= streaming_radius + bounds.w);
+        Bool visible = in_frustum(bounds, eye, fwd, right, up) &
+                       within_streaming_radius;
+        Bool candidate_visible = visible;
+        if_(visible & has_previous_hzb, [&] {
+            Bool hidden = hzb_occludes_bounds(
+                hzb_previous, bounds, previous_eye, previous_fwd,
+                previous_right, previous_up);
+#if NANITE_DEBUG_TIMING
+            if_(hidden, [&] {
+                vis.debug_counts->atomic(34u).fetch_add(1u);
+            });
+#endif
+            candidate_visible = !hidden;
+        });
+        if_(candidate_visible, [&] {
+            UInt4 assembly = shared_assembly_info->read(assembly_id);
+            UInt2 group_states =
+                shared_assembly_group_state_counts->read(assembly_id);
+            UInt output_part_count = max(assembly.y, assembly.w);
+            UInt group_state_count = max(group_states.x, group_states.y);
+            UInt state_base = shared_instance_counts->atomic(2u)
+                .fetch_add(group_state_count);
+            if_(state_base + group_state_count >
+                    MAX_SHARED_STATE_WORDS * 32u, [&] {
+                shared_instance_counts->atomic(3u).fetch_add(1u);
+                vis.debug_counts->atomic(23u).fetch_add(1u);
+            }).else_([&] {
+                UInt output_base = shared_instance_counts->atomic(1u)
+                    .fetch_add(output_part_count);
+                if_(output_base + output_part_count >
+                        shared_instance_capacity_value, [&] {
+                    shared_instance_counts->atomic(3u).fetch_add(1u);
+                    vis.debug_counts->atomic(23u).fetch_add(1u);
+                }).else_([&] {
+                    UInt slot = shared_instance_counts->atomic(0u)
+                        .fetch_add(1u);
+                    UInt base_index = direct_instance_count + slot;
+                    if_(slot < shared_instance_capacity_value, [&] {
+                        shared_assembly_instances->write(slot, make_uint4(
+                            assembly_id, output_base, state_base, base_index));
+                        shared_assembly_instance_cone_valid->write(
+                            base_index, cone_valid);
+                        shared_base_transforms->write(
+                            base_index * 3u + 0u, base0);
+                        shared_base_transforms->write(
+                            base_index * 3u + 1u, base1);
+                        shared_base_transforms->write(
+                            base_index * 3u + 2u, base2);
+                        shared_base_scales->write(base_index, base_scale);
+                        shared_instance_counts->atomic(4u)
+                            .fetch_max(output_base + output_part_count);
+                        shared_instance_counts->atomic(5u)
+                            .fetch_max(state_base + group_state_count);
+                        vis.debug_counts->atomic(22u).fetch_add(1u);
+                        vis.debug_counts->atomic(24u)
+                            .fetch_add(output_part_count);
+                    }).else_([&] {
+                        shared_instance_counts->atomic(3u).fetch_add(1u);
+                        vis.debug_counts->atomic(23u).fetch_add(1u);
+                    });
+                });
+            });
+        });
+    });
+
+    auto build_shared_assembly_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args) {
+        UInt count = min(shared_instance_counts->read(0u),
+                         shared_instance_capacity_value);
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(count, 1u), 1u, 1u));
+    });
+
+    auto build_shared_seed_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args) {
+        UInt count = min(shared_instance_counts->read(4u),
+                         shared_instance_capacity_value);
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(count, 1u), 1u, 1u));
+    });
+
+    auto build_shared_state_clear_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args) {
+        UInt words = min(
+            (shared_instance_counts->read(5u) + 31u) / 32u,
+            MAX_SHARED_STATE_WORDS);
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(words, 1u), 1u, 1u));
+    });
+
+    auto clear_shared_state = gpu.compile<1>([&](UInt first) {
+        set_block_size(64u, 1u, 1u);
+        UInt word = first + dispatch_id().x;
+        UInt words = min(
+            (shared_instance_counts->read(5u) + 31u) / 32u,
+            MAX_SHARED_STATE_WORDS);
+        if_(word < words, [&] {
+            shared_active->write(word, 0u);
+            shared_group_visible->write(word, 0u);
+        });
+    });
+
+    auto expand_shared_assembly_instances = gpu.compile<1>([&](
+        UInt first,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up,
+        Float streaming_radius, Float lod_pixels) {
+        set_block_size(64u, 1u, 1u);
+        UInt id = first + dispatch_id().x;
+        if_(id >= min(shared_instance_counts->read(0u),
+                      shared_instance_capacity_value), [&] { return_(); });
+        UInt4 assembly_instance = shared_assembly_instances->read(id);
+        UInt4 assembly = shared_assembly_info->read(assembly_instance.x);
+        Float4 base0 = shared_base_transforms->read(
+            assembly_instance.w * 3u + 0u);
+        Float4 base1 = shared_base_transforms->read(
+            assembly_instance.w * 3u + 1u);
+        Float4 base2 = shared_base_transforms->read(
+            assembly_instance.w * 3u + 2u);
+        Float base_scale = shared_base_scales->read(assembly_instance.w);
+        Float4 world_assembly_bounds = transformed_sphere(
+            shared_assembly_bounds->read(assembly_instance.x),
+            base0, base1, base2, base_scale);
+        Float source_error_pixels = projected_error(
+            world_assembly_bounds,
+            shared_assembly_proxy_source_errors->read(
+                assembly_instance.x) * base_scale,
+            eye, up, height);
+        UInt proxy_only = shared_assembly_proxy_only->read(
+            assembly_instance.x);
+        Bool use_proxy = (assembly.w > 0u) &
+            ((proxy_only != 0u) | (source_error_pixels <= lod_pixels));
+#if NANITE_DEBUG_TIMING
+        if_(assembly.w > 0u, [&] {
+            if_(use_proxy, [&] {
+                vis.debug_counts->atomic(20u).fetch_add(1u);
+            }).else_([&] {
+                vis.debug_counts->atomic(21u).fetch_add(1u);
+            });
+            UInt error_bin = ite(source_error_pixels < 0.5f, 0u,
+                ite(source_error_pixels < 1.f, 1u,
+                ite(source_error_pixels < 2.f, 2u,
+                ite(source_error_pixels < 4.f, 3u,
+                ite(source_error_pixels < 8.f, 4u,
+                ite(source_error_pixels < 16.f, 5u,
+                ite(source_error_pixels < 64.f, 6u, 7u)))))));
+            vis.debug_counts->atomic(25u + error_bin).fetch_add(1u);
+        });
+#endif
+        UInt selected_part_begin = assembly.x;
+        UInt selected_part_count = assembly.y;
+        Float selected_lod_bias = 0.f;
+        if_(use_proxy, [&] {
+            selected_part_begin = assembly.z;
+            selected_part_count = assembly.w;
+            selected_lod_bias = ite(
+                proxy_only != 0u, 0.f, source_error_pixels);
+        });
+        UInt max_part_count = max(assembly.y, assembly.w);
+        for (auto i : dynamic_range(max_part_count)) {
+            UInt output_id = assembly_instance.y + i;
+            if_(i < selected_part_count, [&] {
+                UInt part_id = selected_part_begin + i;
+                UInt4 part = shared_assembly_part_info->read(part_id);
+                Float4 part_bounds = transformed_sphere(
+                    shared_assembly_part_bounds->read(part_id),
+                    base0, base1, base2, base_scale);
+                Float3 camera_delta = part_bounds.xyz() - eye.xyz();
+                Bool within_streaming_radius = (streaming_radius <= 0.f) |
+                    (length(camera_delta) <= streaming_radius + part_bounds.w);
+                Bool part_visible = in_frustum(
+                    part_bounds, eye, fwd, right, up) &
+                    within_streaming_radius;
+                if_(part_visible, [&] {
+                    shared_instances->write(output_id, make_uint4(
+                        part.x, assembly_instance.z + part.z,
+                        assembly_instance.w, output_id));
+                    shared_instance_parts->write(
+                        output_id, make_uint2(
+                            part_id, part.y &
+                                shared_assembly_instance_cone_valid->read(
+                                    assembly_instance.w)));
+                    shared_instance_lod_bias->write(
+                        output_id, selected_lod_bias);
+                    vis.colors->write(
+                        output_id, shared_mesh_colors->read(part.x));
+                    Float4 part0 = shared_part_transforms->read(
+                        part_id * 3u + 0u);
+                    Float4 part1 = shared_part_transforms->read(
+                        part_id * 3u + 1u);
+                    Float4 part2 = shared_part_transforms->read(
+                        part_id * 3u + 2u);
+                    Float3 c0 = make_float3(part0.x, part1.x, part2.x);
+                    Float3 c1 = make_float3(part0.y, part1.y, part2.y);
+                    Float3 c2 = make_float3(part0.z, part1.z, part2.z);
+                    Float3 ct = make_float3(part0.w, part1.w, part2.w);
+                    Float4 out0 = make_float4(
+                        dot(base0.xyz(), c0), dot(base0.xyz(), c1),
+                        dot(base0.xyz(), c2), dot(base0.xyz(), ct) + base0.w);
+                    Float4 out1 = make_float4(
+                        dot(base1.xyz(), c0), dot(base1.xyz(), c1),
+                        dot(base1.xyz(), c2), dot(base1.xyz(), ct) + base1.w);
+                    Float4 out2 = make_float4(
+                        dot(base2.xyz(), c0), dot(base2.xyz(), c1),
+                        dot(base2.xyz(), c2), dot(base2.xyz(), ct) + base2.w);
+                    vis.transforms->write(output_id * 3u + 0u, out0);
+                    vis.transforms->write(output_id * 3u + 1u, out1);
+                    vis.transforms->write(output_id * 3u + 2u, out2);
+                    Float row_scale = max(
+                        max(abs(out0.x) + abs(out0.y) + abs(out0.z),
+                            abs(out1.x) + abs(out1.y) + abs(out1.z)),
+                        abs(out2.x) + abs(out2.y) + abs(out2.z));
+                    Float column_scale = max(
+                        max(abs(out0.x) + abs(out1.x) + abs(out2.x),
+                            abs(out0.y) + abs(out1.y) + abs(out2.y)),
+                        abs(out0.z) + abs(out1.z) + abs(out2.z));
+                    shared_instance_scales->write(
+                        output_id, sqrt(row_scale * column_scale));
+                }).else_([&] {
+                    shared_instances->write(output_id, make_uint4(
+                        INVALID, assembly_instance.z + part.z,
+                        assembly_instance.w, output_id));
+                    shared_instance_parts->write(
+                        output_id, make_uint2(INVALID, 0u));
+                    shared_instance_lod_bias->write(output_id, 0.f);
+                });
+            }).else_([&] {
+                shared_instances->write(output_id, make_uint4(
+                    INVALID, assembly_instance.z,
+                    assembly_instance.w, output_id));
+                shared_instance_parts->write(
+                    output_id, make_uint2(INVALID, 0u));
+                shared_instance_lod_bias->write(output_id, 0.f);
+            });
+        }
+    });
+
+    auto clear = gpu.compile<1>([&](UInt first, Bool reset_request_epochs,
+                                    UInt direct_instance_count,
+                                    UInt direct_group_state_count) {
+        set_block_size(64u, 1u, 1u);
+        UInt i = first + dispatch_id().x;
+
+        if_(i < pixels, [&] {
+            vis.depth->write(i, FAR_DEPTH);
+            vis.id->write(i, INVALID);
+            visibility_id_target->write(
+                make_uint2(i % width, i / width),
+                make_uint4(INVALID, FAR_DEPTH, 0u, 0u));
+        });
+
+        if_(reset_request_epochs & (i < np), [&] {
+            pages.requests->write(i, 0u);
+            pages.request_epochs->write(i, 0u);
+        });
+
+        if_(i < 4u, [&] {
+            counts->write(i, 0u);
+        });
+        if_(i < 38u, [&] {
+            vis.debug_counts->write(i, 0u);
+        });
+        if_(i == 0u, [&] {
+            shared_instance_counts->write(0u, 0u);
+            shared_instance_counts->write(1u, direct_instance_count);
+            shared_instance_counts->write(2u, direct_group_state_count);
+            shared_instance_counts->write(3u, 0u);
+            shared_instance_counts->write(4u, direct_instance_count);
+            shared_instance_counts->write(5u, direct_group_state_count);
+            shared_candidate_block_count->write(0u, 0u);
+            vis.debug_counts->write(24u, direct_instance_count);
+            shared_root_count->write(0u, 0u);
+            shared_draw_group_count->write(0u, 0u);
+            pages.request_queue_count->write(0u, 0u);
+            pages.request_queue_overflow->write(0u, 0u);
+        });
+        if_(i < shared_max_levels * 2u, [&] {
+            shared_group_queue_counts->write(i, 0u);
+        });
+    });
+
+    auto copy_visibility_ids = gpu.compile<1>([&](UInt first) {
+        set_block_size(64u, 1u, 1u);
+        UInt i = first + dispatch_id().x;
+        if_(i < pixels, [&] {
+            UInt2 xy = make_uint2(i % width, i / width);
+            UInt4 visibility = visibility_id_target->read(xy);
+            vis.id->write(i, visibility.x);
+            vis.depth->write(i, visibility.y);
+        });
+    });
+
+    auto enqueue_page_request = [&](UInt page, UInt priority, UInt epoch) {
+        // Per-page epochs deduplicate the sparse queue without clearing or
+        // reading back a scene-sized request array every frame.
+        UInt previous_epoch = pages.request_epochs->atomic(page).exchange(epoch);
+        pages.requests->atomic(page).fetch_max(priority);
+        if_(previous_epoch != epoch, [&] {
+            UInt slot = pages.request_queue_count->atomic(0u).fetch_add(1u);
+            if_(slot < pages.request_queue_capacity, [&] {
+                pages.request_queue->write(slot, page);
+            }).else_([&] {
+                pages.request_queue_overflow->atomic(0u).fetch_add(1u);
+            });
+        });
+    };
+
+    auto compact_page_requests = gpu.compile<1>([&](UInt capacity) {
+        set_block_size(64u, 1u, 1u);
+        UInt id = dispatch_id().x;
+        UInt count = min(pages.request_queue_count->read(0u), capacity);
+        if_(id >= count, [&] { return_(); });
+        UInt page = pages.request_queue->read(id);
+        pages.compact_requests->write(
+            id, make_uint2(page, pages.requests->read(page)));
+        pages.requests->write(page, 0u);
+    });
+
+    auto traverse = gpu.compile<1>([&](
+        UInt first,
+        Float4 eye,
+        Float4 fwd,
+        Float4 right,
+        Float4 up)
+    {
+        UInt id = node_order->read(first + dispatch_id().x);
+        UInt4 n = nodes->read(id);
+
+        Bool ok = true;
+
+        if_(n.x != INVALID, [&] {
+            ok = node_visible->read(n.x) != 0u;
+        });
+
+        if_(ok, [&] {
+            ok = in_frustum(
+                node_bounds->read(id),
+                eye, fwd, right, up
+            );
+        });
+
+        node_visible->write(id, cast<uint>(ok));
+
+        if_(n.y != INVALID, [&] {
+            group_visible->write(n.y, cast<uint>(ok));
+        });
+    });
+
+    auto select_groups = gpu.compile<1>([&](
+        UInt first,
+        Float4 eye,
+        Float4 up,
+        Float lod_pixels,
+        UInt request_epoch)
+    {
+        UInt id = group_order->read(first + dispatch_id().x);
+
+        UInt4 g = groups->read(id);
+
+        Float error = projected_error(
+            group_bounds->read(id),
+            group_errors->read(id),
+            eye, up, height
+        );
+
+        Bool want = (g.z == 0u) | (error > lod_pixels);
+
+        for (auto i : dynamic_range(g.z))
+        {
+            if_(active->read(parents->read(g.y+i)) == 0u, [&] {
+                want = false;
+            });
+        }
+
+        Bool resident = pages.table->read(g.x) != INVALID;
+
+        active->write(id, cast<uint>(want & resident));
+
+        if_(want & (group_visible->read(id) != 0u), [&] {
+            enqueue_page_request(
+                g.x, as<uint>(max(error, 1.f)), request_epoch);
+        });
+    });
+
+    auto select_shared_groups = gpu.compile<1>([&](
+        UInt first, UInt depth, UInt total_work,
+        UInt from_queue,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up,
+        Float lod_pixels, UInt request_epoch)
+    {
+        set_block_size(64u, 1u, 1u);
+        UInt work = first + dispatch_id().x;
+        UInt work_count = total_work;
+        if_(from_queue == 1u, [&] {
+            UInt2 queue_layout = shared_group_queue_layout->read(depth);
+            work_count = min(shared_group_queue_counts->read(depth),
+                             queue_layout.y);
+            if_(work >= work_count, [&] { return_(); });
+        }).else_([&] {
+            if_(from_queue == 2u, [&] {
+                work_count = min(shared_root_count->read(0u),
+                                 shared_root_work_capacity);
+                if_(work >= work_count, [&] { return_(); });
+            }).else_([&] {
+                if_(work >= first + total_work, [&] { return_(); });
+            });
+        });
+        UInt instance_id = 0u;
+        UInt local_group = 0u;
+        if_(from_queue == 0u, [&] {
+            UInt2 root = shared_root_work->read(work);
+            instance_id = root.x;
+            local_group = root.y;
+        }).else_([&] {
+            if_(from_queue == 1u, [&] {
+                UInt2 queue_layout = shared_group_queue_layout->read(depth);
+                UInt2 queued = shared_group_queue->read(
+                    queue_layout.x + work);
+                instance_id = queued.x;
+                local_group = queued.y;
+            }).else_([&] {
+                UInt2 root = shared_root_work->read(work);
+                instance_id = root.x;
+                local_group = root.y;
+            });
+        });
+
+        UInt4 instance = shared_instances->read(instance_id);
+        UInt4 mesh = shared_mesh_info->read(instance.x);
+        UInt group_id = mesh.x + local_group;
+        UInt4 group = shared_groups->read(group_id);
+        UInt group_depth = group.w;
+        if_(from_queue == 1u, [&] { group_depth = depth; });
+#if NANITE_DEBUG_TIMING
+        vis.debug_counts->atomic(0u).fetch_add(1u);
+#endif
+        Float4 row0 = vis.transforms->read(instance.w * 3u + 0u);
+        Float4 row1 = vis.transforms->read(instance.w * 3u + 1u);
+        Float4 row2 = vis.transforms->read(instance.w * 3u + 2u);
+        Float scale = shared_instance_scales->read(instance.w);
+        Float4 bounds = transformed_sphere(
+            shared_group_bounds->read(group_id), row0, row1, row2, scale);
+        Bool visible_group = in_frustum(bounds, eye, fwd, right, up);
+        Float error = projected_error(
+            bounds, shared_group_errors->read(group_id) * scale,
+            eye, up, height);
+        Float instance_lod_threshold = max(
+            lod_pixels - shared_instance_lod_bias->read(instance.w), 0.f);
+#if NANITE_DEBUG_TIMING
+        if_(group.z == 0u, [&] {
+            vis.debug_counts->atomic(7u).fetch_add(1u);
+        });
+#endif
+
+        Bool parents_active = true;
+        for (auto i : dynamic_range(group.z)) {
+            UInt parent = shared_parents->read(group.y + i);
+            UInt parent_local = parent - mesh.x;
+            UInt parent_state = instance.y + parent_local;
+            UInt parent_bit = 1u << (parent_state & 31u);
+            if_((shared_active->read(parent_state >> 5u) & parent_bit) == 0u,
+                [&] {
+                parents_active = false;
+            });
+        }
+        Bool want = ((group.z == 0u) |
+                     (error > instance_lod_threshold)) & parents_active;
+
+        // Request only the groups that survive the hierarchy selection. Asking
+        // for every independently desirable level floods the page pool with
+        // pages that cannot be drawn while their parent is inactive.
+        Bool request = want & visible_group;
+        Bool resident = pages.table->read(group.x) != INVALID;
+        UInt state_index = instance.y + local_group;
+        UInt state_bit = 1u << (state_index & 31u);
+        Bool group_active = want & resident;
+        UInt2 children = shared_group_children_ranges->read(group_id);
+        Bool should_refine = group_active & visible_group &
+                             (children.y > 0u);
+        UInt draw_group_slot = INVALID;
+        UInt2 group_clusters = shared_group_cluster_ranges->read(group_id);
+        if_(group_active & visible_group & (group_clusters.y > 0u), [&] {
+            draw_group_slot = shared_draw_group_count->atomic(0u).fetch_add(1u);
+            if_(draw_group_slot >= MAX_SHARED_GROUP_QUEUE_ENTRIES, [&] {
+                // Keep the nearest available parent representation active if
+                // the final cut queue fills. Descendants are not traversed.
+                group_active = false;
+                should_refine = false;
+#if NANITE_DEBUG_TIMING
+                vis.debug_counts->atomic(2u).fetch_add(1u);
+#endif
+            });
+        });
+#if NANITE_DEBUG_TIMING
+        if_(visible_group, [&] {
+            if_(group_active, [&] {
+                vis.debug_counts->atomic(3u).fetch_add(1u);
+            });
+            if_(want & !resident, [&] {
+                vis.debug_counts->atomic(6u).fetch_add(1u);
+            });
+            if_(parents_active & resident &
+                (error > instance_lod_threshold) &
+                (children.y == 0u), [&] {
+                vis.debug_counts->atomic(8u).fetch_add(1u);
+            });
+        });
+#endif
+        if_(group_active, [&] {
+            shared_active->atomic(state_index >> 5u).fetch_or(state_bit);
+        }).else_([&] {
+            shared_active->atomic(state_index >> 5u).fetch_and(~state_bit);
+        });
+        if_(visible_group, [&] {
+            shared_group_visible->atomic(state_index >> 5u).fetch_or(state_bit);
+        });
+        if_(draw_group_slot < MAX_SHARED_GROUP_QUEUE_ENTRIES, [&] {
+            shared_draw_group_queue->write(draw_group_slot,
+                make_uint2(instance_id, local_group));
+        });
+        if_(request, [&] {
+            enqueue_page_request(
+                group.x, as<uint>(max(error, 1.f)), request_epoch);
+        });
+
+        // Descend only into children whose projected error exceeds the
+        // requested threshold. Terminal roots use FLT_MAX as a marker for
+        // "no coarser parent", so the root's own error cannot decide whether
+        // any of its refinements are needed.
+        if_(should_refine, [&] {
+            for (auto i : dynamic_range(children.y)) {
+                UInt child_id = shared_group_children->read(children.x + i);
+                UInt4 child = shared_groups->read(child_id);
+                Float4 child_bounds = transformed_sphere(
+                    shared_group_bounds->read(child_id),
+                    row0, row1, row2, scale);
+                Float child_error = projected_error(
+                    child_bounds,
+                    shared_group_errors->read(child_id) * scale,
+                    eye, up, height);
+                Bool child_visible = in_frustum(
+                    child_bounds, eye, fwd, right, up);
+#if NANITE_DEBUG_TIMING
+                if_(child_visible, [&] {
+                    UInt error_bin = 0u;
+                    if_(child_error >= 0.5f, [&] { error_bin = 1u; });
+                    if_(child_error >= 1.f, [&] { error_bin = 2u; });
+                    if_(child_error >= 2.f, [&] { error_bin = 3u; });
+                    if_(child_error >= 4.f, [&] { error_bin = 4u; });
+                    if_(child_error >= 8.f, [&] { error_bin = 5u; });
+                    if_(child_error >= 16.f, [&] { error_bin = 6u; });
+                    vis.debug_counts->atomic(13u + error_bin).fetch_add(1u);
+                    if_(child_error <= lod_pixels, [&] {
+                        vis.debug_counts->atomic(5u).fetch_add(1u);
+                    });
+                });
+#endif
+                if_((child.w + 1u == group_depth) & child_visible &
+                    (child_error > instance_lod_threshold), [&] {
+                    UInt child_local = child_id - mesh.x;
+                    UInt child_state = instance.y + child_local;
+                    UInt child_bit = 1u << (child_state & 31u);
+                    UInt previous = shared_active->atomic(
+                        child_state >> 5u).fetch_or(child_bit);
+                    if_((previous & child_bit) == 0u, [&] {
+                        UInt2 queue_layout = shared_group_queue_layout->read(
+                            child.w);
+                        UInt slot = shared_group_queue_counts->atomic(
+                            child.w).fetch_add(1u);
+                        if_(slot < queue_layout.y, [&] {
+                            shared_group_queue->write(
+                                queue_layout.x + slot,
+                                make_uint2(instance_id, child_local));
+#if NANITE_DEBUG_TIMING
+                            vis.debug_counts->atomic(4u).fetch_add(1u);
+#endif
+                        }).else_([&] {
+                            shared_active->atomic(
+                                child_state >> 5u).fetch_and(~child_bit);
+                            shared_group_queue_counts->atomic(
+                                shared_max_levels + child.w).fetch_add(1u);
+#if NANITE_DEBUG_TIMING
+                            vis.debug_counts->atomic(2u).fetch_add(1u);
+#endif
+                        });
+                    });
+                });
+            }
+        });
+    });
+
+    auto seed_shared_root_work = gpu.compile<1>([&] {
+        set_block_size(64u, 1u, 1u);
+        UInt instance_id = dispatch_id().x;
+        UInt visible_count = min(shared_instance_counts->read(4u),
+                                 shared_instance_capacity_value);
+        if_(instance_id >= visible_count, [&] { return_(); });
+        UInt4 instance = shared_instances->read(instance_id);
+        if_(instance.x == INVALID, [&] { return_(); });
+        for (auto depth : range(shared_max_levels)) {
+            UInt2 roots = shared_mesh_root_group_ranges->read(
+                instance.x * shared_max_levels + depth);
+            for (auto i : dynamic_range(roots.y)) {
+                UInt slot = shared_root_count->atomic(0u).fetch_add(1u);
+                if_(slot < shared_root_work_capacity, [&] {
+                    shared_root_work->write(slot, make_uint2(
+                        instance_id, shared_mesh_root_groups->read(roots.x + i)));
+                }).else_([&] {
+#if NANITE_DEBUG_TIMING
+                    vis.debug_counts->atomic(33u).fetch_add(1u);
+#endif
+                });
+            }
+        }
+    });
+
+    auto build_shared_root_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args) {
+        UInt count = min(shared_root_count->read(0u),
+                         shared_root_work_capacity);
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(count, 1u), 1u, 1u));
+    });
+
+    auto build_shared_group_queue_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args, UInt depth)
+    {
+        UInt count = min(
+            shared_group_queue_counts->read(depth),
+            shared_group_queue_layout->read(depth).y);
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(
+            0u, make_uint3(64u, 1u, 1u),
+            make_uint3(max(count, 1u), 1u, 1u));
+    });
+
+    auto build_shared_cluster_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args)
+    {
+        UInt total = min(shared_draw_group_count->read(0u),
+                         MAX_SHARED_GROUP_QUEUE_ENTRIES);
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(total, 1u), 1u, 1u));
+    });
+
+    auto select_shared_group_clusters = gpu.compile<1>([&](
+        UInt first,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up)
+    {
+        set_block_size(64u, 1u, 1u);
+        UInt work = first + dispatch_id().x;
+        UInt queue_work_count = min(shared_draw_group_count->read(0u),
+                                    MAX_SHARED_GROUP_QUEUE_ENTRIES);
+        if_(work >= queue_work_count, [&] { return_(); });
+        UInt2 queued = shared_draw_group_queue->read(work);
+        UInt instance_id = queued.x;
+        UInt local_group = queued.y;
+
+        UInt4 instance = shared_instances->read(instance_id);
+        UInt4 mesh = shared_mesh_info->read(instance.x);
+        UInt group_id = mesh.x + local_group;
+        UInt state_index = instance.y + local_group;
+        UInt state_bit = 1u << (state_index & 31u);
+        if_(((shared_active->read(state_index >> 5u) & state_bit) == 0u) |
+            ((shared_group_visible->read(state_index >> 5u) & state_bit) == 0u),
+            [&] { return_(); });
+
+        Float4 row0 = vis.transforms->read(instance.w * 3u + 0u);
+        Float4 row1 = vis.transforms->read(instance.w * 3u + 1u);
+        Float4 row2 = vis.transforms->read(instance.w * 3u + 2u);
+        Float scale = shared_instance_scales->read(instance.w);
+        UInt2 cluster_range = shared_group_cluster_ranges->read(group_id);
+        for (auto i : dynamic_range(cluster_range.y)) {
+            UInt cluster_id = cluster_range.x + i;
+            UInt4 cluster = shared_clusters->read(cluster_id);
+#if NANITE_DEBUG_TIMING
+            vis.debug_counts->atomic(1u).fetch_add(1u);
+#endif
+            Bool keep_cluster = true;
+            if_(cluster.w != INVALID, [&] {
+                UInt refined_local = cluster.w - mesh.x;
+                UInt refined_index = instance.y + refined_local;
+                UInt refined_bit = 1u << (refined_index & 31u);
+                keep_cluster =
+                    (shared_active->read(refined_index >> 5u) & refined_bit) == 0u;
+            });
+
+            Float4 bounds = transformed_sphere(
+                shared_cluster_bounds->read(cluster_id), row0, row1, row2, scale);
+            keep_cluster = keep_cluster & in_frustum(bounds, eye, fwd, right, up);
+            Float4 cone = shared_cluster_cones->read(cluster_id);
+            Float3 axis = transformed_axis(cone.xyz(), row0, row1, row2);
+            Bool cone_culled = backface_cone_culled(
+                bounds, cone, eye.xyz(), axis,
+                shared_instance_parts->read(instance.w).y != 0u);
+            keep_cluster = keep_cluster & !cone_culled;
+            keep_cluster = keep_cluster &
+                (pages.table->read(cluster.x) != INVALID);
+
+            if_(keep_cluster, [&] {
+                UInt dst = counts->atomic(0u).fetch_add(1u);
+                if_(dst < uint(vis.capacity), [&] {
+                    UInt4 info = shared_cluster_info->read(cluster_id);
+#if NANITE_DEBUG_TIMING
+                    vis.debug_counts->atomic(9u).fetch_add(info.x);
+#endif
+                    vis.clusters->write(dst, cluster);
+                    vis.cluster_info->write(dst,
+                        make_uint4(info.x, instance.w, info.z, info.y));
+                    vis.cluster_bounds->write(dst, bounds);
+                    selected->write(dst, dst);
+                }).else_([&] {
+                    counts->atomic(3u).fetch_add(1u);
+                });
+            });
+        }
+    });
+
+    auto select_clusters = gpu.compile<1>([&](
+        Float4 eye, Float4 fwd, Float4 right, Float4 up)
+    {
+        UInt id = dispatch_id().x;
+        UInt4 cluster = vis.clusters->read(id);
+        if_((active->read(cluster.z) == 0u) |
+            (group_visible->read(cluster.z) == 0u), [&] { return_(); });
+        if_(cluster.w != INVALID, [&] {
+            if_(active->read(cluster.w) != 0u, [&] { return_(); });
+        });
+
+        Float4 bounds = cluster_bounds->read(id);
+        if_(!in_frustum(bounds, eye, fwd, right, up), [&] { return_(); });
+        UInt4 info = vis.cluster_info->read(id);
+        Float4 cone = cluster_cones->read(id);
+        Float4 row0 = vis.transforms->read(info.y * 3u + 0u);
+        Float4 row1 = vis.transforms->read(info.y * 3u + 1u);
+        Float4 row2 = vis.transforms->read(info.y * 3u + 2u);
+        Bool cone_culled = backface_cone_culled(
+            bounds, cone, eye.xyz(), transformed_axis(cone.xyz(), row0, row1, row2),
+            transform_cone_valid->read(info.y) != 0u);
+        if_(cone_culled, [&] { return_(); });
+
+        UInt dst = counts->atomic(0u).fetch_add(1u);
+        if_(dst < uint(vis.capacity), [&] {
+            selected->write(dst, id);
+        }).else_([&] {
+            counts->atomic(3u).fetch_add(1u);
+        });
+    });
+
+    auto args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args, UInt count_index)
+    {
+        dispatch_args.set_dispatch_count(1u);
+        UInt count = min(counts->read(count_index), uint(vis.capacity));
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(count, 1u), 1u, 1u));
+    });
+
+    auto hzb_occludes = [&](auto &pyramid, UInt cid,
+        Float4 eye, Float4 fwd, Float4 right, Float4 up)
+    {
+        return hzb_occludes_bounds(
+            pyramid, vis.cluster_bounds->read(cid), eye, fwd, right, up);
+    };
+
+    auto clear_raster_buckets = gpu.compile<1>([&]() {
+        UInt bucket = dispatch_id().x;
+        if_(bucket < RASTER_TRIANGLE_BUCKET_COUNT, [&] {
+            raster_bucket_counts->write(bucket, 0u);
+            raster_bucket_write_counts->write(bucket, 0u);
+        });
+    });
+
+    auto build_raster_bucket_offsets = gpu.compile<1>([&]() {
+        UInt offset = 0u;
+        for (auto bucket : range(RASTER_TRIANGLE_BUCKET_COUNT)) {
+            raster_bucket_offsets->write(bucket, offset);
+            raster_bucket_write_counts->write(bucket, 0u);
+            offset += raster_bucket_counts->read(bucket);
+        }
+    });
+
+    auto build_raster_scatter_args = gpu.compile<1>([&](
+        IndirectDispatchBufferVar dispatch_args, UInt count_index)
+    {
+        UInt count = min(counts->read(count_index), uint(vis.capacity));
+        UInt workgroups = count / 64u + cast<uint>((count % 64u) != 0u);
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(max(workgroups, 1u), 1u, 1u));
+    });
+
+    auto scatter_raster_buckets = gpu.compile<1>([&](UInt source_index) {
+        set_block_size(64u, 1u, 1u);
+        UInt i = dispatch_id().x;
+        UInt count_index = ite(source_index == 0u, 1u, 2u);
+        UInt count = min(counts->read(count_index), uint(vis.capacity));
+        Bool active = i < count;
+        UInt cid = INVALID;
+        UInt triangle_count = 1u;
+        UInt bucket = 0u;
+        UInt page_base = INVALID;
+        UInt first_triangle = 0u;
+        if_(active, [&] {
+            if_(source_index == 0u, [&] {
+                cid = visible->read(i);
+            }).else_([&] {
+                cid = recovery->read(i);
+            });
+            UInt4 cluster = vis.clusters->read(cid);
+            UInt4 info = vis.cluster_info->read(cid);
+            triangle_count = max(info.x, 1u);
+            bucket = min(
+                (triangle_count - 1u) / RASTER_TRIANGLES_PER_BUCKET,
+                RASTER_TRIANGLE_BUCKET_COUNT - 1u);
+            UInt page_slot = pages.table->read(cluster.x);
+            page_base = ite(page_slot == INVALID, INVALID,
+                (page_slot + cluster.y) * 256u);
+            first_triangle = info.y;
+        });
+
+        UInt lane = thread_x();
+        Shared<uint> local_buckets{64u};
+        Shared<uint> local_bucket_bases{RASTER_TRIANGLE_BUCKET_COUNT};
+        local_buckets[lane] = ite(active, bucket, INVALID);
+        sync_block();
+
+        // Count each of the 32 buckets from the workgroup's lane values. This
+        // avoids serializing a shared-memory atomic on the common tiny-cluster
+        // bucket, which is especially costly for foliage-heavy views.
+        if_(lane < RASTER_TRIANGLE_BUCKET_COUNT, [&] {
+            UInt local_count = 0u;
+            for (auto j : range(64u)) {
+                local_count += cast<uint>(local_buckets.read(j) == lane);
+            }
+            if_(local_count > 0u, [&] {
+                UInt base = raster_bucket_write_counts->atomic(lane)
+                    .fetch_add(local_count);
+                local_bucket_bases[lane] = base;
+            });
+        });
+        sync_block();
+
+        if_(active, [&] {
+            UInt local_index = 0u;
+            for (auto j : range(64u)) {
+                local_index += cast<uint>((j < lane) &
+                    (local_buckets.read(j) == bucket));
+            }
+            UInt bucket_index = local_bucket_bases.read(bucket) + local_index;
+            raster_bucket_clusters->write(
+                raster_bucket_offsets->read(bucket) + bucket_index,
+                make_uint4(page_base, first_triangle, triangle_count,
+                           cid * LANES));
+        });
+    });
+
     auto build_raster_draw_args = gpu.compile<1>([&]() {
         UInt record = dispatch_id().x;
-        if_(record < 2u, [&] {
+        if_(record < RASTER_TRIANGLE_BUCKET_COUNT, [&] {
             UInt base = record * 4u;
-            raster_draw_args->write(base + 0u, LANES * 3u);
-            raster_draw_args->write(base + 1u,
-                min(counts->read(record + 1u), uint(vis.capacity)));
+            UInt vertex_count =
+                min((record + 1u) * RASTER_TRIANGLES_PER_BUCKET, LANES) * 3u;
+            UInt instance_count = min(
+                raster_bucket_counts->read(record), uint(vis.capacity));
+            raster_draw_args->write(base + 0u, vertex_count);
+            raster_draw_args->write(base + 1u, instance_count);
             raster_draw_args->write(base + 2u, 0u);
-            raster_draw_args->write(base + 3u, 0u);
+            UInt first_instance = raster_indirect_base_instance
+                ? raster_bucket_offsets->read(record)
+                : 0u;
+            raster_draw_args->write(base + 3u, first_instance);
+#if NANITE_DEBUG_TIMING
+            vis.debug_counts->atomic(12u).fetch_add(
+                vertex_count * instance_count);
+#endif
         });
     });
 
     auto hzb_base = gpu.compile<1>([&]() {
         UInt i = dispatch_id().x;
-        hzb_current->write(i, vis.depth->read(i));
+        UInt2 xy = make_uint2(i % width, i / width);
+        hzb_current->write(i, visibility_id_target->read(xy).y);
     });
 
     auto hzb_reduce = gpu.compile<2>([&](UInt level) {
@@ -13923,19 +16211,29 @@ static auto setup(
     });
 
     auto hzb_cull = gpu.compile<1>([&](
-        Bool has_previous, Float4 eye, Float4 fwd, Float4 right, Float4 up)
+        Bool has_previous, Float4 previous_eye, Float4 previous_fwd,
+        Float4 previous_right, Float4 previous_up)
     {
         UInt i = dispatch_id().x;
         if_(i >= min(counts->read(0u), uint(vis.capacity)), [&] { return_(); });
         UInt cid = selected->read(i);
         Bool hidden = false;
         if_(has_previous, [&] {
-            hidden = hzb_occludes(hzb_previous, cid, eye, fwd, right, up);
+            hidden = hzb_occludes(hzb_previous, cid,
+                previous_eye, previous_fwd, previous_right, previous_up);
         });
         visible_flags->write(i, cast<uint>(hidden));
         if_(!hidden, [&] {
             UInt dst = counts->atomic(1u).fetch_add(1u);
             visible->write(dst, cid);
+            UInt triangle_count = max(vis.cluster_info->read(cid).x, 1u);
+            UInt bucket = min(
+                (triangle_count - 1u) / RASTER_TRIANGLES_PER_BUCKET,
+                RASTER_TRIANGLE_BUCKET_COUNT - 1u);
+            raster_bucket_counts->atomic(bucket).fetch_add(1u);
+#if NANITE_DEBUG_TIMING
+            vis.debug_counts->atomic(10u).fetch_add(triangle_count);
+#endif
         });
     });
 
@@ -13950,13 +16248,23 @@ static auto setup(
         if_(!hidden, [&] {
             UInt dst = counts->atomic(2u).fetch_add(1u);
             recovery->write(dst, cid);
+            UInt triangle_count = max(vis.cluster_info->read(cid).x, 1u);
+            UInt bucket = min(
+                (triangle_count - 1u) / RASTER_TRIANGLES_PER_BUCKET,
+                RASTER_TRIANGLE_BUCKET_COUNT - 1u);
+            raster_bucket_counts->atomic(bucket).fetch_add(1u);
+#if NANITE_DEBUG_TIMING
+            vis.debug_counts->atomic(11u).fetch_add(triangle_count);
+#endif
         });
     });
 
     auto make_hardware_draw = [
-        raster_shader, &pages, &vis, raster_draw_args,
-        depth_attachment, mesh_format, raster_state, width, height
-    ](const Buffer<uint> &list, uint args_record,
+      raster_shader, &pages, &vis, raster_draw_args, raster_bucket_offsets,
+        raster_indirect_base_instance,
+        visibility_id_target, depth_attachment, mesh_format, raster_state,
+        width, height
+    ](const Buffer<uint4> &list, uint args_record,
       const nanite_camera &camera) mutable {
         RasterCameraConstants constants{};
         std::copy_n(camera.position, 3u, constants.eye);
@@ -13969,6 +16277,7 @@ static auto setup(
         constants.up[3] = camera.tan_half_fov_y;
         constants.width = width;
         constants.height = height;
+        constants.padding[0] = args_record;
 
         auto launcher = raster_shader->launcher();
         auto bindings = raster_shader->bindings();
@@ -13979,20 +16288,16 @@ static auto setup(
                     case 0u:
                         launcher.add_buffer_by_index(i, list.view(), Usage::READ);
                         break;
-                    case 1u:
-                        launcher.add_buffer_by_index(i, vis.clusters.view(), Usage::READ);
-                        break;
-                    case 2u:
-                        launcher.add_buffer_by_index(i, vis.cluster_info.view(), Usage::READ);
-                        break;
-                    case 3u:
-                        launcher.add_buffer_by_index(i, pages.table.view(), Usage::READ);
-                        break;
                     case 4u:
                         launcher.add_buffer_by_index(i, pages.pool.view(), Usage::READ);
                         break;
                     case 5u:
                         launcher.add_buffer_by_index(i, vis.transforms.view(), Usage::READ);
+                        break;
+                    case 8u:
+                        if (!raster_indirect_base_instance)
+                            launcher.add_buffer_by_index(
+                                i, raster_bucket_offsets.view(), Usage::READ);
                         break;
                     default:
                         throw std::runtime_error(
@@ -14002,9 +16307,6 @@ static auto setup(
                 switch (binding.register_index) {
                     case 6u:
                         launcher.add_buffer_by_index(i, vis.depth.view(), Usage::READ_WRITE);
-                        break;
-                    case 7u:
-                        launcher.add_buffer_by_index(i, vis.id.view(), Usage::READ_WRITE);
                         break;
                     default:
                         throw std::runtime_error(
@@ -14020,10 +16322,18 @@ static auto setup(
         luisa::vector<RasterMesh> scene;
         scene.emplace_back(
             luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
+        if (raster_indirect_base_instance) {
+            return std::move(launcher).draw_indirect_batch(
+                std::move(scene), raster_draw_args.view(),
+                RASTER_TRIANGLE_BUCKET_COUNT,
+                4u * sizeof(uint32_t), mesh_format,
+                Viewport{0u, 0u, width, height}, raster_state,
+                &depth_attachment, visibility_id_target.view());
+        }
         return std::move(launcher).draw_indirect(
             std::move(scene), raster_draw_args.view(size_t(args_record) * 4u, 4u),
             mesh_format, Viewport{0u, 0u, width, height}, raster_state,
-            &depth_attachment);
+            &depth_attachment, visibility_id_target.view());
     };
 
 #if NANITE_DEBUG_TIMING
@@ -14032,12 +16342,41 @@ static auto setup(
             std::to_string(handle) + ":" + name;
         (void)gpu.query(luisa::string_view{query});
     };
+    label_shader("NaniteCullSharedAssemblies",
+                 cull_shared_assembly_candidates.handle());
+    label_shader("NaniteCullSharedCandidateBlocks",
+                 cull_shared_candidate_blocks.handle());
+    label_shader("NaniteBuildSharedCandidateArgs",
+                 build_shared_candidate_args.handle());
+    label_shader("NaniteClearSharedState", clear_shared_state.handle());
     label_shader("NaniteClear", clear.handle());
+    label_shader("NanitePackVisibilityIds", copy_visibility_ids.handle());
     label_shader("NaniteTraverse", traverse.handle());
     label_shader("NaniteSelectGroups", select_groups.handle());
     label_shader("NaniteSelectClusters", select_clusters.handle());
     label_shader("NaniteSelectSharedGroups", select_shared_groups.handle());
-    label_shader("NaniteSelectSharedClusters", select_shared_clusters.handle());
+    label_shader("NaniteSelectSharedGroupClusters",
+                 select_shared_group_clusters.handle());
+    label_shader("NaniteExpandSharedAssemblies",
+                 expand_shared_assembly_instances.handle());
+    label_shader("NaniteSeedSharedRoots", seed_shared_root_work.handle());
+    label_shader("NaniteBuildSharedRootArgs", build_shared_root_args.handle());
+    label_shader("NaniteBuildSharedAssemblyArgs",
+                 build_shared_assembly_args.handle());
+    label_shader("NaniteBuildSharedSeedArgs", build_shared_seed_args.handle());
+    label_shader("NaniteBuildSharedStateClearArgs",
+                 build_shared_state_clear_args.handle());
+    label_shader("NaniteBuildSharedGroupQueueArgs",
+                 build_shared_group_queue_args.handle());
+    label_shader("NaniteClearRasterBuckets", clear_raster_buckets.handle());
+    label_shader("NaniteCompactPageRequests",
+                 compact_page_requests.handle());
+    label_shader("NaniteRasterBucketOffsets",
+                 build_raster_bucket_offsets.handle());
+    label_shader("NaniteBuildRasterScatterArgs",
+                 build_raster_scatter_args.handle());
+    label_shader("NaniteScatterRasterBuckets",
+                 scatter_raster_buckets.handle());
     label_shader("NaniteArgs", args.handle());
     label_shader("NaniteRasterDrawArgs", build_raster_draw_args.handle());
     label_shader("NaniteHardwareRaster", raster_shader->handle());
@@ -14071,7 +16410,23 @@ static auto setup(
         group_visible,
         active,
         shared_mesh_info,
+        shared_mesh_colors,
         shared_instances,
+        shared_assembly_part_info,
+        shared_assembly_info,
+        shared_assembly_group_state_counts,
+        shared_assembly_proxy_only,
+        shared_assembly_bounds,
+        shared_assembly_proxy_source_errors,
+        shared_assembly_instances,
+        shared_assembly_instance_cone_valid,
+        shared_assembly_candidate_words,
+        shared_candidate_block_map,
+        shared_candidate_block_bounds,
+        shared_candidate_block_queue,
+        shared_candidate_block_count,
+        shared_candidate_indirect,
+        shared_instance_counts,
         shared_groups,
         shared_group_bounds,
         shared_group_errors,
@@ -14080,17 +16435,48 @@ static auto setup(
         shared_cluster_info,
         shared_cluster_bounds,
         shared_cluster_cones,
+        shared_part_transforms,
+        shared_assembly_part_bounds,
         shared_instance_scales,
-        shared_group_order,
-        shared_mesh_group_ranges,
+        shared_instance_parts,
+        shared_instance_lod_bias,
+        shared_base_transforms,
+        shared_base_scales,
+        cull_shared_assembly_candidates,
+        build_shared_assembly_args,
+        build_shared_seed_args,
+        build_shared_state_clear_args,
+        clear_shared_state,
+        expand_shared_assembly_instances,
+        shared_mesh_root_group_ranges,
+        shared_mesh_root_groups,
+        shared_root_work,
+        shared_root_count,
+        shared_root_indirect,
+        seed_shared_root_work,
+        build_shared_root_args,
+        shared_group_children,
+        shared_group_children_ranges,
+        shared_group_cluster_ranges,
         shared_active,
         shared_group_visible,
+        shared_group_queue,
+        shared_group_queue_layout,
+        shared_group_queue_counts,
+        shared_draw_group_queue,
+        shared_draw_group_count,
         shared_selection_indirect,
+        shared_cluster_indirect,
         selected,
         visible,
         recovery,
         visible_flags,
+        raster_bucket_clusters,
+        raster_bucket_counts,
+        raster_bucket_offsets,
+        raster_bucket_write_counts,
         counts,
+        vis.debug_counts,
         raster_draw_args,
         indirect,
         mip_info,
@@ -14103,26 +16489,48 @@ static auto setup(
     };
 
     std::vector<uint4> frame_shared_instances;
+    frame_shared_instances.reserve(std::min<size_t>(
+        shared_instance_capacity_value, 4096u));
+    std::vector<uint2> frame_candidate_block_map;
+    std::vector<float4> frame_candidate_block_bounds;
+    std::vector<CandidateUpload> frame_candidate_uploads;
+    AssemblyCandidateCache assembly_candidate_cache(
+        shared_assembly_candidate_capacity);
+    std::vector<uint2> frame_shared_parts;
+    std::vector<float> frame_shared_lod_bias;
     std::vector<float4> frame_shared_transforms;
+    frame_shared_transforms.reserve(std::min<size_t>(
+        shared_instance_capacity_value, 4096u) * 3u);
+    std::vector<float> frame_shared_scales;
     std::vector<float4> frame_shared_colors;
-    std::vector<float> frame_shared_instance_scales;
-    frame_shared_instances.reserve(shared_instance_capacity_value);
-    frame_shared_transforms.reserve(size_t(shared_instance_capacity_value) * 3u);
-    frame_shared_colors.reserve(shared_instance_capacity_value);
-    frame_shared_instance_scales.reserve(shared_instance_capacity_value);
+    std::vector<uint8_t> chunk_proxy_state(scene.chunks.size(), 0u);
 
     return [=, &stream, &scene, &pages, &vis,
             frame_shared_instances = std::move(frame_shared_instances),
+            frame_candidate_block_map = std::move(frame_candidate_block_map),
+            frame_candidate_block_bounds =
+                std::move(frame_candidate_block_bounds),
+            frame_candidate_uploads = std::move(frame_candidate_uploads),
+            assembly_candidate_cache = std::move(assembly_candidate_cache),
+            frame_shared_parts = std::move(frame_shared_parts),
+            frame_shared_lod_bias = std::move(frame_shared_lod_bias),
             frame_shared_transforms = std::move(frame_shared_transforms),
+            frame_shared_scales = std::move(frame_shared_scales),
             frame_shared_colors = std::move(frame_shared_colors),
-            frame_shared_instance_scales = std::move(frame_shared_instance_scales),
             shared_spatial_chunk_index = std::move(shared_spatial_chunk_index),
             spatial_large_chunk_flags = std::move(spatial_large_chunk_flags),
             spatial_large_chunks = std::move(spatial_large_chunks),
             unindexed_chunks = std::move(unindexed_chunks),
+            chunk_proxy_state = std::move(chunk_proxy_state),
             shared_spatial_chunk_size = shared_spatial_chunk_size,
             spatial_query_margin = spatial_query_margin,
-            history_valid = false](
+            history_valid = false,
+            capacity_fallback_warned = false,
+            previous_camera = nanite_camera{},
+            previous_lod_pixels = std::numeric_limits<float>::quiet_NaN(),
+            previous_streaming_radius = std::numeric_limits<float>::quiet_NaN(),
+            previous_residency_revision = pages.revision,
+            request_epoch = 0u](
         const nanite_camera &camera, float lod_pixels, float streaming_radius) mutable {
         (void)keep_alive;
 
@@ -14131,16 +16539,69 @@ static auto setup(
         auto right = f4(camera.right[0], camera.right[1], camera.right[2],
                         camera.tan_half_fov_y * float(width) / float(height));
         auto up = f4(camera.up[0], camera.up[1], camera.up[2], camera.tan_half_fov_y);
+        auto previous_eye = f4(previous_camera.position[0],
+            previous_camera.position[1], previous_camera.position[2],
+            previous_camera.near_plane);
+        auto previous_fwd = f4(previous_camera.forward[0],
+            previous_camera.forward[1], previous_camera.forward[2]);
+        auto previous_right = f4(previous_camera.right[0],
+            previous_camera.right[1], previous_camera.right[2],
+            previous_camera.tan_half_fov_y * float(width) / float(height));
+        auto previous_up = f4(previous_camera.up[0], previous_camera.up[1],
+            previous_camera.up[2], previous_camera.tan_half_fov_y);
+        auto same3 = [](const float *a, const float *b) {
+            return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+        };
+        const bool same_camera = history_valid &&
+            same3(camera.position, previous_camera.position) &&
+            same3(camera.forward, previous_camera.forward) &&
+            same3(camera.right, previous_camera.right) &&
+            same3(camera.up, previous_camera.up) &&
+            camera.near_plane == previous_camera.near_plane &&
+            camera.tan_half_fov_y == previous_camera.tan_half_fov_y;
+        const bool early_hzb_valid = same_camera &&
+            lod_pixels == previous_lod_pixels &&
+            streaming_radius == previous_streaming_radius &&
+            pages.revision == previous_residency_revision;
+        const bool reset_request_epochs =
+            request_epoch == std::numeric_limits<uint>::max();
+        request_epoch = reset_request_epochs ? 1u : request_epoch + 1u;
 
         uint visible_chunk_count = 0u;
+        uint visible_instance_overflow = 0u;
+        uint aggregate_chunk_count = 0u;
+        uint aggregate_proxy_candidates = 0u;
+        uint aggregate_proxy_rejected = 0u;
+        uint aggregate_proxy_error_bins[8]{};
+        uint capacity_fallback_chunks = 0u;
+        float capacity_fallback_error_pixels_max = 0.f;
+        bool capacity_overflow_predicted = false;
+        uint64_t visible_root_work_bound = 0u;
+        uint frame_output_instance_count = 0u;
+        uint64_t frame_group_state_count = 0u;
+        uint64_t visible_assembly_candidate_count = 0u;
+        uint64_t frame_assembly_candidate_count = 0u;
+        const CpuFrustum camera_frustum = make_cpu_frustum(
+            camera, width, height, streaming_radius);
         frame_shared_instances.clear();
+        frame_candidate_block_map.clear();
+        frame_candidate_block_bounds.clear();
+        frame_candidate_uploads.clear();
+        frame_shared_parts.clear();
+        frame_shared_lod_bias.clear();
         frame_shared_transforms.clear();
+        frame_shared_scales.clear();
         frame_shared_colors.clear();
-        frame_shared_instance_scales.clear();
         if (shared) {
+            assembly_candidate_cache.begin_frame();
+#if NANITE_DEBUG_TIMING
+            const auto chunk_cull_begin = debug_clock::now();
+#endif
             struct VisibleChunk {
                 float distance_squared;
                 uint id;
+                bool aggregate;
+                float aggregate_error_pixels;
             };
             std::vector<VisibleChunk> visible_chunks;
             visible_chunks.reserve(4096u);
@@ -14152,13 +16613,33 @@ static auto setup(
                 const float dy = bounds.y - camera.position[1];
                 const float dz = bounds.z - camera.position[2];
                 const float distance_squared = dx * dx + dy * dy + dz * dz;
-                const bool in_frustum = sphere_in_frustum_cpu(
-                    camera, bounds, width, height, 0.f);
-                const bool in_streaming_radius = streaming_radius <= 0.f ||
-                    distance_squared <= (streaming_radius + bounds.w) *
-                                        (streaming_radius + bounds.w);
-                if (in_frustum && in_streaming_radius)
-                    visible_chunks.push_back({distance_squared, chunk_id});
+                if (!sphere_in_frustum_cpu(camera_frustum, bounds))
+                    return;
+                const auto &chunk = scene.chunks[chunk_id];
+                bool use_aggregate = false;
+                float aggregate_error_pixels =
+                    std::numeric_limits<float>::infinity();
+                if (chunk.aggregate_assembly != INVALID) {
+                    aggregate_error_pixels = projected_error_cpu(
+                        bounds, chunk.aggregate_error, camera, height);
+                    const float threshold = chunk_proxy_state[chunk_id]
+                        ? lod_pixels : lod_pixels * .9f;
+                    use_aggregate = aggregate_error_pixels <= threshold;
+                    ++aggregate_proxy_candidates;
+                    const uint error_bin = aggregate_error_pixels < 0.5f ? 0u :
+                        aggregate_error_pixels < 1.f ? 1u :
+                        aggregate_error_pixels < 2.f ? 2u :
+                        aggregate_error_pixels < 4.f ? 3u :
+                        aggregate_error_pixels < 8.f ? 4u :
+                        aggregate_error_pixels < 16.f ? 5u :
+                        aggregate_error_pixels < 64.f ? 6u : 7u;
+                    ++aggregate_proxy_error_bins[error_bin];
+                    if (!use_aggregate) ++aggregate_proxy_rejected;
+                }
+                chunk_proxy_state[chunk_id] = uint8_t(use_aggregate);
+                visible_chunks.push_back({
+                    distance_squared, chunk_id, use_aggregate,
+                    aggregate_error_pixels});
             };
 
             const double query_radius = double(streaming_radius) +
@@ -14213,90 +16694,439 @@ static auto setup(
                 [](const VisibleChunk &a, const VisibleChunk &b) {
                     return a.distance_squared < b.distance_squared;
                 });
+#if NANITE_DEBUG_TIMING
+            if (timings)
+                timings->cpu_chunk_cull_ms =
+                    debug_elapsed_ms(chunk_cull_begin);
+            const auto instance_lod_begin = debug_clock::now();
+#endif
+            // Reserve enough bounded transient storage before the GPU expands
+            // assembly parts. If the requested cut cannot fit, replace the
+            // lowest-error eligible spatial chunks with their complete
+            // aggregate representation. This preserves a coarse representation
+            // instead of allowing the GPU expansion queue to drop whole
+            // assemblies when the configured capacity is reached.
+            uint64_t estimated_output_parts = 0u;
+            uint64_t estimated_group_states = 0u;
+            uint64_t estimated_assembly_candidates = 0u;
+            uint64_t estimated_root_work = 0u;
+            auto accumulate_capacity = [](uint64_t &total, uint64_t value,
+                                          const char *message) {
+                require(value <= std::numeric_limits<uint64_t>::max() - total,
+                        message);
+                total += value;
+            };
             for (const auto &visible_chunk : visible_chunks) {
-                if (frame_shared_instances.size() >=
-                    shared_instance_capacity_value)
-                    break;
+                const auto &chunk = scene.chunks[visible_chunk.id];
+                accumulate_capacity(estimated_output_parts,
+                    visible_chunk.aggregate
+                        ? chunk.aggregate_output_part_bound
+                        : chunk.output_part_bound,
+                    "Visible output-part estimate overflow");
+                accumulate_capacity(estimated_group_states,
+                    visible_chunk.aggregate
+                        ? chunk.aggregate_group_state_bound
+                        : chunk.group_state_bound,
+                    "Visible group-state estimate overflow");
+                accumulate_capacity(estimated_assembly_candidates,
+                    visible_chunk.aggregate ? 1u : chunk.assemblies.size(),
+                    "Visible assembly-candidate estimate overflow");
+                accumulate_capacity(estimated_root_work,
+                    visible_chunk.aggregate
+                        ? chunk.aggregate_root_work_bound
+                        : chunk.root_work_bound,
+                    "Visible root-work estimate overflow");
+            }
+            const uint64_t output_part_limit =
+                shared_instance_capacity_value;
+            const uint64_t group_state_limit = MAX_SHARED_GROUP_STATES;
+            const uint64_t assembly_candidate_limit =
+                shared_assembly_candidate_capacity;
+            auto over_capacity = [&] {
+                return estimated_output_parts > output_part_limit ||
+                       estimated_group_states > group_state_limit ||
+                       estimated_assembly_candidates >
+                           assembly_candidate_limit ||
+                       estimated_root_work > shared_root_work_capacity;
+            };
+            if (over_capacity()) {
+                std::vector<size_t> fallback_candidates;
+                fallback_candidates.reserve(visible_chunks.size());
+                for (size_t i = 0u; i < visible_chunks.size(); ++i) {
+                    const auto &visible_chunk = visible_chunks[i];
+                    const auto &chunk = scene.chunks[visible_chunk.id];
+                    if (visible_chunk.aggregate ||
+                        chunk.aggregate_assembly == INVALID ||
+                        chunk.aggregate_output_part_bound >
+                            chunk.output_part_bound ||
+                        chunk.aggregate_group_state_bound >
+                            chunk.group_state_bound ||
+                        chunk.aggregate_root_work_bound >
+                            chunk.root_work_bound)
+                        continue;
+                    const bool reduces_output =
+                        chunk.aggregate_output_part_bound <
+                            chunk.output_part_bound;
+                    const bool reduces_state =
+                        chunk.aggregate_group_state_bound <
+                            chunk.group_state_bound;
+                    const bool reduces_candidates =
+                        chunk.assemblies.size() > 1u;
+                    const bool reduces_root_work =
+                        chunk.aggregate_root_work_bound <
+                            chunk.root_work_bound;
+                    if (reduces_output || reduces_state ||
+                        reduces_candidates || reduces_root_work)
+                        fallback_candidates.push_back(i);
+                }
+                std::sort(fallback_candidates.begin(),
+                    fallback_candidates.end(), [&](size_t a, size_t b) {
+                        const auto &left = visible_chunks[a];
+                        const auto &right = visible_chunks[b];
+                        if (left.aggregate_error_pixels !=
+                            right.aggregate_error_pixels)
+                            return left.aggregate_error_pixels <
+                                   right.aggregate_error_pixels;
+                        const auto &left_chunk = scene.chunks[left.id];
+                        const auto &right_chunk = scene.chunks[right.id];
+                        const uint64_t left_saving =
+                            (left_chunk.output_part_bound -
+                             left_chunk.aggregate_output_part_bound) +
+                            (left_chunk.group_state_bound -
+                             left_chunk.aggregate_group_state_bound) +
+                            (left_chunk.root_work_bound -
+                             left_chunk.aggregate_root_work_bound) +
+                            left_chunk.assemblies.size() - 1u;
+                        const uint64_t right_saving =
+                            (right_chunk.output_part_bound -
+                             right_chunk.aggregate_output_part_bound) +
+                            (right_chunk.group_state_bound -
+                             right_chunk.aggregate_group_state_bound) +
+                            (right_chunk.root_work_bound -
+                             right_chunk.aggregate_root_work_bound) +
+                            right_chunk.assemblies.size() - 1u;
+                        return left_saving > right_saving;
+                    });
+                for (size_t index : fallback_candidates) {
+                    if (!over_capacity()) break;
+                    auto &visible_chunk = visible_chunks[index];
+                    const auto &chunk = scene.chunks[visible_chunk.id];
+                    estimated_output_parts -=
+                        chunk.output_part_bound -
+                        chunk.aggregate_output_part_bound;
+                    estimated_group_states -=
+                        chunk.group_state_bound -
+                        chunk.aggregate_group_state_bound;
+                    estimated_root_work -=
+                        chunk.root_work_bound -
+                        chunk.aggregate_root_work_bound;
+                    estimated_assembly_candidates -=
+                        chunk.assemblies.size() - 1u;
+                    visible_chunk.aggregate = true;
+                    chunk_proxy_state[visible_chunk.id] = 1u;
+                    ++capacity_fallback_chunks;
+                    capacity_fallback_error_pixels_max = std::max(
+                        capacity_fallback_error_pixels_max,
+                        visible_chunk.aggregate_error_pixels);
+                }
+            }
+            capacity_overflow_predicted = over_capacity();
+            visible_root_work_bound = estimated_root_work;
+            require(!capacity_overflow_predicted,
+                    "Visible Jungle Ruins work exceeds Nanite's bounded GPU "
+                    "capacity and no eligible chunk aggregates remain; "
+                    "increase visible_cluster_capacity or split the scene");
+            if (capacity_fallback_chunks != 0u &&
+                capacity_fallback_error_pixels_max > lod_pixels &&
+                !capacity_fallback_warned) {
+                std::fprintf(stderr,
+                    "[nanite] coarsening %u spatial chunks to stay within "
+                    "the %u-part/root-work capacity; peak aggregate error %.3f px "
+                    "exceeds requested %.3f px LOD\n",
+                    capacity_fallback_chunks,
+                    shared_instance_capacity_value,
+                    capacity_fallback_error_pixels_max, lod_pixels);
+                capacity_fallback_warned = true;
+            }
+            auto append_visible_instance = [&](
+                uint mesh_id, uint base_transform, uint part_id,
+                uint cone_valid) {
+                require(frame_output_instance_count <
+                            shared_instance_capacity_value,
+                        "Visible instance capacity exceeded; increase "
+                        "visible_cluster_capacity or reduce streaming_radius");
+                const auto &asset = scene.assets[mesh_id];
+                require(asset.groups.size() <= MAX_SHARED_GROUP_STATES -
+                            frame_group_state_count,
+                        "Visible shared hierarchy exceeds the 64M group-state limit; "
+                        "reduce the visible instance capacity or streaming radius");
+                uint frame_instance_index = narrow(
+                    frame_shared_instances.size());
+                frame_shared_instances.push_back(u4(
+                    mesh_id,
+                    static_cast<uint>(frame_group_state_count),
+                    base_transform, frame_instance_index));
+                frame_shared_parts.push_back(u2(part_id, cone_valid));
+                frame_shared_lod_bias.push_back(0.f);
+                frame_shared_colors.push_back(asset.color);
+                frame_group_state_count += asset.groups.size();
+                ++frame_output_instance_count;
+            };
+            for (const auto &visible_chunk : visible_chunks) {
+                const auto &chunk = scene.chunks[visible_chunk.id];
+                const size_t assembly_count = visible_chunk.aggregate
+                    ? 1u : chunk.assemblies.size();
+                require(chunk.assemblies.size() <=
+                            std::numeric_limits<uint64_t>::max() -
+                                visible_assembly_candidate_count,
+                        "Visible assembly candidate count overflow");
+                visible_assembly_candidate_count += chunk.assemblies.size();
+                require(assembly_count <=
+                            std::numeric_limits<uint64_t>::max() -
+                                frame_assembly_candidate_count,
+                        "GPU assembly candidate count overflow");
+                frame_assembly_candidate_count += assembly_count;
+                aggregate_chunk_count += uint(visible_chunk.aggregate);
+            }
+            require(frame_assembly_candidate_count <=
+                        shared_assembly_candidate_capacity,
+                    "Visible assembly candidate queue capacity exceeded; "
+                    "increase visible_cluster_capacity");
+            frame_candidate_block_map.reserve(std::min<size_t>(
+                shared_candidate_block_capacity,
+                size_t((frame_assembly_candidate_count +
+                    SHARED_CANDIDATE_BLOCK_SIZE - 1u) /
+                    SHARED_CANDIDATE_BLOCK_SIZE) +
+                    visible_chunks.size() + 1u));
+            frame_candidate_block_bounds.reserve(
+                frame_candidate_block_map.capacity());
+            for (const auto &visible_chunk : visible_chunks) {
+                const auto &chunk = scene.chunks[visible_chunk.id];
+                const uint candidate_count = visible_chunk.aggregate
+                    ? 1u : narrow(chunk.assemblies.size());
+                if (candidate_count) {
+                    assembly_candidate_cache.touch(
+                        (uint64_t(visible_chunk.id) << 1u) |
+                            uint64_t(visible_chunk.aggregate),
+                        candidate_count);
+                }
+            }
+            for (const auto &visible_chunk : visible_chunks) {
                 const uint chunk_id = visible_chunk.id;
                 const auto &chunk = scene.chunks[chunk_id];
                 ++visible_chunk_count;
-                uint active_base = shared_chunk_active_bases[chunk_id];
-                for (const auto &instance : chunk.instances) {
-                    const auto &asset = scene.assets[instance.mesh];
-                    const uint instance_active_base = active_base;
-                    active_base += narrow(asset.groups.size());
-                    if (!sphere_in_frustum_cpu(
-                            camera, instance.bounds, width, height,
-                            streaming_radius))
-                        continue;
-                    float transform[16];
-                    unpack_transform(instance, transform);
-                    frame_shared_instances.push_back(u4(
-                        instance.mesh, instance_active_base,
-                        uint(transform_supports_cone_culling(transform)), chunk_id));
-                    frame_shared_instance_scales.push_back(
-                        transform_scale(transform));
-                    for (uint row = 0u; row < 3u; ++row)
-                        frame_shared_transforms.push_back(f4(
-                            transform[row], transform[row + 4u],
-                            transform[row + 8u], transform[row + 12u]));
-                    frame_shared_colors.push_back(asset.color);
-                    if (frame_shared_instances.size() >=
-                        shared_instance_capacity_value)
-                        break;
+                const uint candidate_count = visible_chunk.aggregate
+                    ? 1u : narrow(chunk.assemblies.size());
+                if (candidate_count) {
+                    const uint64_t cache_key =
+                        (uint64_t(chunk_id) << 1u) |
+                        uint64_t(visible_chunk.aggregate);
+                    const AssemblyInstance *candidate_source =
+                        visible_chunk.aggregate
+                            ? &chunk.aggregate_instance
+                            : chunk.assemblies.data();
+                    const auto [cache_offset, upload_needed] =
+                        assembly_candidate_cache.reserve(
+                            cache_key, candidate_count);
+                    if (upload_needed)
+                        frame_candidate_uploads.push_back({
+                            cache_offset, candidate_count,
+                            candidate_source});
+                    for (uint first = 0u; first < candidate_count;
+                         first += SHARED_CANDIDATE_BLOCK_SIZE) {
+                        const uint block_index =
+                            first / SHARED_CANDIDATE_BLOCK_SIZE;
+                        frame_candidate_block_map.push_back(u2(
+                            cache_offset + first,
+                            std::min(SHARED_CANDIDATE_BLOCK_SIZE,
+                                     candidate_count - first)));
+                        frame_candidate_block_bounds.push_back(
+                            visible_chunk.aggregate
+                                ? shared_chunk_aggregate_bounds[chunk_id]
+                                : shared_chunk_candidate_block_bounds[
+                                    chunk_id][block_index]);
+                    }
+                }
+                if (!visible_chunk.aggregate) {
+                    for (const auto &instance : chunk.instances) {
+                        if (!sphere_in_frustum_cpu(camera_frustum,
+                                transformed_instance_sphere(
+                                    scene.assets[instance.mesh], instance)))
+                            continue;
+                        require(frame_output_instance_count <
+                                    shared_instance_capacity_value,
+                                "Visible instance capacity exceeded; increase "
+                                "visible_cluster_capacity or reduce streaming_radius");
+                        uint base_transform = narrow(
+                            frame_shared_scales.size());
+                        frame_shared_transforms.resize(
+                            size_t(base_transform + 1u) * 3u);
+                        std::memcpy(
+                            frame_shared_transforms.data() +
+                                size_t(base_transform) * 3u,
+                            instance.transform.data(),
+                            sizeof(instance.transform));
+                        frame_shared_scales.push_back(instance.scale);
+                        append_visible_instance(instance.mesh, base_transform,
+                            INVALID, instance.cone_valid);
+                    }
                 }
             }
+            require(frame_candidate_block_map.size() <=
+                        shared_candidate_block_capacity,
+                    "Visible assembly candidate block map capacity exceeded");
+#if NANITE_DEBUG_TIMING
+            if (timings)
+                timings->cpu_instance_lod_ms =
+                    debug_elapsed_ms(instance_lod_begin);
+#endif
         }
-        const uint visible_instance_count = narrow(frame_shared_instances.size());
-
 #if NANITE_DEBUG_TIMING
         if (timings) {
             timings->visible_chunks = visible_chunk_count;
-            timings->visible_instances = visible_instance_count;
+            timings->visible_direct_instances = narrow(
+                frame_shared_instances.size());
+            timings->visible_chunk_assembly_candidates =
+                visible_assembly_candidate_count;
+            timings->gpu_assembly_candidates =
+                frame_assembly_candidate_count;
+            timings->candidate_blocks = narrow(
+                frame_candidate_block_map.size());
+            timings->assembly_candidates_skipped =
+                visible_assembly_candidate_count > frame_assembly_candidate_count
+                    ? visible_assembly_candidate_count -
+                          frame_assembly_candidate_count
+                    : 0u;
+            timings->visible_root_work_bound = visible_root_work_bound;
+            timings->aggregate_chunks_selected = aggregate_chunk_count;
+            timings->aggregate_proxy_candidates =
+                aggregate_proxy_candidates;
+            timings->aggregate_proxy_rejected = aggregate_proxy_rejected;
+            std::copy_n(aggregate_proxy_error_bins, 8u,
+                        timings->aggregate_proxy_error_bins);
+            timings->capacity_fallback_chunks = capacity_fallback_chunks;
+            timings->capacity_fallback_error_pixels_max =
+                capacity_fallback_error_pixels_max;
+            timings->capacity_overflow_predicted =
+                uint32_t(capacity_overflow_predicted);
         }
         const auto command_build_begin = debug_clock::now();
 #endif
         CommandList commands;
 
-        if (shared && visible_instance_count) {
-            commands << shared_instances.view(0u, visible_instance_count)
-                .copy_from(frame_shared_instances.data());
-            commands << vis.transforms.view(
-                0u, size_t(visible_instance_count) * 3u)
-                .copy_from(frame_shared_transforms.data());
-            commands << vis.colors.view(0u, visible_instance_count)
-                .copy_from(frame_shared_colors.data());
-            commands << shared_instance_scales.view(0u, visible_instance_count)
-                .copy_from(frame_shared_instance_scales.data());
+        const uint direct_instance_count = narrow(
+            frame_shared_instances.size());
+        if (shared) {
+            if (direct_instance_count) {
+                commands << shared_instances.view(0u, direct_instance_count)
+                    .copy_from(frame_shared_instances.data());
+                commands << shared_instance_parts.view(
+                    0u, direct_instance_count)
+                    .copy_from(frame_shared_parts.data());
+                commands << shared_instance_lod_bias.view(
+                    0u, direct_instance_count)
+                    .copy_from(frame_shared_lod_bias.data());
+                commands << vis.colors.view(0u, direct_instance_count)
+                    .copy_from(frame_shared_colors.data());
+                commands << vis.transforms.view(
+                    0u, frame_shared_transforms.size())
+                    .copy_from(frame_shared_transforms.data());
+                commands << shared_instance_scales.view(
+                    0u, direct_instance_count)
+                    .copy_from(frame_shared_scales.data());
+                commands << shared_base_transforms.view(0u,
+                    frame_shared_transforms.size())
+                    .copy_from(frame_shared_transforms.data());
+                commands << shared_base_scales.view(0u,
+                    frame_shared_scales.size())
+                    .copy_from(frame_shared_scales.data());
+            }
         }
         commands << depth_attachment.clear(1.f);
-        const uint64_t clear_work = std::max({
-            uint64_t(pixels), uint64_t(np), uint64_t{4u},
-            uint64_t(shared_state_word_count)});
+        uint64_t clear_work = std::max({
+            uint64_t(pixels), uint64_t{25u},
+            uint64_t(shared_max_levels) * 2u});
+        if (reset_request_epochs)
+            clear_work = std::max(clear_work, uint64_t(np));
         for (uint64_t first = 0u; first < clear_work;
              first += max_dispatch_work) {
             uint count = static_cast<uint>(std::min<uint64_t>(
                 max_dispatch_work, clear_work - first));
-            commands << clear(static_cast<uint>(first)).dispatch(count);
+            commands << clear(static_cast<uint>(first), reset_request_epochs,
+                              direct_instance_count,
+                              narrow(frame_group_state_count)).dispatch(count);
         }
 
         if (shared) {
+            for (const auto &upload : frame_candidate_uploads) {
+                commands << shared_assembly_candidate_words.view(
+                    size_t(upload.record_offset) * 14u,
+                    size_t(upload.record_count) * 14u)
+                    .copy_from(reinterpret_cast<const uint *>(upload.source));
+            }
+            if (!frame_candidate_block_map.empty()) {
+                commands << shared_candidate_block_map.view(
+                    0u, frame_candidate_block_map.size())
+                    .copy_from(frame_candidate_block_map.data());
+                require(frame_candidate_block_bounds.size() ==
+                            frame_candidate_block_map.size(),
+                        "Shared candidate block bounds are inconsistent");
+                commands << shared_candidate_block_bounds.view(
+                    0u, frame_candidate_block_bounds.size())
+                    .copy_from(frame_candidate_block_bounds.data());
+                const uint candidate_block_count = narrow(
+                    frame_candidate_block_map.size());
+                commands << cull_shared_candidate_blocks(
+                    0u, candidate_block_count, eye, fwd, right, up,
+                    streaming_radius, early_hzb_valid, previous_eye,
+                    previous_fwd, previous_right, previous_up)
+                    .dispatch(candidate_block_count);
+                commands << build_shared_candidate_args(
+                    shared_candidate_indirect).dispatch(1u);
+                commands << cull_shared_assembly_candidates(
+                    0u, eye, fwd, right, up, streaming_radius,
+                    direct_instance_count, early_hzb_valid, previous_eye,
+                    previous_fwd, previous_right, previous_up)
+                    .dispatch(shared_candidate_indirect, 0u, 1u);
+            }
+            commands << build_shared_assembly_args(
+                shared_root_indirect).dispatch(1u);
+            commands << expand_shared_assembly_instances(
+                0u, eye, fwd, right, up, streaming_radius, lod_pixels)
+                .dispatch(shared_root_indirect, 0u, 1u);
+            commands << build_shared_state_clear_args(
+                shared_cluster_indirect).dispatch(1u);
+            commands << clear_shared_state(0u)
+                .dispatch(shared_cluster_indirect, 0u, 1u);
+            commands << build_shared_seed_args(
+                shared_selection_indirect).dispatch(1u);
+            commands << seed_shared_root_work()
+                .dispatch(shared_selection_indirect, 0u, 1u);
+            commands << build_shared_root_args(shared_root_indirect).dispatch(1u);
+            commands << select_shared_groups(
+                0u, 0u, 0u, 2u, eye, fwd, right, up, lod_pixels,
+                request_epoch
+            ).dispatch(shared_root_indirect, 0u, 1u);
+
             for (uint depth = shared_max_levels; depth > 0u; --depth) {
-                uint width = shared_group_widths[depth - 1u];
-                commands << build_shared_selection_args(
-                    shared_selection_indirect, width,
-                    visible_instance_count).dispatch(1u);
+                const uint level = depth - 1u;
+                // Queue entries are child groups emitted only by active,
+                // visible parents. The queue dispatch is indirect because its
+                // actual size is known only after GPU traversal.
+                commands << build_shared_group_queue_args(
+                    shared_selection_indirect, level).dispatch(1u);
                 commands << select_shared_groups(
-                    depth - 1u, visible_instance_count,
-                    eye, fwd, right, up, lod_pixels
+                    0u, level, 0u, 1u,
+                    eye, fwd, right, up, lod_pixels, request_epoch
                 ).dispatch(shared_selection_indirect, 0u, 1u);
             }
-            commands << build_shared_selection_args(
-                shared_selection_indirect, shared_cluster_width,
-                visible_instance_count).dispatch(1u);
-            commands << select_shared_clusters(
-                visible_instance_count, eye, fwd, right, up
-            ).dispatch(shared_selection_indirect, 0u, 1u);
+            // Every active visible group, including roots and refined groups,
+            // was appended to one compact cut queue during traversal.
+            commands << build_shared_cluster_args(shared_cluster_indirect)
+                .dispatch(1u);
+            commands << select_shared_group_clusters(
+                0u, eye, fwd, right, up
+            ).dispatch(shared_cluster_indirect, 0u, 1u);
         } else {
             for (auto range : node_ranges)
             {
@@ -14311,7 +17141,7 @@ static auto setup(
             {
                 if (it->count)
                     commands << select_groups(
-                        it->offset, eye, up, lod_pixels
+                        it->offset, eye, up, lod_pixels, request_epoch
                     ).dispatch(it->count);
             }
 
@@ -14320,12 +17150,28 @@ static auto setup(
             ).dispatch(nc);
         }
 
+        commands << compact_page_requests(pages.request_queue_capacity)
+            .dispatch(pages.request_queue_capacity);
         commands << args(indirect, 0u).dispatch(1u);
+        commands << clear_raster_buckets().dispatch(
+            RASTER_TRIANGLE_BUCKET_COUNT);
         commands << hzb_cull(
-            history_valid, eye, fwd, right, up
+            history_valid, previous_eye, previous_fwd,
+            previous_right, previous_up
         ).dispatch(indirect, 0u, 1u);
-        commands << build_raster_draw_args().dispatch(2u);
-        commands << make_hardware_draw(visible, 0u, camera);
+        commands << build_raster_bucket_offsets().dispatch(1u);
+        commands << build_raster_scatter_args(indirect, 1u).dispatch(1u);
+        commands << scatter_raster_buckets(0u).dispatch(indirect, 0u, 1u);
+        commands << build_raster_draw_args().dispatch(
+            RASTER_TRIANGLE_BUCKET_COUNT);
+        if (raster_indirect_base_instance) {
+            commands << make_hardware_draw(
+                raster_bucket_clusters, 0u, camera);
+        } else {
+            for (uint bucket = 0u; bucket < RASTER_TRIANGLE_BUCKET_COUNT; ++bucket)
+                commands << make_hardware_draw(
+                    raster_bucket_clusters, bucket, camera);
+        }
         commands << hzb_base().dispatch(pixels);
         for (uint i = 1; i < mip_count; ++i)
         {
@@ -14335,11 +17181,25 @@ static auto setup(
         }
 
         commands << args(indirect, 0u).dispatch(1u);
+        commands << clear_raster_buckets().dispatch(
+            RASTER_TRIANGLE_BUCKET_COUNT);
         commands << hzb_recovery(
             eye, fwd, right, up
         ).dispatch(indirect, 0u, 1u);
-        commands << build_raster_draw_args().dispatch(2u);
-        commands << make_hardware_draw(recovery, 1u, camera);
+        commands << build_raster_bucket_offsets().dispatch(1u);
+        commands << build_raster_scatter_args(indirect, 2u).dispatch(1u);
+        commands << scatter_raster_buckets(1u).dispatch(indirect, 0u, 1u);
+        commands << build_raster_draw_args().dispatch(
+            RASTER_TRIANGLE_BUCKET_COUNT);
+        if (raster_indirect_base_instance) {
+            commands << make_hardware_draw(
+                raster_bucket_clusters, 0u, camera);
+        } else {
+            for (uint bucket = 0u; bucket < RASTER_TRIANGLE_BUCKET_COUNT; ++bucket)
+                commands << make_hardware_draw(
+                    raster_bucket_clusters, bucket, camera);
+        }
+        commands << copy_visibility_ids(0u).dispatch(pixels);
         commands << hzb_previous.copy_from(hzb_current.view());
 #if NANITE_DEBUG_TIMING
         if (append_indexed_benchmark)
@@ -14351,11 +17211,28 @@ static auto setup(
             timings->cpu_command_build_ms = debug_elapsed_ms(command_build_begin);
         const auto stream_submit_begin = debug_clock::now();
 #endif
-        stream << commands.commit();
-        history_valid = true;
+#if NANITE_DEBUG_TIMING
+        const auto command_commit_begin = debug_clock::now();
+#endif
+        auto committed_commands = commands.commit();
 #if NANITE_DEBUG_TIMING
         if (timings)
+            timings->cpu_command_commit_ms =
+                debug_elapsed_ms(command_commit_begin);
+        const auto stream_enqueue_begin = debug_clock::now();
+#endif
+        stream << std::move(committed_commands);
+        previous_camera = camera;
+        previous_lod_pixels = lod_pixels;
+        previous_streaming_radius = streaming_radius;
+        previous_residency_revision = pages.revision;
+        history_valid = true;
+#if NANITE_DEBUG_TIMING
+        if (timings) {
+            timings->cpu_stream_enqueue_ms =
+                debug_elapsed_ms(stream_enqueue_begin);
             timings->cpu_stream_submit_ms = debug_elapsed_ms(stream_submit_begin);
+        }
 #endif
     };
 }
@@ -14463,8 +17340,143 @@ uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh)
         require(scene && mesh && !scene->sealed && !scene->failed, "Invalid or frozen scene");
         try {
             uint id = narrow(scene->data->assets.size());
-            scene->data->assets.push_back(cluster(*mesh, *scene->data));
+            Asset asset = cluster(*mesh, *scene->data);
+#if NANITE_DEBUG_TIMING
+            if (FILE *stats = debug_mesh_stats_file()) {
+                size_t root_groups = 0u;
+                size_t root_triangles = 0u;
+                size_t terminal_groups = 0u;
+                size_t root_terminal_groups = 0u;
+                float max_finite_group_error = 0.f;
+                float max_group_error = 0.f;
+                for (uint group = 0u; group < asset.groups.size(); ++group) {
+                    const float error = asset.groups[group].simplified.error;
+                    const bool root = asset.parents[group].empty();
+                    const bool terminal = error == FLT_MAX;
+                    if (terminal) {
+                        ++terminal_groups;
+                        if (root) ++root_terminal_groups;
+                    } else if (std::isfinite(error)) {
+                        max_finite_group_error = std::max(
+                            max_finite_group_error, error);
+                    }
+                    if (std::isfinite(error))
+                        max_group_error = std::max(max_group_error, error);
+                    if (!root) continue;
+                    ++root_groups;
+                    for (const auto &cluster : asset.clusters)
+                        if (cluster.page == group)
+                            root_triangles += cluster.triangles;
+                }
+                const size_t source_triangles = mesh->indices
+                    ? mesh->index_count / 3u : mesh->vertex_count / 3u;
+                std::fprintf(stats,
+                    "%u,%zu,%zu,%zu,%zu,%zu,%u,%zu,%zu,%zu,%zu,%.9g,%.9g\n",
+                    id, mesh->vertex_count, source_triangles,
+                    asset.clusters.size(), asset.groups.size(),
+                    asset.groups.size(), asset.levels, root_groups,
+                    root_triangles, terminal_groups, root_terminal_groups,
+                    max_finite_group_error, max_group_error);
+                std::fflush(stats);
+            }
+#endif
+            scene->data->assets.push_back(std::move(asset));
             scene->data->shared_mesh_usage.push_back(0u);
+            return id;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
+uint32_t nanite_add_assembly(
+    nanite_scene *scene, const nanite_assembly_part *parts,
+    size_t part_count)
+{
+    using namespace nanite_detail;
+    return checked<uint32_t>(INVALID, [&] {
+        require(scene && !scene->sealed && !scene->failed,
+                "Invalid or frozen scene");
+        require(parts && part_count > 0u,
+                "Nanite assembly requires at least one mesh part");
+        try {
+            Assembly assembly;
+            assembly.parts.reserve(part_count);
+            uint64_t assembly_group_state_count = 0u;
+            float3 lo = luisa::make_float3(
+                std::numeric_limits<float>::max());
+            float3 hi = luisa::make_float3(
+                -std::numeric_limits<float>::max());
+            for (size_t i = 0u; i < part_count; ++i) {
+                require(parts[i].mesh_id < scene->data->assets.size(),
+                        "Nanite assembly references an invalid mesh");
+                AssemblyPart part{};
+                part.mesh = parts[i].mesh_id;
+                part.gpu_index = narrow(
+                    scene->data->shared_assembly_part_count++);
+                std::copy_n(parts[i].transform, part.transform.size(),
+                            part.transform.begin());
+                for (float value : part.transform)
+                    require(std::isfinite(value),
+                            "Nanite assembly has a nonfinite part transform");
+                const auto &asset = scene->data->assets[part.mesh];
+                assembly_group_state_count += asset.groups.size();
+                require(assembly_group_state_count <=
+                            std::numeric_limits<uint>::max(),
+                        "Assembly hierarchy state count exceeds GPU indexing");
+                transform_box(asset.bounds_center, asset.bounds_extent,
+                    part.transform, part.bounds_center, part.bounds_extent);
+                float3 part_lo = part.bounds_center - part.bounds_extent;
+                float3 part_hi = part.bounds_center + part.bounds_extent;
+                float part_matrix[16];
+                row_transform_to_column_major(part.transform, part_matrix);
+                part.cone_valid = uint(
+                    transform_supports_cone_culling(part_matrix));
+                lo = luisa::make_float3(
+                    std::min(lo.x, part_lo.x),
+                    std::min(lo.y, part_lo.y),
+                    std::min(lo.z, part_lo.z));
+                hi = luisa::make_float3(
+                    std::max(hi.x, part_hi.x),
+                    std::max(hi.y, part_hi.y),
+                    std::max(hi.z, part_hi.z));
+                assembly.parts.push_back(part);
+            }
+            assembly.bounds_center = (lo + hi) * .5f;
+            assembly.bounds_extent = (hi - lo) * .5f;
+            assembly.group_state_count = static_cast<uint>(
+                assembly_group_state_count);
+            build_assembly_proxy(*scene->data, assembly);
+#if NANITE_DEBUG_TIMING
+            if (FILE *stats = debug_assembly_stats_file()) {
+                uint64_t source_root_triangles = 0u;
+                uint64_t proxy_root_triangles = 0u;
+                uint64_t proxy_groups = 0u;
+                for (const auto &part : assembly.parts)
+                    source_root_triangles +=
+                        scene->data->assets[part.mesh].root_indices.size() / 3u;
+                for (const auto &part : assembly.proxy_parts) {
+                    const auto &asset = scene->data->assets[part.mesh];
+                    proxy_root_triangles += asset.root_indices.size() / 3u;
+                    proxy_groups += asset.groups.size();
+                }
+                std::fprintf(stats, "%zu,%zu,%zu,%llu,%llu,%.9g,%llu\n",
+                    scene->data->assemblies.size(), assembly.parts.size(),
+                    assembly.proxy_parts.size(),
+                    static_cast<unsigned long long>(source_root_triangles),
+                    static_cast<unsigned long long>(proxy_root_triangles),
+                    assembly.proxy_source_error,
+                    static_cast<unsigned long long>(proxy_groups));
+                std::fflush(stats);
+            }
+#endif
+            uint id = narrow(scene->data->assemblies.size());
+            for (const auto &part : assembly.parts)
+                scene->data->shared_mesh_usage[part.mesh] = 1u;
+            for (const auto &part : assembly.proxy_parts)
+                scene->data->shared_mesh_usage[part.mesh] = 1u;
+            scene->data->assemblies.push_back(std::move(assembly));
             return id;
         } catch (...) {
             scene->failed = true;
@@ -14557,6 +17569,29 @@ int nanite_add_spatial_instance(
     });
 }
 
+int nanite_add_spatial_assembly_instance(
+    nanite_scene *scene, uint32_t assembly_id, const float transform[16],
+    float chunk_size)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && transform && !scene->sealed && !scene->failed,
+                "Invalid or frozen scene");
+        try {
+            require(assembly_id < scene->data->assemblies.size(),
+                    "Invalid assembly ID");
+            uint chunk_id = spatial_chunk_for(
+                *scene->data, transform, chunk_size);
+            insert_chunk_assembly_instance(
+                *scene->data, chunk_id, assembly_id, transform);
+            return 1;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
 int nanite_get_chunk_info(
     const nanite_scene *scene, uint32_t chunk_id, nanite_chunk_info *info)
 {
@@ -14570,8 +17605,18 @@ int nanite_get_chunk_info(
             ? chunk.lo : luisa::make_float3(0.f);
         const float3 hi = chunk.has_bounds
             ? chunk.hi : luisa::make_float3(0.f);
+        size_t instance_count = chunk.instances.size();
+        for (const auto &instance : chunk.assemblies) {
+            const auto &assembly = scene->data->assemblies[instance.assembly];
+            const auto part_count = std::max(
+                assembly.parts.size(), assembly.proxy_parts.size());
+            require(part_count <=
+                        std::numeric_limits<size_t>::max() - instance_count,
+                    "Chunk instance count overflow");
+            instance_count += part_count;
+        }
         *info = {
-            chunk.instances.size(),
+            instance_count,
             {lo.x, lo.y, lo.z},
             {hi.x, hi.y, hi.z}
         };
@@ -14624,6 +17669,10 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                 "Visible cluster capacity exceeds the supported limit");
         require(std::isfinite(c.streaming_radius) && c.streaming_radius >= 0.f,
                 "Invalid streaming radius");
+        if (shared)
+            sort_chunk_assembly_instances_spatially(*scene->data);
+        if (shared)
+            build_spatial_chunk_proxies(*scene->data);
         size_t root_pool_mib = required_root_pool_mib(*scene->data);
         if (root_pool_mib > 4096u)
             throw std::runtime_error(
@@ -14667,9 +17716,57 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         require(renderer && camera, "Invalid renderer or camera");
 #if NANITE_DEBUG_TIMING
         const auto render_begin = debug_clock::now();
+        const auto previous_timings = renderer->debug_timings;
         const uint64_t frame = renderer->debug_timings.frame + 1u;
         renderer->debug_timings = {};
         renderer->debug_timings.frame = frame;
+        renderer->debug_timings.selected_clusters = previous_timings.selected_clusters;
+        renderer->debug_timings.groups_visited = previous_timings.groups_visited;
+        renderer->debug_timings.group_cluster_candidates =
+            previous_timings.group_cluster_candidates;
+        renderer->debug_timings.group_queue_overflows =
+            previous_timings.group_queue_overflows;
+        renderer->debug_timings.root_queue_overflows =
+            previous_timings.root_queue_overflows;
+        renderer->debug_timings.visible_instances =
+            previous_timings.visible_instances;
+        renderer->debug_timings.visible_assemblies =
+            previous_timings.visible_assemblies;
+        renderer->debug_timings.early_hzb_culled_assemblies =
+            previous_timings.early_hzb_culled_assemblies;
+        renderer->debug_timings.groups_active = previous_timings.groups_active;
+        renderer->debug_timings.groups_refined = previous_timings.groups_refined;
+        renderer->debug_timings.groups_lod_stopped =
+            previous_timings.groups_lod_stopped;
+        renderer->debug_timings.groups_page_wait = previous_timings.groups_page_wait;
+        renderer->debug_timings.root_groups_visited =
+            previous_timings.root_groups_visited;
+        renderer->debug_timings.groups_terminal = previous_timings.groups_terminal;
+        renderer->debug_timings.visible_instance_overflow =
+            previous_timings.visible_instance_overflow;
+        renderer->debug_timings.selected_triangles =
+            previous_timings.selected_triangles;
+        renderer->debug_timings.visible_triangles =
+            previous_timings.visible_triangles;
+        renderer->debug_timings.recovered_triangles =
+            previous_timings.recovered_triangles;
+        renderer->debug_timings.submitted_vertex_invocations =
+            previous_timings.submitted_vertex_invocations;
+        renderer->debug_timings.initial_visible_clusters =
+            previous_timings.initial_visible_clusters;
+        renderer->debug_timings.recovered_clusters =
+            previous_timings.recovered_clusters;
+        renderer->debug_timings.cluster_overflow =
+            previous_timings.cluster_overflow;
+        renderer->debug_timings.requested_pages = previous_timings.requested_pages;
+        renderer->debug_timings.page_request_queue_overflows =
+            previous_timings.page_request_queue_overflows;
+        renderer->debug_timings.assembly_proxy_selected =
+            previous_timings.assembly_proxy_selected;
+        renderer->debug_timings.assembly_proxy_available_but_rejected =
+            previous_timings.assembly_proxy_available_but_rejected;
+        std::copy_n(previous_timings.assembly_proxy_error_bins, 8u,
+                    renderer->debug_timings.assembly_proxy_error_bins);
         renderer->debug_timings.indexed_reference_draws =
             renderer->indexed_reference_draws;
         renderer->debug_timings.indexed_reference_triangles =
@@ -14699,21 +17796,79 @@ int nanite_service(nanite_renderer *renderer)
         require(renderer && renderer->rendered, "Render before servicing pages");
 #if NANITE_DEBUG_TIMING
         const auto service_begin = debug_clock::now();
-        std::array<uint, 4> gpu_counts{};
-        renderer->pages.service(&renderer->vis.counts, gpu_counts.data());
-        renderer->debug_timings.selected_clusters = std::min(
-            gpu_counts[0], renderer->vis.capacity);
-        renderer->debug_timings.initial_visible_clusters = gpu_counts[1];
-        renderer->debug_timings.recovered_clusters = gpu_counts[2];
-        renderer->debug_timings.cluster_overflow = gpu_counts[3];
-        renderer->debug_timings.requested_pages = static_cast<uint32_t>(
-            std::count_if(renderer->pages.priority.begin(),
-                          renderer->pages.priority.end(),
-                          [](uint priority) { return priority != 0u; }));
+        PageServiceCpuTimings page_service_timings;
+        const bool readback_ready = renderer->pages.service_async(
+            &renderer->vis.counts, &renderer->vis.debug_counts,
+            &page_service_timings,
+            renderer->debug_timings.frame);
+        renderer->debug_timings.cpu_page_service_event_poll_ms =
+            page_service_timings.event_poll_ms;
+        renderer->debug_timings.cpu_page_service_upload_ms =
+            page_service_timings.upload_ms;
+        renderer->debug_timings.cpu_page_service_request_ms =
+            page_service_timings.request_ms;
+        renderer->debug_timings.cpu_page_service_decode_ms =
+            page_service_timings.decode_ms;
+        renderer->debug_timings.cpu_page_service_submit_ms =
+            page_service_timings.submit_ms;
+        renderer->debug_timings.gpu_counters_valid =
+            uint32_t(readback_ready);
+        if (readback_ready) {
+            renderer->debug_timings.gpu_counters_frame =
+                renderer->pages.debug_count_readback_frame;
+            const auto &gpu_counts = renderer->pages.debug_count_readback;
+            const auto &group_gpu_counts =
+                renderer->pages.group_debug_count_readback;
+            renderer->debug_timings.selected_clusters = std::min(
+                gpu_counts[0], renderer->vis.capacity);
+            renderer->debug_timings.groups_visited = group_gpu_counts[0];
+            renderer->debug_timings.group_cluster_candidates =
+                group_gpu_counts[1];
+            renderer->debug_timings.group_queue_overflows = group_gpu_counts[2];
+            renderer->debug_timings.root_queue_overflows = group_gpu_counts[33];
+            renderer->debug_timings.groups_active = group_gpu_counts[3];
+            renderer->debug_timings.groups_refined = group_gpu_counts[4];
+            renderer->debug_timings.groups_lod_stopped = group_gpu_counts[5];
+            renderer->debug_timings.groups_page_wait = group_gpu_counts[6];
+            renderer->debug_timings.root_groups_visited = group_gpu_counts[7];
+            renderer->debug_timings.groups_terminal = group_gpu_counts[8];
+            renderer->debug_timings.visible_assemblies = group_gpu_counts[22];
+            renderer->debug_timings.visible_instance_overflow =
+                group_gpu_counts[23];
+            renderer->debug_timings.visible_instances = group_gpu_counts[24];
+            renderer->debug_timings.early_hzb_culled_assemblies =
+                group_gpu_counts[34];
+            renderer->debug_timings.early_hzb_culled_candidate_blocks =
+                group_gpu_counts[35];
+            renderer->debug_timings.candidate_blocks_queued =
+                group_gpu_counts[36];
+            renderer->debug_timings.candidate_block_queue_overflows =
+                group_gpu_counts[37];
+            std::copy_n(group_gpu_counts.begin() + 13, 7,
+                        renderer->debug_timings.group_lod_error_bins);
+            renderer->debug_timings.selected_triangles = group_gpu_counts[9];
+            renderer->debug_timings.visible_triangles = group_gpu_counts[10];
+            renderer->debug_timings.recovered_triangles = group_gpu_counts[11];
+            renderer->debug_timings.submitted_vertex_invocations =
+                group_gpu_counts[12];
+            renderer->debug_timings.initial_visible_clusters = gpu_counts[1];
+            renderer->debug_timings.recovered_clusters = gpu_counts[2];
+            renderer->debug_timings.cluster_overflow = gpu_counts[3];
+            renderer->debug_timings.requested_pages =
+                renderer->pages.request_count_readback;
+            renderer->debug_timings.page_request_queue_overflows =
+                renderer->pages.request_overflow_readback;
+            renderer->debug_timings.assembly_proxy_selected =
+                group_gpu_counts[20];
+            renderer->debug_timings.assembly_proxy_available_but_rejected =
+                group_gpu_counts[21];
+            std::copy_n(group_gpu_counts.begin() + 25, 8u,
+                        renderer->debug_timings.assembly_proxy_error_bins);
+        }
         renderer->debug_timings.cpu_page_service_ms =
             debug_elapsed_ms(service_begin);
 #else
-        renderer->pages.service();
+        renderer->pages.service_async();
 #endif
         renderer->rendered = false;
         return 1;

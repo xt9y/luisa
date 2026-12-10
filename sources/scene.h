@@ -28,8 +28,9 @@ namespace scene
     struct Instance
     {
         uint32_t mesh_id{};
-        std::array<float, 16> transform{};
-        float chunk_size{64.0f};
+        // Row-major 3x4 affine transform. USD transforms are affine, and the
+        // bottom row of a 4x4 matrix is always (0, 0, 0, 1).
+        std::array<float, 12> transform{};
     };
 
     struct Data
@@ -37,5 +38,6 @@ namespace scene
         std::vector<Material> materials;
         std::vector<Mesh> meshes;
         std::vector<Instance> instances;
+        float chunk_size{8.0f};
     };
 }
