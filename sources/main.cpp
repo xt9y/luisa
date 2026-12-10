@@ -76,34 +76,35 @@ namespace init
     struct PreparedRegion {
         openusd::Region region;
         std::shared_ptr<openusd::RegionalReader> reader;
-        std::unique_ptr<model::Scene> scene;
+        std::shared_ptr<model::Scene> scene;
         double milliseconds{};
     };
     float REGION_RADIUS = 0.f;
     openusd::Region ACTIVE_REGION{};
     std::array<float, 3> REQUEST_CENTER{};
     std::shared_ptr<openusd::RegionalReader> REGION_READER;
+    std::shared_ptr<model::Scene> ACTIVE_SOURCE;
     std::future<PreparedRegion> REGION_JOB;
     std::string REGION_STATUS;
     bool EXPLICIT_SPAWN = false;
 
-    static void request_region(std::array<float, 3> center)
+    static void request_region(std::array<float, 3> center, float radius)
     {
         if (REGION_JOB.valid()) return;
         REQUEST_CENTER = center;
-        const openusd::Region region{center, REGION_RADIUS};
+        const openusd::Region region{center, radius};
         REGION_STATUS = "Preparing nearby USD geometry";
         const std::string path = MODEL_PATH;
         REGION_JOB = std::async(std::launch::async,
-            [region, path, reader = REGION_READER]() mutable {
+            [region, path, reader = REGION_READER, previous = ACTIVE_SOURCE]() mutable {
                 const auto begin = std::chrono::steady_clock::now();
-                std::unique_ptr<model::Scene> scene;
+                std::shared_ptr<model::Scene> scene;
                 if (region.radius > 0.f) {
                     if (!reader)
                         reader = std::make_shared<openusd::RegionalReader>(path.c_str());
-                    scene = std::make_unique<model::Scene>(reader, region);
+                    scene = std::make_shared<model::Scene>(reader, region, previous);
                 } else {
-                    scene = std::make_unique<model::Scene>(path);
+                    scene = std::make_shared<model::Scene>(path);
                 }
                 scene->prepare();
                 return PreparedRegion{region, std::move(reader), std::move(scene),
@@ -338,7 +339,15 @@ namespace init
         }
 #endif
         const auto start = std::chrono::steady_clock::now();
-        request_region(spawn);
+        float boot_radius = std::min(REGION_RADIUS, 8.f);
+        if (const char *value = std::getenv("NANITE_BOOT_RADIUS"); value && *value) {
+            char *end = nullptr;
+            const float requested = std::strtof(value, &end);
+            if (end == value || *end != '\0' || !std::isfinite(requested) || requested <= 0.f)
+                throw std::runtime_error("Invalid NANITE_BOOT_RADIUS");
+            boot_radius = std::min(REGION_RADIUS, requested);
+        }
+        request_region(spawn, boot_radius);
         while (REGION_JOB.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
             if (WINDOW->should_close()) return false;
             WINDOW->prepare_frame();
@@ -352,6 +361,7 @@ namespace init
         }
         auto prepared = REGION_JOB.get();
         REGION_READER = std::move(prepared.reader);
+        ACTIVE_SOURCE = prepared.scene;
         ACTIVE_REGION = prepared.region;
         model::check(nanite_get_scene_info(prepared.scene->get(), &renderer::SCENE_INFO));
         init::NANITE->info = renderer::SCENE_INFO;
@@ -384,7 +394,7 @@ namespace init
             // Keep the first view inside the requested horizontal region.
             auto &pos = renderer::CAMERA->pos;
             pos.x = spawn[0];
-            pos.z = spawn[2] + std::min(REGION_RADIUS * .2f, 4.f);
+            pos.z = spawn[2] + std::min(ACTIVE_REGION.radius * .2f, 4.f);
             if (EXPLICIT_SPAWN)
                 pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
         } else if (EXPLICIT_SPAWN) {
@@ -522,6 +532,7 @@ static void service_world_region()
             NANITE->info = info;
             renderer::SCENE_INFO = info;
             ACTIVE_REGION = prepared.region;
+            ACTIVE_SOURCE = std::move(prepared.scene);
             REGION_STATUS = "Ready";
             std::fprintf(stderr, "[nanite] region ready: CPU %.1f ms, GPU %.1f ms\n",
                 prepared.milliseconds, std::chrono::duration<double, std::milli>(
@@ -532,11 +543,13 @@ static void service_world_region()
         }
     }
     const float trigger = REGION_RADIUS * .30f;
-    // Keep the old region while loading; prefetch before reaching its edge.
+    // Expand the boot region even while stationary, then prefetch before
+    // reaching the edge of the current region.
+    const bool grow = ACTIVE_REGION.radius < REGION_RADIUS && REGION_STATUS == "Ready";
     if (!REGION_JOB.valid() &&
-        distance_squared(ACTIVE_REGION.center) > trigger * trigger &&
-        distance_squared(REQUEST_CENTER) > trigger * trigger * .25f) {
-        request_region({pos.x, pos.y, pos.z});
+        (grow || (distance_squared(ACTIVE_REGION.center) > trigger * trigger &&
+                  distance_squared(REQUEST_CENTER) > trigger * trigger * .25f))) {
+        request_region({pos.x, pos.y, pos.z}, REGION_RADIUS);
     }
 }
 
