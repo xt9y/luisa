@@ -3,6 +3,7 @@
 #include "sources/cam.h"
 #include "sources/world_chunks.h"
 #include <optional>
+#include <atomic>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
@@ -91,6 +92,7 @@ namespace init
     std::shared_ptr<openusd::RegionalReader> REGION_READER;
     std::shared_ptr<model::Scene> ACTIVE_SOURCE;
     std::future<PreparedRegion> REGION_JOB;
+    std::shared_ptr<std::atomic_bool> REGION_CANCEL;
     std::string REGION_STATUS;
     bool EXPLICIT_SPAWN = false;
 
@@ -110,16 +112,22 @@ namespace init
         const std::string path = MODEL_PATH;
         const bool chunk_mode = CHUNK_MODE;
         const float size = CHUNK_SIZE;
+        REGION_CANCEL = std::make_shared<std::atomic_bool>(false);
         REGION_JOB = std::async(std::launch::async,
             [window, spawn, path, infer_spawn, chunk_mode, size,
-             reader = REGION_READER, previous = ACTIVE_SOURCE]() mutable {
+             reader = REGION_READER, previous = ACTIVE_SOURCE,
+             cancelled = REGION_CANCEL]() mutable {
+                auto checkpoint = [cancelled] {
+                    if (cancelled->load(std::memory_order_relaxed))
+                        throw world_chunks::Cancelled{};
+                };
                 const auto begin = std::chrono::steady_clock::now();
                 std::shared_ptr<model::Scene> scene;
                 if (chunk_mode) {
                     if (!reader)
                         reader = std::make_shared<openusd::RegionalReader>(path.c_str());
                     scene = std::make_shared<model::Scene>(reader,
-                        region_for(window, size), previous);
+                        region_for(window, size), previous, checkpoint);
                 } else {
                     scene = std::make_shared<model::Scene>(path);
                 }
@@ -127,9 +135,11 @@ namespace init
                 if (infer_spawn && scene->empty()) {
                     spawn = reader->suggest_start();
                     window.cell = world_chunks::cell_at(spawn[0], spawn[2], size);
-                    scene = std::make_shared<model::Scene>(reader, region_for(window, size));
+                    scene = std::make_shared<model::Scene>(reader, region_for(window, size),
+                        nullptr, checkpoint);
                     scene->prepare();
                 }
+                checkpoint();
                 return PreparedRegion{window, spawn, std::move(reader), std::move(scene),
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - begin).count()};
@@ -274,6 +284,9 @@ namespace renderer
             if (init::ACTIVE_SOURCE)
                 ImGui::Text("Placements: %zu", init::ACTIVE_SOURCE->retained() + init::ACTIVE_SOURCE->added());
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
+            int distance = int(init::CHUNK_RADIUS);
+            if (ImGui::SliderInt("Render distance (chunks)", &distance, 0, 16))
+                init::CHUNK_RADIUS = uint32_t(distance);
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
         }
@@ -397,7 +410,10 @@ namespace init
         // requested after first presentation, not before.
         request_region({world_chunks::cell_at(spawn[0], spawn[2], CHUNK_SIZE), 0u}, spawn);
         while (REGION_JOB.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-            if (WINDOW->should_close()) return false;
+            if (WINDOW->should_close()) {
+                REGION_CANCEL->store(true, std::memory_order_relaxed);
+                return false;
+            }
             WINDOW->prepare_frame();
             ImGui::Begin("Loading scene");
             ImGui::TextUnformatted(REGION_STATUS.c_str());
@@ -561,6 +577,8 @@ static void service_world_region()
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
     if (FAILED_WINDOW && *FAILED_WINDOW != desired) FAILED_WINDOW.reset();
+    if (REGION_JOB.valid() && REQUEST_WINDOW != desired && REGION_CANCEL)
+        REGION_CANCEL->store(true, std::memory_order_relaxed);
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
         try {
@@ -619,6 +637,8 @@ static void service_world_region()
             } else {
                 REGION_STATUS = "Superseded chunk request discarded";
             }
+        } catch (const world_chunks::Cancelled &) {
+            REGION_STATUS = "Superseded chunk request cancelled";
         } catch (const std::exception &error) {
             FAILED_WINDOW = REQUEST_WINDOW;
             REGION_STATUS = std::string("Chunk load failed: ") + error.what();
@@ -1077,7 +1097,11 @@ int main(int, char **argv)
         }
 
         // Release the worker before destroying application resources.
-        if (init::REGION_JOB.valid()) init::REGION_JOB.wait();
+        if (init::REGION_JOB.valid()) {
+            if (init::REGION_CANCEL)
+                init::REGION_CANCEL->store(true, std::memory_order_relaxed);
+            init::REGION_JOB.wait();
+        }
         init::SHADERS[2] = Shader{};
         nanite_destroy(init::NANITE->renderer);
         delete init::NANITE;
