@@ -23,6 +23,7 @@ namespace scene
         std::vector<float> colors;
         std::vector<uint32_t> indices;
         uint32_t material_id{UINT32_MAX};
+        bool double_sided{};
     };
 
     struct Instance
