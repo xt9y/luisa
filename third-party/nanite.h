@@ -14100,6 +14100,69 @@ static bool inverse_transpose_normal_matrix(
     return true;
 }
 
+// Sloppy simplification can erase disconnected foliage even when its
+// positional error is small. Check projected area along all principal
+// axes and referenced bounds, separately for every material group.
+// This is a conservative screening heuristic, not a visibility proof.
+struct ProxyCoverage {
+    std::array<double, 3> area{};
+    std::array<double, 3> lo{
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::infinity()};
+    std::array<double, 3> hi{
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()};
+};
+
+static ProxyCoverage proxy_coverage(const std::vector<float> &positions,
+                                    const uint *indices, size_t count)
+{
+    ProxyCoverage result;
+    for (size_t i = 0u; i + 2u < count; i += 3u) {
+        double p[3][3];
+        for (uint j = 0u; j < 3u; ++j) {
+            const size_t base = size_t(indices[i + j]) * 3u;
+            for (uint axis = 0u; axis < 3u; ++axis) {
+                const double v = positions[base + axis];
+                p[j][axis] = v;
+                result.lo[axis] = std::min(result.lo[axis], v);
+                result.hi[axis] = std::max(result.hi[axis], v);
+            }
+        }
+        for (uint axis = 0u; axis < 3u; ++axis) {
+            const uint u = (axis + 1u) % 3u, v = (axis + 2u) % 3u;
+            result.area[axis] += std::abs(
+                (p[1][u] - p[0][u]) * (p[2][v] - p[0][v]) -
+                (p[1][v] - p[0][v]) * (p[2][u] - p[0][u]));
+        }
+    }
+    return result;
+}
+
+static bool proxy_coverage_matches(const ProxyCoverage &source,
+                                   const ProxyCoverage &candidate)
+{
+    double max_extent = 0.0, max_area = 0.0;
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        max_extent = std::max(max_extent, source.hi[axis] - source.lo[axis]);
+        max_area = std::max(max_area, source.area[axis]);
+    }
+    const double bound_tolerance = std::max(1.e-7, max_extent * .02);
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        if (candidate.lo[axis] > source.lo[axis] + bound_tolerance ||
+            candidate.hi[axis] < source.hi[axis] - bound_tolerance)
+            return false;
+        // Ignore numerical noise on near-zero projected axes.
+        const double area_tolerance = max_area * .005;
+        if (candidate.area[axis] + area_tolerance < source.area[axis] * .85 ||
+            candidate.area[axis] > source.area[axis] * 1.15 + area_tolerance)
+            return false;
+    }
+    return true;
+}
+
 static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
     if (assembly.parts.empty()) return;
 
@@ -14248,29 +14311,41 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
         std::vector<uint> simplified_indices(input.indices.size());
         float simplification_error_relative = 0.f;
         size_t simplified_index_count = 0u;
-        // Prefer a lower-error aggregate at medium distances. The runtime still
-        // checks its measured simplification error against the requested pixel
-        // threshold, so this retains detail whenever the proxy is not valid for
-        // the current projected size.
-        for (size_t divisor : {2u, 4u, 8u}) {
-            const size_t target_triangle_count = std::max<size_t>(
-                1u, source_triangle_count / divisor);
-            float candidate_error = 0.f;
-            const size_t candidate_index_count =
-                nanite_meshopt_simplifySloppy(
-                    simplified_indices.data(), input.indices.data(),
-                    input.indices.size(), input.positions.data(),
-                    input.positions.size() / 3u, 3u * sizeof(float),
-                    target_triangle_count * 3u, FLT_MAX,
-                    &candidate_error);
-            if (candidate_index_count >= 3u &&
-                candidate_index_count < input.indices.size() &&
-                candidate_index_count % 3u == 0u &&
-                std::isfinite(candidate_error)) {
-                simplified_index_count = candidate_index_count;
-                simplification_error_relative = candidate_error;
-                break;
-            }
+        const bool guard_coverage = !env_enabled("NANITE_PROXY_LEGACY");
+        const auto source_coverage = guard_coverage
+            ? proxy_coverage(input.positions, input.indices.data(), input.indices.size())
+            : ProxyCoverage{};
+        auto accept = [&](size_t count, float error) {
+            return count >= 3u && count < input.indices.size() &&
+                count % 3u == 0u && std::isfinite(error) &&
+                (!guard_coverage || proxy_coverage_matches(source_coverage,
+                    proxy_coverage(input.positions, simplified_indices.data(), count)));
+        };
+        // Try the existing inexpensive half-size proxy first. If it loses
+        // coverage, try a milder topology-aware reduction without pruning
+        // disconnected components. Keep the complete group if neither works.
+        const size_t target_triangle_count = std::max<size_t>(1u, source_triangle_count / 2u);
+        float candidate_error = 0.f;
+        size_t candidate_index_count = nanite_meshopt_simplifySloppy(
+            simplified_indices.data(), input.indices.data(), input.indices.size(),
+            input.positions.data(), input.positions.size() / 3u,
+            3u * sizeof(float), target_triangle_count * 3u, FLT_MAX,
+            &candidate_error);
+        if (!accept(candidate_index_count, candidate_error) &&
+            guard_coverage && source_triangle_count > 1u) {
+            const size_t mild_target = std::max<size_t>(1u, source_triangle_count -
+                std::max<size_t>(1u, source_triangle_count / 4u));
+            candidate_error = 0.f;
+            candidate_index_count = nanite_meshopt_simplify(
+                simplified_indices.data(), input.indices.data(), input.indices.size(),
+                input.positions.data(), input.positions.size() / 3u,
+                3u * sizeof(float), mild_target * 3u, .01f,
+                nanite_meshopt_SimplifyPermissive |
+                    nanite_meshopt_SimplifyPreserveFolds, &candidate_error);
+        }
+        if (accept(candidate_index_count, candidate_error)) {
+            simplified_index_count = candidate_index_count;
+            simplification_error_relative = candidate_error;
         }
         // A proxy must cover every source material group, even when the
         // simplifier cannot reduce that group.
