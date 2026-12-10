@@ -95,6 +95,9 @@ namespace init
     std::shared_ptr<std::atomic_bool> REGION_CANCEL;
     std::string REGION_STATUS;
     bool EXPLICIT_SPAWN = false;
+    bool FRAME_RENDERED = true;
+    bool PREVIEW_READY = false;
+    std::string RENDER_FAILURE;
 
     static openusd::Region region_for(ChunkWindow window, float size)
     {
@@ -262,7 +265,14 @@ namespace renderer
             if (shader.name != nullptr) {
                 if (ImGui::Begin(shader.name))
                 {
-                    init::STREAM << shader.dispatch();
+                    if (init::FRAME_RENDERED) {
+                        init::STREAM << shader.dispatch();
+                        if (shader.viewport_texture == init::SHADERS[2].viewport_texture)
+                            init::PREVIEW_READY = true;
+                    } else if (!init::PREVIEW_READY) {
+                        init::STREAM << init::SHADERS[0].viewport_shader(shader.viewport_image)
+                            .dispatch(shader.viewport_image.size());
+                    }
                     ImGui::Image(
                         static_cast<ImTextureID>(shader.viewport_texture),
                         ImGui::GetContentRegionAvail()
@@ -290,6 +300,8 @@ namespace renderer
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
         }
+        if (!init::RENDER_FAILURE.empty())
+            ImGui::TextWrapped("%s", init::RENDER_FAILURE.c_str());
         const float actual_radius = nanite_get_effective_streaming_radius(init::NANITE->renderer);
         if (init::NANITE->renderer && actual_radius != init::NANITE->config.streaming_radius)
             ImGui::Text("Capacity-limited render radius: %.1f m", actual_radius);
@@ -374,7 +386,9 @@ namespace init
             const float value = std::strtof(radius, &end);
             if (end == radius || *end != '\0' || !std::isfinite(value) || value < 0.f)
                 throw std::runtime_error("Invalid NANITE_STREAMING_RADIUS");
-            init::NANITE->config.streaming_radius = value;
+            if (CHUNK_MODE && value != 0.f)
+                std::fprintf(stderr, "[chunks] ignoring spherical NANITE_STREAMING_RADIUS; use NANITE_CHUNK_RADIUS\n");
+            else init::NANITE->config.streaming_radius = value;
         }
 #if NANITE_DEBUG_TIMING
         if (const char *capacity = std::getenv(
@@ -443,13 +457,14 @@ namespace init
             init::NANITE->renderer = nanite_create(
                 prepared.scene->get(), &init::GPU, &init::STREAM, &init::NANITE->config);
             model::check(bool(init::NANITE->renderer));
+            nanite_set_capacity_radius_fallback(init::NANITE->renderer, !CHUNK_MODE);
         }
 #if NANITE_DEBUG_TIMING
         if (debug_lod_pixels > 0.f) {
             init::NANITE->config.lod_pixels = debug_lod_pixels;
             nanite_set_lod_pixels(init::NANITE->renderer, debug_lod_pixels);
         }
-        if (debug_streaming_radius >= 0.f) {
+        if (!CHUNK_MODE && debug_streaming_radius >= 0.f) {
             init::NANITE->config.streaming_radius = debug_streaming_radius;
             nanite_set_streaming_radius(
                 init::NANITE->renderer, debug_streaming_radius);
@@ -574,10 +589,14 @@ static void service_world_region()
     if (!CHUNK_MODE) return;
     const auto pos = ::renderer::CAMERA->pos;
     const ChunkWindow desired{world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE), CHUNK_RADIUS};
+    // Teleports or fast movement outside the resident window prioritize
+    // the current cell, then expand the requested ring after publication.
+    const ChunkWindow target = ACTIVE_WINDOW.contains(desired.cell)
+        ? desired : ChunkWindow{desired.cell, 0u};
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
-    if (FAILED_WINDOW && *FAILED_WINDOW != desired) FAILED_WINDOW.reset();
-    if (REGION_JOB.valid() && REQUEST_WINDOW != desired && REGION_CANCEL)
+    if (FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
+    if (REGION_JOB.valid() && REQUEST_WINDOW != target && REGION_CANCEL)
         REGION_CANCEL->store(true, std::memory_order_relaxed);
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -586,7 +605,7 @@ static void service_world_region()
             REGION_READER = prepared.reader;
             // Publish only the latest requested cell. A worker can finish
             // after the player moved through several boundaries.
-            if (prepared.window == desired && prepared.window != ACTIVE_WINDOW) {
+            if (prepared.window == target && prepared.window != ACTIVE_WINDOW) {
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
@@ -603,6 +622,7 @@ static void service_world_region()
                         model::check(nanite_get_scene_info(prepared.scene->get(), &info));
                         next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
                         model::check(bool(next));
+                        nanite_set_capacity_radius_fallback(next.get(), false);
                         // Transactional handoff: the new scene must render
                         // successfully before the old renderer is released.
                         const auto view = ::renderer::CAMERA->view();
@@ -612,6 +632,7 @@ static void service_world_region()
                     STREAM << luisa::compute::synchronize();
                     SHADERS[2].unregister(WINDOW);
                     SHADERS[2] = std::move(preview);
+                    PREVIEW_READY = false;
                     auto old = NANITE->renderer;
                     NANITE->renderer = next.release();
                     nanite_destroy(old);
@@ -647,9 +668,12 @@ static void service_world_region()
     }
     // This is the only normal load trigger: desired integer cell/window
     // differs from the committed one. No camera-distance threshold.
-    if (!REGION_JOB.valid() && desired != ACTIVE_WINDOW &&
-        (!FAILED_WINDOW || *FAILED_WINDOW != desired))
-        request_region(desired, {pos.x, pos.y, pos.z});
+    // Recompute after publication: a one-cell catch-up can now expand.
+    const ChunkWindow next_target = ACTIVE_WINDOW.contains(desired.cell)
+        ? desired : ChunkWindow{desired.cell, 0u};
+    if (!REGION_JOB.valid() && next_target != ACTIVE_WINDOW &&
+        (!FAILED_WINDOW || *FAILED_WINDOW != next_target))
+        request_region(next_target, {pos.x, pos.y, pos.z});
     else if (!REGION_JOB.valid() && desired == ACTIVE_WINDOW)
         REGION_STATUS = "Ready";
 }
@@ -943,8 +967,17 @@ int main(int, char **argv)
                 nanite_set_lod_pixels(init::NANITE->renderer, pixels);
             }
 #endif
-            if (init::NANITE->renderer)
-                model::check(nanite_render(init::NANITE->renderer, &view));
+            init::FRAME_RENDERED = true;
+            if (init::NANITE->renderer && !nanite_render(init::NANITE->renderer, &view)) {
+                const std::string error = nanite_error();
+                // Only recover from the known pre-submission capacity check.
+                // Other GPU or geometry errors remain fatal and visible.
+                if (!init::CHUNK_MODE ||
+                    error.find("Visible scene work exceeds Nanite's bounded GPU capacity") == std::string::npos)
+                    throw std::runtime_error(error);
+                init::FRAME_RENDERED = false;
+                init::RENDER_FAILURE = "Chunk window exceeds renderer capacity. Reduce render distance.";
+            } else init::RENDER_FAILURE.clear();
 #if NANITE_DEBUG_TIMING
             const auto nanite_done = init::debug_clock::now();
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/nanite");
@@ -969,7 +1002,7 @@ int main(int, char **argv)
 
             if (++frame % 4u == 0u)
             {
-                if (init::NANITE->renderer)
+                if (init::NANITE->renderer && init::FRAME_RENDERED)
                     model::check(nanite_service(init::NANITE->renderer));
 #if NANITE_DEBUG_TIMING
                 init::timeline_mark("frame=" + std::to_string(frame) + "/page_service");
