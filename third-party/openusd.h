@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <utility>
 
 namespace openusd
@@ -36,6 +37,22 @@ void stream_scene_hierarchical(
     const InstanceReceiver &instance_receiver,
     const AssemblyReceiver &assembly_receiver,
     const AssemblyInstanceReceiver &assembly_instance_receiver);
+// Horizontal world-space region; bounds are tested conservatively so
+// objects intersecting the boundary are retained in their entirety.
+struct Region {
+    std::array<float, 3> center{};
+    float radius{};
+};
+class RegionalReader {
+    struct Impl;
+    std::shared_ptr<Impl> _impl;
+public:
+    explicit RegionalReader(const char *path);
+    void stream(const Region &region, const MeshReceiver &mesh_receiver,
+                const InstanceReceiver &instance_receiver,
+                const AssemblyReceiver &assembly_receiver,
+                const AssemblyInstanceReceiver &assembly_instance_receiver);
+};
 void register_plugins(const char *executable);
 }
 
@@ -57,6 +74,7 @@ void register_plugins(const char *executable);
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/metrics.h>
+#include <pxr/usd/usdGeom/bboxCache.h>
 #include <pxr/usd/usdGeom/mesh.h>
 #include <pxr/usd/usdGeom/pointInstancer.h>
 #include <pxr/usd/usdGeom/primvarsAPI.h>
@@ -682,12 +700,39 @@ namespace openusd
             return result;
         }
 
+        // Use the untransformed prototype bounds with the exact placement
+        // matrix. Unknown bounds are kept, never rejected by an origin test.
+        static bool region_intersects(const Region *region,
+                                      const GfRange3d &local,
+                                      const GfMatrix4d &world)
+        {
+            if (!region || !(region->radius > 0.f) || local.IsEmpty())
+                return true;
+            const auto lo = local.GetMin(), hi = local.GetMax();
+            double minx = std::numeric_limits<double>::infinity();
+            double minz = minx, maxx = -minx, maxz = -minx;
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto p = world.Transform(GfVec3d(
+                    i & 1u ? hi[0] : lo[0],
+                    i & 2u ? hi[1] : lo[1],
+                    i & 4u ? hi[2] : lo[2]));
+                if (!std::isfinite(p[0]) || !std::isfinite(p[2])) return true;
+                minx = std::min(minx, p[0]); maxx = std::max(maxx, p[0]);
+                minz = std::min(minz, p[2]); maxz = std::max(maxz, p[2]);
+            }
+            const double x = region->center[0], z = region->center[2];
+            const double dx = std::max({minx - x, x - maxx, 0.0});
+            const double dz = std::max({minz - z, z - maxz, 0.0});
+            return dx * dx + dz * dz <= double(region->radius) * region->radius;
+        }
+
         static scene::Data import_stage(
             const UsdStageRefPtr &stage,
             const MeshReceiver *mesh_receiver = nullptr,
             const InstanceReceiver *instance_receiver = nullptr,
             const AssemblyReceiver *assembly_receiver = nullptr,
-            const AssemblyInstanceReceiver *assembly_instance_receiver = nullptr)
+            const AssemblyInstanceReceiver *assembly_instance_receiver = nullptr,
+            const Region *region = nullptr)
         {
             if ((mesh_receiver == nullptr) != (instance_receiver == nullptr))
                 throw std::runtime_error("USD streaming requires both scene receivers");
@@ -708,6 +753,9 @@ namespace openusd
             uint32_t next_assembly_id = 0u;
             const GfMatrix4d conversion = scene_conversion(stage);
             UsdGeomXformCache xforms(UsdTimeCode::Default());
+            UsdGeomBBoxCache bounds(UsdTimeCode::Default(),
+                {UsdGeomTokens->default_, UsdGeomTokens->render,
+                 UsdGeomTokens->proxy, UsdGeomTokens->guide}, true, true);
 
             std::vector<UsdGeomPointInstancer> pointInstancers;
             std::unordered_set<std::string> pointPrototypeRoots;
@@ -744,10 +792,14 @@ namespace openusd
                 if (!sourceMesh)
                     throw std::runtime_error("USD instance proxy has no source mesh: " +
                                              prim.GetPath().GetString());
+                const auto world = xforms.GetLocalToWorldTransform(prim) * conversion;
+                if (region && !region_intersects(region,
+                        bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(),
+                        world))
+                    continue;
                 auto meshIds = import_mesh_and_deliver(
                     sourceMesh, data, materialCache, meshCache, mesh_receiver);
-                add_instance(data, meshIds,
-                    xforms.GetLocalToWorldTransform(prim) * conversion,
+                add_instance(data, meshIds, world,
                     instance_receiver, emitted_instances);
             }
 
@@ -771,81 +823,57 @@ namespace openusd
                             "USD PointInstancer protoIndex is out of range: " +
                             instancer.GetPath().GetString());
                 }
-                std::vector<std::vector<std::pair<std::vector<uint32_t>, GfMatrix4d>>> prototypes;
-                prototypes.resize(prototypePaths.size());
-                for (size_t prototypeIndex = 0; prototypeIndex < prototypePaths.size(); ++prototypeIndex)
-                {
-                    UsdPrim root = stage->GetPrimAtPath(prototypePaths[prototypeIndex]);
+                std::vector<std::vector<std::pair<std::vector<uint32_t>, GfMatrix4d>>> prototypes(prototypePaths.size());
+                std::vector<uint8_t> prototypeReady(prototypePaths.size(), 0u);
+                std::vector<GfRange3d> prototypeBounds(prototypePaths.size());
+                std::vector<UsdPrim> roots;
+                roots.reserve(prototypePaths.size());
+                std::vector<uint32_t> assemblyIds(prototypePaths.size(),
+                                                   std::numeric_limits<uint32_t>::max());
+                for (const auto &path : prototypePaths) {
+                    UsdPrim root = stage->GetPrimAtPath(path);
                     if (!root)
-                        throw std::runtime_error("USD PointInstancer prototype is missing: " +
-                                                 prototypePaths[prototypeIndex].GetString());
-                    for (const UsdPrim &prim : UsdPrimRange(root, UsdTraverseInstanceProxies()))
-                    {
+                        throw std::runtime_error("USD PointInstancer prototype is missing: " + path.GetString());
+                    if (region)
+                        prototypeBounds[roots.size()] =
+                            bounds.ComputeUntransformedBound(root).ComputeAlignedRange();
+                    roots.push_back(root);
+                }
+                auto ensure_prototype = [&](size_t prototypeIndex) {
+                    if (prototypeReady[prototypeIndex]) return;
+                    const UsdPrim &root = roots[prototypeIndex];
+                    auto &prototype = prototypes[prototypeIndex];
+                    for (const UsdPrim &prim : UsdPrimRange(root, UsdTraverseInstanceProxies())) {
                         UsdGeomMesh mesh(prim);
                         if (!mesh) continue;
                         UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
-                        UsdGeomMesh sourceMesh(sourcePrim);
-                        auto meshIds = import_mesh_and_deliver(
-                            sourceMesh, data, materialCache, meshCache,
-                            mesh_receiver);
+                        auto meshIds = import_mesh_and_deliver(UsdGeomMesh(sourcePrim),
+                            data, materialCache, meshCache, mesh_receiver);
                         bool resets = false;
-                        GfMatrix4d relative = xforms.ComputeRelativeTransform(prim, root, &resets);
-                        prototypes[prototypeIndex].emplace_back(std::move(meshIds), relative);
+                        auto relative = xforms.ComputeRelativeTransform(prim, root, &resets);
+                        prototype.emplace_back(std::move(meshIds), relative);
                     }
-                }
-
-                std::vector<uint32_t> assemblyIds(prototypes.size(),
-                                                   std::numeric_limits<uint32_t>::max());
-                if (assembly_receiver) {
-                    for (size_t prototypeIndex = 0;
-                         prototypeIndex < prototypes.size(); ++prototypeIndex) {
+                    if (assembly_receiver) {
                         std::vector<AssemblyPart> parts;
-                        for (const auto &[meshIds, relative] :
-                             prototypes[prototypeIndex]) {
+                        for (const auto &[meshIds, relative] : prototype) {
                             const auto localTransform = to_nanite_transform(relative);
                             for (uint32_t meshId : meshIds)
                                 parts.push_back({meshId, localTransform});
                         }
-                        if (parts.empty()) continue;
-                        if (next_assembly_id ==
-                            std::numeric_limits<uint32_t>::max())
-                            throw std::runtime_error(
-                                "USD scene contains too many point-instancer prototypes");
-                        const uint32_t id = next_assembly_id++;
-                        assemblyIds[prototypeIndex] = id;
-                        (*assembly_receiver)(id, std::move(parts));
-                    }
-                }
-
-                if (FILE *stats = debug_usd_stats_file()) {
-                    std::vector<uint64_t> points_per_prototype(
-                        prototypes.size(), 0u);
-                    for (size_t i = 0; i < protoIndices.size(); ++i) {
-                        if (!mask.empty() && !mask[i]) continue;
-                        ++points_per_prototype[
-                            static_cast<size_t>(protoIndices[i])];
-                    }
-                    for (size_t prototypeIndex = 0;
-                         prototypeIndex < prototypes.size(); ++prototypeIndex) {
-                        size_t mesh_assets = 0u;
-                        for (const auto &[meshIds, relative] :
-                             prototypes[prototypeIndex]) {
-                            (void)relative;
-                            mesh_assets += meshIds.size();
+                        if (!parts.empty()) {
+                            if (next_assembly_id == std::numeric_limits<uint32_t>::max())
+                                throw std::runtime_error("USD scene contains too many point-instancer prototypes");
+                            const uint32_t id = next_assembly_id++;
+                            assemblyIds[prototypeIndex] = id;
+                            (*assembly_receiver)(id, std::move(parts));
                         }
-                        const uint64_t expanded =
-                            points_per_prototype[prototypeIndex] * mesh_assets;
-                        std::fprintf(stats, "%s,%zu,%s,%llu,%zu,%zu,%llu\n",
-                            instancer.GetPath().GetString().c_str(),
-                            prototypeIndex,
-                            prototypePaths[prototypeIndex].GetString().c_str(),
-                            static_cast<unsigned long long>(
-                                points_per_prototype[prototypeIndex]),
-                            prototypes[prototypeIndex].size(), mesh_assets,
-                            static_cast<unsigned long long>(expanded));
                     }
-                    std::fflush(stats);
-                }
+                    prototypeReady[prototypeIndex] = 1u;
+                };
+                if (!region)
+                    for (size_t i = 0; i < prototypes.size(); ++i)
+                        ensure_prototype(i);
+                std::vector<uint64_t> points_per_prototype(prototypes.size(), 0u);
 
                 const GfMatrix4d instancerWorld =
                     xforms.GetLocalToWorldTransform(instancer.GetPrim());
@@ -932,12 +960,17 @@ namespace openusd
                             throw std::runtime_error(
                                 "USD PointInstancer protoIndex is out of range: " +
                                 instancer.GetPath().GetString());
+                        const GfMatrix4d world =
+                            instanceTransforms[local] * instancerWorld * conversion;
+                        if (region && !region_intersects(region,
+                                prototypeBounds[prototypeIndex], world))
+                            continue;
+                        ensure_prototype(static_cast<size_t>(prototypeIndex));
+                        ++points_per_prototype[prototypeIndex];
                         if (assembly_instance_receiver) {
                             if (assemblyIds[prototypeIndex] ==
                                 std::numeric_limits<uint32_t>::max())
                                 continue;
-                            const GfMatrix4d world =
-                                instanceTransforms[local] * instancerWorld * conversion;
                             (*assembly_instance_receiver)(
                                 assemblyIds[prototypeIndex],
                                 to_nanite_transform(world));
@@ -955,6 +988,22 @@ namespace openusd
                                     instance_receiver, emitted_instances);
                         }
                     }
+                }
+                if (FILE *stats = debug_usd_stats_file()) {
+                    for (size_t i = 0; i < prototypes.size(); ++i) {
+                        size_t assets = 0;
+                        for (const auto &[meshIds, relative] : prototypes[i]) {
+                            (void)relative;
+                            assets += meshIds.size();
+                        }
+                        std::fprintf(stats, "%s,%zu,%s,%llu,%zu,%zu,%llu\n",
+                            instancer.GetPath().GetString().c_str(), i,
+                            prototypePaths[i].GetString().c_str(),
+                            static_cast<unsigned long long>(points_per_prototype[i]),
+                            prototypes[i].size(), assets,
+                            static_cast<unsigned long long>(points_per_prototype[i] * assets));
+                    }
+                    std::fflush(stats);
                 }
             }
 
@@ -1001,6 +1050,25 @@ namespace openusd
         if (!stage)
             throw std::runtime_error("OpenUSD could not open scene: " + file.string());
         return stage;
+    }
+
+    struct RegionalReader::Impl {
+        UsdStageRefPtr stage;
+        explicit Impl(const char *path) : stage(open_scene_stage(path)) {}
+    };
+    RegionalReader::RegionalReader(const char *path)
+        : _impl(std::make_shared<Impl>(path)) {}
+    void RegionalReader::stream(const Region &region,
+                                const MeshReceiver &mesh_receiver,
+                                const InstanceReceiver &instance_receiver,
+                                const AssemblyReceiver &assembly_receiver,
+                                const AssemblyInstanceReceiver &assembly_instance_receiver)
+    {
+        if (!mesh_receiver || !instance_receiver || !assembly_receiver ||
+            !assembly_instance_receiver)
+            throw std::runtime_error("USD regional receivers must all be provided");
+        (void)detail::import_stage(_impl->stage, &mesh_receiver, &instance_receiver,
+            &assembly_receiver, &assembly_instance_receiver, &region);
     }
 
     scene::Data load_scene(const char *path)
