@@ -111,6 +111,7 @@ typedef struct nanite_mesh {
     const uint32_t *indices; /* triangles; NULL for nonindexed geometry */
     uint32_t material_id;
     float base_color[4];
+    uint32_t double_sided; /* Nonzero disables single-sided cone rejection. */
 } nanite_mesh;
 
 /* A mesh part in a reusable assembly. The affine transform is a row-major
@@ -11745,6 +11746,7 @@ struct Asset {
     uint levels = 0;
     uint page_base = 0;
     uint material = INVALID;
+    bool double_sided = false;
 
     float4 color = luisa::make_float4(.7f, .7f, .7f, 1.f);
     float3 bounds_min = luisa::make_float3(std::numeric_limits<float>::max());
@@ -12216,6 +12218,7 @@ static Asset cluster(
     Asset a;
     a.page_base = narrow(scene.pages.size());
     a.material = p.material_id;
+    a.double_sided = p.double_sided != 0u;
     a.color = f4(p.base_color[0], p.base_color[1], p.base_color[2], p.base_color[3]);
 
     if (!p.positions || !p.vertex_count || p.vertex_count >= INVALID ||
@@ -12435,7 +12438,7 @@ static Asset cluster(
             a.clusters.push_back({
                 c.bounds,
                 f4(cone.cone_axis[0], cone.cone_axis[1],
-                   cone.cone_axis[2], cone.cone_cutoff),
+                   cone.cone_axis[2], a.double_sided ? 1.f : cone.cone_cutoff),
                 c.refined < 0 ? INVALID : uint(c.refined),
                 id,
                 uint(j),
@@ -14082,13 +14085,14 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
         float color[4]{};
         bool has_normals{};
         bool has_uvs{};
+        bool double_sided{};
         float source_error{};
         std::vector<float> positions;
         std::vector<float> normals;
         std::vector<float> uvs;
         std::vector<uint> indices;
     };
-    using ProxyKey = std::array<uint, 7>;
+    using ProxyKey = std::array<uint, 8>;
     std::map<ProxyKey, ProxyMeshInput> inputs;
     float source_error = 0.f;
 
@@ -14116,7 +14120,7 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
             asset.material,
             bits(asset.color.x), bits(asset.color.y),
             bits(asset.color.z), bits(asset.color.w),
-            uint(has_normals), uint(has_uvs)};
+            uint(has_normals), uint(has_uvs), uint(asset.double_sided)};
         auto [it, inserted] = inputs.try_emplace(key);
         auto &input = it->second;
         if (inserted) {
@@ -14127,6 +14131,7 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
             input.color[3] = asset.color.w;
             input.has_normals = has_normals;
             input.has_uvs = has_uvs;
+            input.double_sided = asset.double_sided;
         }
         input.source_error = std::max(input.source_error, part_source_error);
 
@@ -14255,6 +14260,7 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
         mesh.index_count = simplified_indices.size();
         mesh.indices = simplified_indices.data();
         mesh.material_id = input.material;
+        mesh.double_sided = uint(input.double_sided);
         std::copy_n(input.color, 4u, mesh.base_color);
 
         Asset proxy = cluster(mesh, scene, false);
@@ -15364,9 +15370,10 @@ static auto setup(
             Float proxy_error = projected_error(
                 bounds, shared_assembly_proxy_source_errors->read(assembly_id) *
                     base_scale, eye, up, height);
-            Bool use_proxy = (assembly.w > 0u) &
-                ((shared_assembly_proxy_only->read(assembly_id) != 0u) |
-                 (!disable_assembly_proxies & (proxy_error <= lod_pixels)));
+            Bool use_proxy = shared_assembly_proxy_only->read(assembly_id) != 0u;
+            if (!disable_assembly_proxies)
+                use_proxy = use_proxy | (proxy_error <= lod_pixels);
+            use_proxy = (assembly.w > 0u) & use_proxy;
             UInt output_part_count = ite(use_proxy, assembly.w, assembly.y);
             UInt group_state_count = ite(use_proxy, group_states.y, group_states.x);
             UInt state_base = shared_instance_counts->atomic(2u)
