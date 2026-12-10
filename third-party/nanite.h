@@ -14884,6 +14884,8 @@ static auto setup(
     const bool disable_cones = env_enabled("NANITE_DISABLE_CONE_CULLING");
     const bool disable_assembly_proxies = env_enabled("NANITE_DISABLE_ASSEMBLY_PROXIES");
     const bool strict_lod = env_enabled("NANITE_STRICT_LOD");
+    // Cooperative expansion; retain scalar scheduling for matched A/B tests.
+    const uint assembly_lanes = env_enabled("NANITE_ASSEMBLY_SCALAR") ? 1u : 8u;
     if (env_enabled("NANITE_VALIDATE_INDIRECT")) {
         validate_candidate_cache();
         validate_indirect_dispatch_contract(gpu, stream);
@@ -15541,7 +15543,14 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args) {
         UInt count = min(shared_instance_counts->read(0u),
                          shared_instance_capacity_value);
-        set_indirect_linear64(dispatch_args, count);
+        UInt invocations = count * assembly_lanes;
+        constexpr uint row_width = 65535u * 64u;
+        UInt columns = min(max(invocations, 1u), row_width);
+        UInt rows = max(1u, invocations / row_width +
+            cast<uint>((invocations % row_width) != 0u));
+        dispatch_args.set_dispatch_count(1u);
+        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                 make_uint3(columns, rows, 1u));
     });
 
     auto build_shared_seed_args = gpu.compile<1>([&](
@@ -15572,12 +15581,14 @@ static auto setup(
         });
     });
 
-    auto expand_shared_assembly_instances = gpu.compile<1>([&](
+    auto expand_shared_assembly_instances = gpu.compile<2>([&](
         UInt first,
         Float4 eye, Float4 fwd, Float4 right, Float4 up,
         Float streaming_radius, Float lod_pixels) {
         set_block_size(64u, 1u, 1u);
-        UInt id = first + dispatch_id().x;
+        UInt invocation = dispatch_id().x + dispatch_id().y * (65535u * 64u);
+        UInt id = first + invocation / assembly_lanes;
+        UInt lane = invocation % assembly_lanes;
         if_(id >= min(shared_instance_counts->read(0u),
                       shared_instance_capacity_value), [&] { return_(); });
         UInt4 assembly_instance = shared_assembly_instances->read(id);
@@ -15603,7 +15614,7 @@ static auto setup(
         // Use the exact same representation that reserved the output slots.
         Bool use_proxy = (assembly_instance.w & 0x80000000u) != 0u;
 #if NANITE_DEBUG_TIMING
-        if_(assembly.w > 0u, [&] {
+        if_((lane == 0u) & (assembly.w > 0u), [&] {
             if_(use_proxy, [&] {
                 vis.debug_counts->atomic(20u).fetch_add(1u);
             }).else_([&] {
@@ -15628,8 +15639,10 @@ static auto setup(
             selected_lod_bias = ite(
                 proxy_only != 0u, 0.f, source_error_pixels);
         });
-        // Candidate culling reserved exactly the selected part count.
-        for (auto i : dynamic_range(selected_part_count)) {
+        // Each lane owns disjoint slots in the selected representation.
+        UInt iterations = (selected_part_count + assembly_lanes - 1u) / assembly_lanes;
+        for (auto j : dynamic_range(iterations)) {
+            UInt i = j * assembly_lanes + lane;
             UInt output_id = assembly_instance.y + i;
             if_(i < selected_part_count, [&] {
                 UInt part_id = selected_part_begin + i;
@@ -15696,13 +15709,6 @@ static auto setup(
                         output_id, make_uint2(INVALID, 0u));
                     shared_instance_lod_bias->write(output_id, 0.f);
                 });
-            }).else_([&] {
-                shared_instances->write(output_id, make_uint4(
-                    INVALID, assembly_instance.z,
-                    base_index, output_id));
-                shared_instance_parts->write(
-                    output_id, make_uint2(INVALID, 0u));
-                shared_instance_lod_bias->write(output_id, 0.f);
             });
         }
     });
@@ -17008,9 +17014,9 @@ static auto setup(
             capacity_overflow_predicted = over_capacity();
             visible_root_work_bound = estimated_root_work;
             require(!capacity_overflow_predicted,
-                    "Visible Jungle Ruins work exceeds Nanite's bounded GPU "
+                    "Visible scene work exceeds Nanite's bounded GPU "
                     "capacity and no eligible chunk aggregates remain; "
-                    "increase visible_cluster_capacity or split the scene");
+                    "set a finite streaming radius, increase visible_cluster_capacity or split the scene");
             if (capacity_fallback_chunks != 0u &&
                 capacity_fallback_error_pixels_max > lod_pixels &&
                 !capacity_fallback_warned) {
@@ -17530,7 +17536,9 @@ const char *nanite_error(void) { return nanite_detail::error; }
 
 nanite_config nanite_default_config(void)
 {
-    return {1280u, 720u, 64u, 1.f, 1'048'576u, 100.f};
+    // A hard spherical cutoff removes distant terrain and foliage even
+    // when their coarse LOD is visible. Default to the full view frustum.
+    return {1280u, 720u, 64u, 1.f, 1'048'576u, 0.f};
 }
 
 nanite_scene *nanite_scene_create(void)
