@@ -171,6 +171,8 @@ typedef struct nanite_buffers {
     void *page_pool;                  /* Buffer<uint4> */
     void *page_table;                 /* Buffer<uint32_t> */
     uint32_t width, height;
+    void *counts;                     /* Buffer<uint32_t>; [0] selected count */
+    uint32_t frame_local_clusters;    /* IDs address compact frame-local slots */
 } nanite_buffers;
 
 /* Status functions return 1 on success, 0 on failure; create returns NULL,
@@ -14744,6 +14746,91 @@ static void sort_chunk_assembly_instances_spatially(Scene &scene)
 }
 
 // GPU geometry pipeline
+// The LuisaCompute ABI accepts logical invocation dimensions; the backend
+// derives native workgroup counts. Keep production and validation on the
+// same helpers to prevent a workgroup/thread-count regression.
+static void set_indirect_linear64(lcompute::IndirectDispatchBufferVar args,
+                                 lcompute::UInt count, bool padded = false)
+{
+    using namespace lcompute;
+    UInt logical = max(count, 1u);
+    if (padded) logical = max(((count + 63u) / 64u) * 64u, 64u);
+    args.set_dispatch_count(1u);
+    args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                    make_uint3(logical, 1u, 1u));
+}
+
+static void set_indirect_candidate_blocks64(
+    lcompute::IndirectDispatchBufferVar args, lcompute::UInt blocks)
+{
+    using namespace lcompute;
+    UInt columns = min(max(blocks, 1u), 65535u);
+    UInt rows = max(1u, blocks / 65535u +
+        cast<uint>((blocks % 65535u) != 0u));
+    args.set_dispatch_count(1u);
+    args.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                    make_uint3(columns * 64u, rows, 1u));
+}
+
+static void validate_indirect_dispatch_contract(
+    lcompute::Device &gpu, lcompute::Stream &stream)
+{
+    using namespace lcompute;
+    constexpr uint max_count = 65536u * 64u;
+    auto hits = gpu.create_buffer<uint>(max_count);
+    auto indirect = gpu.create_indirect_dispatch_buffer(1u);
+    auto prepare_linear = gpu.compile<1>([&](IndirectDispatchBufferVar args, UInt n) {
+        set_indirect_linear64(args, n);
+    });
+    auto prepare_padded = gpu.compile<1>([&](IndirectDispatchBufferVar args, UInt n) {
+        set_indirect_linear64(args, n, true);
+    });
+    auto prepare_blocks = gpu.compile<1>([&](IndirectDispatchBufferVar args, UInt n) {
+        set_indirect_candidate_blocks64(args, n);
+    });
+    auto mark_linear = gpu.compile<1>([&](UInt n) {
+        set_block_size(64u, 1u, 1u);
+        UInt i = dispatch_id().x;
+        if_(i < n, [&] { hits->atomic(i).fetch_add(1u); });
+    });
+    auto mark_blocks = gpu.compile<2>([&](UInt n) {
+        set_block_size(64u, 1u, 1u);
+        UInt i = dispatch_id().x + dispatch_id().y * (65535u * 64u);
+        if_(i < n, [&] { hits->atomic(i).fetch_add(1u); });
+    });
+    auto verify = [&](uint n, uint mode) {
+        uint len = std::max(n, 1u);
+        std::vector<uint> zero(len, 0u), result(len, INVALID);
+        stream << hits.view(0u, len).copy_from(zero.data());
+        if (mode == 0u)
+            stream << prepare_linear(indirect, n).dispatch(1u);
+        else if (mode == 1u)
+            stream << prepare_padded(indirect, n).dispatch(1u);
+        else
+            stream << prepare_blocks(indirect, n / 64u).dispatch(1u);
+        if (mode == 2u)
+            stream << mark_blocks(n).dispatch(indirect, 0u, 1u);
+        else
+            stream << mark_linear(n).dispatch(indirect, 0u, 1u);
+        stream << hits.view(0u, len).copy_to(result.data()) << synchronize();
+        const uint expected = n ? 1u : 0u;
+        for (uint i = 0u; i < len; ++i)
+            if (result[i] != expected)
+                throw std::runtime_error(
+                    "Nanite indirect dispatch validation failed: mode=" +
+                    std::to_string(mode) + ", count=" + std::to_string(n) +
+                    ", index=" + std::to_string(i) + ", hits=" +
+                    std::to_string(result[i]));
+    };
+    for (uint count : {0u, 1u, 63u, 64u, 65u, 1000u, 4'194'240u}) {
+        verify(count, 0u);
+        verify(count, 1u);
+    }
+    for (uint blocks : {0u, 1u, 2u, 65u, 65535u, 65536u})
+        verify(blocks * 64u, 2u);
+    std::fprintf(stderr, "[nanite] indirect dispatch validation PASS (20 cases)\n");
+}
+
 static auto setup(
     const Scene &scene,
     lcompute::Device &gpu,
@@ -14765,6 +14852,8 @@ static auto setup(
     const bool disable_cones = env_enabled("NANITE_DISABLE_CONE_CULLING");
     const bool disable_assembly_proxies = env_enabled("NANITE_DISABLE_ASSEMBLY_PROXIES");
     const bool strict_lod = env_enabled("NANITE_STRICT_LOD");
+    if (env_enabled("NANITE_VALIDATE_INDIRECT"))
+        validate_indirect_dispatch_contract(gpu, stream);
 
     uint nc = narrow(scene.clusters.size());
     uint ng = narrow(scene.groups.size());
@@ -15287,15 +15376,7 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args) {
         UInt blocks = min(shared_candidate_block_count->read(0u),
                           uint(shared_candidate_block_capacity));
-        // set_kernel takes logical thread dimensions, not workgroup counts.
-        // One 64-lane group processes one candidate block; split over Y
-        // when the number of blocks exceeds Vulkan's minimum X limit.
-        UInt columns = min(max(blocks, 1u), 65535u);
-        UInt rows = max(1u, blocks / 65535u +
-            cast<uint>((blocks % 65535u) != 0u));
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(columns * 64u, rows, 1u));
+        set_indirect_candidate_blocks64(dispatch_args, blocks);
     });
 
     auto cull_shared_assembly_candidates = gpu.compile<2>([&](
@@ -15426,18 +15507,14 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args) {
         UInt count = min(shared_instance_counts->read(0u),
                          shared_instance_capacity_value);
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(count, 1u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, count);
     });
 
     auto build_shared_seed_args = gpu.compile<1>([&](
         IndirectDispatchBufferVar dispatch_args) {
         UInt count = min(shared_instance_counts->read(4u),
                          shared_instance_capacity_value);
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(count, 1u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, count);
     });
 
     auto build_shared_state_clear_args = gpu.compile<1>([&](
@@ -15445,9 +15522,7 @@ static auto setup(
         UInt words = min(
             (shared_instance_counts->read(5u) + 31u) / 32u,
             MAX_SHARED_STATE_WORDS);
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(words, 1u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, words);
     });
 
     auto clear_shared_state = gpu.compile<1>([&](UInt first) {
@@ -15984,9 +16059,7 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args) {
         UInt count = min(shared_root_count->read(0u),
                          shared_root_work_capacity);
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(count, 1u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, count);
     });
 
     auto build_shared_group_queue_args = gpu.compile<1>([&](
@@ -15995,10 +16068,7 @@ static auto setup(
         UInt count = min(
             shared_group_queue_counts->read(depth),
             shared_group_queue_layout->read(depth).y);
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(
-            0u, make_uint3(64u, 1u, 1u),
-            make_uint3(max(count, 1u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, count);
     });
 
     auto build_shared_cluster_args = gpu.compile<1>([&](
@@ -16006,9 +16076,7 @@ static auto setup(
     {
         UInt total = min(shared_draw_group_count->read(0u),
                          MAX_SHARED_GROUP_QUEUE_ENTRIES);
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(total, 1u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, total);
     });
 
     auto select_shared_group_clusters = gpu.compile<1>([&](
@@ -16120,10 +16188,8 @@ static auto setup(
     auto args = gpu.compile<1>([&](
         IndirectDispatchBufferVar dispatch_args, UInt count_index)
     {
-        dispatch_args.set_dispatch_count(1u);
         UInt count = min(counts->read(count_index), uint(vis.capacity));
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(count, 1u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, count);
     });
 
     auto hzb_occludes = [&](auto &pyramid, UInt cid,
@@ -16154,12 +16220,8 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args, UInt count_index)
     {
         UInt count = min(counts->read(count_index), uint(vis.capacity));
-        // LuisaCompute's set_kernel uses logical invocation dimensions.
         // Round up so every lane reaches the shared-memory barriers.
-        UInt padded = ((count + 63u) / 64u) * 64u;
-        dispatch_args.set_dispatch_count(1u);
-        dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(padded, 64u), 1u, 1u));
+        set_indirect_linear64(dispatch_args, count, true);
     });
 
     auto scatter_raster_buckets = gpu.compile<1>([&](UInt source_index) {
@@ -17972,7 +18034,8 @@ nanite_buffers nanite_get_buffers(nanite_renderer *r)
     if (!r) return {};
     return {&r->vis.depth, &r->vis.id, &r->vis.clusters, &r->vis.cluster_info,
             &r->vis.transforms, &r->vis.colors, &r->pages.pool, &r->pages.table,
-            r->config.width, r->config.height};
+            r->config.width, r->config.height, &r->vis.counts,
+            uint32_t(nanite_detail::has_shared_instances(*r->scene))};
 }
 
 #if NANITE_DEBUG_TIMING
