@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -37,6 +38,9 @@ namespace model
         NaniteScene _nanite{nullptr, nanite_scene_destroy};
         std::shared_ptr<openusd::RegionalReader> _reader;
         openusd::Region _region{};
+        using MeshKey = std::pair<std::string, std::string>;
+        std::map<MeshKey, uint32_t> _compiled_meshes;
+        std::shared_ptr<const Scene> _previous;
 
         void _build_nanite()
         {
@@ -77,8 +81,22 @@ namespace model
                 std::copy(material.base_color.begin(), material.base_color.end(),
                           mesh.base_color);
 
-                uint32_t id = nanite_add_mesh(built.get(), &mesh);
+                const MeshKey key{source.source_path, material.source_path};
+                uint32_t id = NANITE_INVALID_ID;
+                if (_previous && _reader && _reader == _previous->_reader &&
+                    !source.source_path.empty()) {
+                    auto found = _previous->_compiled_meshes.find(key);
+                    if (found != _previous->_compiled_meshes.end()) {
+                        id = nanite_copy_mesh(built.get(), _previous->_nanite.get(),
+                                              found->second, &mesh);
+                        check(id != NANITE_INVALID_ID);
+                    }
+                }
+                if (id == NANITE_INVALID_ID)
+                    id = nanite_add_mesh(built.get(), &mesh);
                 check(id != NANITE_INVALID_ID);
+                if (!source.source_path.empty())
+                    _compiled_meshes.emplace(key, id);
                 meshIds.push_back(id);
             };
             auto receive_instance = [&](uint32_t source_mesh_id,
@@ -141,13 +159,15 @@ namespace model
                 throw std::runtime_error(
                     "USD scene contains no supported mesh instances");
             _nanite = std::move(built);
+            _previous.reset();
             _path.clear();
         }
 
     public:
         explicit Scene(std::string path) : _path(std::move(path)) {}
-        Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region)
-            : _reader(std::move(reader)), _region(region) {}
+        Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region,
+              std::shared_ptr<const Scene> previous = {})
+            : _reader(std::move(reader)), _region(region), _previous(std::move(previous)) {}
         void prepare() {
             _build_nanite();
             check(nanite_prepare_scene(_nanite.get()));
