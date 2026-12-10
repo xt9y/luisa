@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <cstdint>
 #include <fstream>
@@ -146,7 +147,8 @@ namespace init
         if (name != nullptr)
         {
             image = GPU.create_image<float>(
-                luisa::compute::PixelStorage::BYTE4, 1280u, 720u
+                luisa::compute::PixelStorage::BYTE4,
+                init::NANITE->config.width, init::NANITE->config.height
             );
 
             text = WINDOW->register_texture(
@@ -219,6 +221,19 @@ namespace init
         init::NANITE = new Nanite();
 
         init::NANITE->config = nanite_default_config();
+        auto render_extent = [](const char *name, uint32_t fallback) {
+            const char *value = std::getenv(name);
+            if (!value || !*value) return fallback;
+            char *end = nullptr;
+            const unsigned long n = std::strtoul(value, &end, 10);
+            if (end == value || *end != '\0' || n == 0u || n > 16384u)
+                throw std::runtime_error(std::string("Invalid render extent: ") + name);
+            return static_cast<uint32_t>(n);
+        };
+        init::NANITE->config.width = render_extent(
+            "NANITE_RENDER_WIDTH", init::NANITE->config.width);
+        init::NANITE->config.height = render_extent(
+            "NANITE_RENDER_HEIGHT", init::NANITE->config.height);
 #if NANITE_DEBUG_TIMING
         if (const char *capacity = std::getenv(
                 "NANITE_DEBUG_VISIBLE_CAPACITY")) {
@@ -427,6 +442,21 @@ int main(int, char **argv)
         auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
         auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
             buffers.clusters);
+        auto &cluster_info = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
+            buffers.cluster_info);
+        auto &counts = *static_cast<luisa::compute::Buffer<uint> *>(buffers.counts);
+        auto &depth = *static_cast<luisa::compute::Buffer<uint> *>(buffers.depth);
+        auto &page_table = *static_cast<luisa::compute::Buffer<uint> *>(buffers.page_table);
+        auto &page_pool = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.page_pool);
+        auto &transforms = *static_cast<luisa::compute::Buffer<luisa::float4> *>(buffers.transforms);
+        const uint cluster_capacity = static_cast<uint>(clusters.size());
+        const uint page_count = static_cast<uint>(page_table.size());
+        const uint pool_clusters = static_cast<uint>(page_pool.size() / NANITE_WORDS_PER_CLUSTER);
+        const uint transform_count = static_cast<uint>(transforms.size() / 3u);
+        const char *preview = std::getenv("NANITE_PREVIEW_MODE");
+        const bool validation_preview = preview && std::strcmp(preview, "validation") == 0;
+        const bool depth_preview = preview && std::strcmp(preview, "depth") == 0;
+        const bool lod_preview = preview && std::strcmp(preview, "lod") == 0;
 
         init::SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image) {
             image.write(
@@ -439,30 +469,66 @@ int main(int, char **argv)
 #endif
 
         init::SHADERS[2] = init::shader("Nanite", [&](luisa::compute::ImageFloat image) {
-            luisa::compute::UInt2 xy = luisa::compute::dispatch_id().xy();
-            luisa::compute::UInt id = ids->read(xy.y * buffers.width + xy.x);
-            luisa::compute::Float4 color = luisa::compute::make_float4(.025f, .025f, .025f, 1.f);
+            using namespace luisa::compute;
+            UInt2 xy = dispatch_id().xy();
+            UInt pixel = xy.y * buffers.width + xy.x;
+            UInt id = ids->read(pixel);
+            Float4 background = make_float4(.025f, .025f, .025f, 1.f);
+            Float4 invalid = make_float4(1.f, 0.f, 1.f, 1.f);
+            Float4 color = background;
 
-            if_(id != NANITE_INVALID_ID, [&]
-            {
-                luisa::compute::UInt cluster_index = id / NANITE_CLUSTER_TRIANGLES;
-                luisa::compute::UInt4 cluster = clusters->read(cluster_index);
-                luisa::compute::UInt hash =
-                    cluster.x * 0x9e3779b9u + cluster.y + 1u;
-
-                hash ^= hash >> 16u;
-                hash *= 0x7feb352du;
-                hash ^= hash >> 15u;
-                hash *= 0x846ca68bu;
-                hash ^= hash >> 16u;
-
-                luisa::compute::Float3 rgb = make_float3(
-                    cast<float>(hash & 255u),
-                    cast<float>((hash >> 8u) & 255u),
-                    cast<float>((hash >> 16u) & 255u)
-                ) / 255.f;
-
-                color = luisa::compute::make_float4(rgb * .8f + .2f, 1.f);
+            if_(id != NANITE_INVALID_ID, [&] {
+                UInt cluster_index = id / NANITE_CLUSTER_TRIANGLES;
+                UInt triangle_index = id % NANITE_CLUSTER_TRIANGLES;
+                UInt limit = cluster_capacity;
+                if (buffers.frame_local_clusters)
+                    limit = min(limit, counts->read(0u));
+                color = invalid;
+                if_(cluster_index < limit, [&] {
+                    UInt4 cluster = clusters->read(cluster_index);
+                    UInt4 info = cluster_info->read(cluster_index);
+                    Bool valid = triangle_index < info.x;
+                    if (validation_preview) {
+                        UInt z = depth->read(pixel);
+                        valid = valid & (z > 0u) & (z < 0x7f800000u) &
+                            (info.y < transform_count) & (cluster.x < page_count);
+                        if_(valid, [&] {
+                            UInt slot = page_table->read(cluster.x);
+                            valid = (slot < pool_clusters) &
+                                (cluster.y < pool_clusters - slot);
+                        });
+                    }
+                    if_(valid, [&] {
+                        if (validation_preview) {
+                            color = make_float4(.1f, .85f, .25f, 1.f);
+                        } else if (depth_preview) {
+                            Float z = as<float>(depth->read(pixel));
+                            Float v = 1.f / (1.f + max(z, 0.f));
+                            color = make_float4(v, v, v, 1.f);
+                        } else if (lod_preview) {
+                            Float v = min(cast<float>(info.z) / 12.f, 1.f);
+                            color = make_float4(v, 1.f - v, .25f, 1.f);
+                        } else {
+                            UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
+                            hash ^= hash >> 16u;
+                            hash *= 0x7feb352du;
+                            hash ^= hash >> 15u;
+                            hash *= 0x846ca68bu;
+                            hash ^= hash >> 16u;
+                            Float3 rgb = make_float3(
+                                cast<float>(hash & 255u),
+                                cast<float>((hash >> 8u) & 255u),
+                                cast<float>((hash >> 16u) & 255u)
+                            ) / 255.f;
+                            color = make_float4(rgb * .8f + .2f, 1.f);
+                        }
+                    });
+                });
+            }).else_([&] {
+                if (validation_preview)
+                    if_(depth->read(pixel) != 0x7f800000u, [&] {
+                        color = invalid;
+                    });
             });
 
             image.write(xy, color);
