@@ -15261,25 +15261,29 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args) {
         UInt blocks = min(shared_candidate_block_count->read(0u),
                           uint(shared_candidate_block_capacity));
-        UInt workgroups = blocks;
+        // set_kernel takes logical thread dimensions, not workgroup counts.
+        // One 64-lane group processes one candidate block; split over Y
+        // when the number of blocks exceeds Vulkan's minimum X limit.
+        UInt columns = min(max(blocks, 1u), 65535u);
+        UInt rows = max(1u, blocks / 65535u +
+            cast<uint>((blocks % 65535u) != 0u));
         dispatch_args.set_dispatch_count(1u);
         dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(workgroups, 1u), 1u, 1u));
+                                 make_uint3(columns * 64u, rows, 1u));
     });
 
     auto cull_shared_assembly_candidates = gpu.compile<1>([&](
         UInt first,
         Float4 eye, Float4 fwd, Float4 right, Float4 up,
-        Float streaming_radius, UInt direct_instance_count,
+        Float streaming_radius, UInt direct_instance_count, Float lod_pixels,
         Bool has_previous_hzb, Float4 previous_eye, Float4 previous_fwd,
         Float4 previous_right, Float4 previous_up) {
         set_block_size(64u, 1u, 1u);
         UInt local_id = first + dispatch_id().x;
         UInt block_count = min(shared_candidate_block_count->read(0u),
                                uint(shared_candidate_block_capacity));
-        if_(local_id >= block_count * SHARED_CANDIDATE_BLOCK_SIZE,
-            [&] { return_(); });
-        UInt block_slot = local_id >> 6u;
+        UInt block_slot = (local_id >> 6u) + dispatch_id().y * 65535u;
+        if_(block_slot >= block_count, [&] { return_(); });
         UInt block_id = shared_candidate_block_queue->read(block_slot);
         UInt2 candidate_block = shared_candidate_block_map->read(block_id);
         UInt candidate_local = local_id & 63u;
@@ -15335,8 +15339,16 @@ static auto setup(
             UInt4 assembly = shared_assembly_info->read(assembly_id);
             UInt2 group_states =
                 shared_assembly_group_state_counts->read(assembly_id);
-            UInt output_part_count = max(assembly.y, assembly.w);
-            UInt group_state_count = max(group_states.x, group_states.y);
+            // Reserve only the chosen representation, not the maximum of
+            // detailed and proxy workloads. Expansion uses the same test.
+            Float proxy_error = projected_error(
+                bounds, shared_assembly_proxy_source_errors->read(assembly_id) *
+                    base_scale, eye, up, height);
+            Bool use_proxy = (assembly.w > 0u) &
+                ((shared_assembly_proxy_only->read(assembly_id) != 0u) |
+                 (proxy_error <= lod_pixels));
+            UInt output_part_count = ite(use_proxy, assembly.w, assembly.y);
+            UInt group_state_count = ite(use_proxy, group_states.y, group_states.x);
             UInt state_base = shared_instance_counts->atomic(2u)
                 .fetch_add(group_state_count);
             if_(state_base + group_state_count >
@@ -15478,8 +15490,8 @@ static auto setup(
             selected_lod_bias = ite(
                 proxy_only != 0u, 0.f, source_error_pixels);
         });
-        UInt max_part_count = max(assembly.y, assembly.w);
-        for (auto i : dynamic_range(max_part_count)) {
+        // Candidate culling reserved exactly the selected part count.
+        for (auto i : dynamic_range(selected_part_count)) {
             UInt output_id = assembly_instance.y + i;
             if_(i < selected_part_count, [&] {
                 UInt part_id = selected_part_begin + i;
@@ -16111,10 +16123,12 @@ static auto setup(
         IndirectDispatchBufferVar dispatch_args, UInt count_index)
     {
         UInt count = min(counts->read(count_index), uint(vis.capacity));
-        UInt workgroups = count / 64u + cast<uint>((count % 64u) != 0u);
+        // LuisaCompute's set_kernel uses logical invocation dimensions.
+        // Round up so every lane reaches the shared-memory barriers.
+        UInt padded = ((count + 63u) / 64u) * 64u;
         dispatch_args.set_dispatch_count(1u);
         dispatch_args.set_kernel(0u, make_uint3(64u, 1u, 1u),
-                                 make_uint3(max(workgroups, 1u), 1u, 1u));
+                                 make_uint3(max(padded, 64u), 1u, 1u));
     });
 
     auto scatter_raster_buckets = gpu.compile<1>([&](UInt source_index) {
@@ -17063,7 +17077,7 @@ static auto setup(
         }
         commands << depth_attachment.clear(1.f);
         uint64_t clear_work = std::max({
-            uint64_t(pixels), uint64_t{25u},
+            uint64_t(pixels), uint64_t{38u},
             uint64_t(shared_max_levels) * 2u});
         if (reset_request_epochs)
             clear_work = std::max(clear_work, uint64_t(np));
@@ -17104,7 +17118,7 @@ static auto setup(
                     shared_candidate_indirect).dispatch(1u);
                 commands << cull_shared_assembly_candidates(
                     0u, eye, fwd, right, up, streaming_radius,
-                    direct_instance_count, early_hzb_valid, previous_eye,
+                    direct_instance_count, lod_pixels, early_hzb_valid, previous_eye,
                     previous_fwd, previous_right, previous_up)
                     .dispatch(shared_candidate_indirect, 0u, 1u);
             }
