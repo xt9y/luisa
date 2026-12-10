@@ -6,6 +6,7 @@
 
 #include "sources/scene.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -42,7 +43,25 @@ void stream_scene_hierarchical(
 struct Region {
     std::array<float, 3> center{};
     float radius{};
+    bool square{};
 };
+// Conservative horizontal world bounds of one complete placement. Invalid
+// bounds are deliberately retained, rather than silently dropping geometry.
+struct PlacementBounds {
+    double min_x{}, min_z{}, max_x{}, max_z{};
+    bool valid{};
+};
+inline bool intersects(const Region &region, const PlacementBounds &b)
+{
+    if (!(region.radius > 0.f) || !b.valid) return true;
+    const double dx = std::max({b.min_x - region.center[0],
+        double(region.center[0]) - b.max_x, 0.0});
+    const double dz = std::max({b.min_z - region.center[2],
+        double(region.center[2]) - b.max_z, 0.0});
+    return region.square ? dx <= region.radius && dz <= region.radius
+        : dx * dx + dz * dz <= double(region.radius) * region.radius;
+}
+using BoundsReceiver = std::function<void(const PlacementBounds &)>;
 class RegionalReader {
     struct Impl;
     std::shared_ptr<Impl> _impl;
@@ -52,7 +71,9 @@ public:
     void stream(const Region &region, const MeshReceiver &mesh_receiver,
                 const InstanceReceiver &instance_receiver,
                 const AssemblyReceiver &assembly_receiver,
-                const AssemblyInstanceReceiver &assembly_instance_receiver);
+                const AssemblyInstanceReceiver &assembly_instance_receiver,
+                const BoundsReceiver &bounds_receiver = {},
+                const Region *exclude = nullptr);
 };
 void register_plugins(const char *executable);
 }
@@ -719,12 +740,10 @@ namespace openusd
             return std::sqrt(radius2);
         }
 
-        static bool region_intersects(const Region *region,
-                                      const GfRange3d &local,
-                                      const GfMatrix4d &world)
+        static PlacementBounds placement_bounds(const GfRange3d &local,
+                                                const GfMatrix4d &world)
         {
-            if (!region || !(region->radius > 0.f) || local.IsEmpty())
-                return true;
+            if (local.IsEmpty()) return {};
             const auto lo = local.GetMin(), hi = local.GetMax();
             const auto center = world.Transform((lo + hi) * .5);
             const auto extent = (hi - lo) * .5;
@@ -734,10 +753,19 @@ namespace openusd
                 ez += std::abs(world[i][2]) * extent[i];
             }
             if (!std::isfinite(center[0]) || !std::isfinite(center[2]) ||
-                !std::isfinite(ex) || !std::isfinite(ez)) return true;
-            const double dx = std::max(0.0, std::abs(center[0] - region->center[0]) - ex);
-            const double dz = std::max(0.0, std::abs(center[2] - region->center[2]) - ez);
-            return dx * dx + dz * dz <= double(region->radius) * region->radius;
+                !std::isfinite(ex) || !std::isfinite(ez)) return {};
+            // Round outward to cover floating-point cancellation at boundaries.
+            const double pad = 1.e-7 * std::max({1.0, std::abs(center[0]),
+                std::abs(center[2]), ex, ez});
+            return {center[0] - ex - pad, center[2] - ez - pad,
+                    center[0] + ex + pad, center[2] + ez + pad, true};
+        }
+
+        static bool selected(const Region *region, const Region *exclude,
+                             const PlacementBounds &b)
+        {
+            return (!region || intersects(*region, b)) &&
+                   (!exclude || !intersects(*exclude, b));
         }
 
         static scene::Data import_stage(
@@ -746,7 +774,9 @@ namespace openusd
             const InstanceReceiver *instance_receiver = nullptr,
             const AssemblyReceiver *assembly_receiver = nullptr,
             const AssemblyInstanceReceiver *assembly_instance_receiver = nullptr,
-            const Region *region = nullptr)
+            const Region *region = nullptr,
+            const BoundsReceiver *bounds_receiver = nullptr,
+            const Region *exclude = nullptr)
         {
             if ((mesh_receiver == nullptr) != (instance_receiver == nullptr))
                 throw std::runtime_error("USD streaming requires both scene receivers");
@@ -807,12 +837,15 @@ namespace openusd
                     throw std::runtime_error("USD instance proxy has no source mesh: " +
                                              prim.GetPath().GetString());
                 const auto world = xforms.GetLocalToWorldTransform(prim) * conversion;
-                if (region && !region_intersects(region,
-                        bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(),
-                        world))
-                    continue;
+                PlacementBounds placement{};
+                if (region) {
+                    placement = placement_bounds(
+                        bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(), world);
+                    if (!selected(region, exclude, placement)) continue;
+                }
                 auto meshIds = import_mesh_and_deliver(
                     sourceMesh, data, materialCache, meshCache, mesh_receiver);
+                if (bounds_receiver && *bounds_receiver) (*bounds_receiver)(placement);
                 add_instance(data, meshIds, world,
                     instance_receiver, emitted_instances);
             }
@@ -959,7 +992,10 @@ namespace openusd
                     const double dz = center[2] - region->center[2];
                     if (!std::isfinite(reach) || !std::isfinite(dx) || !std::isfinite(dz))
                         return true;
-                    const double limit = region->radius + reach * 1.001 + 1.e-4;
+                    const double radius = region->square
+                        ? double(region->radius) * 1.4142135623730951
+                        : double(region->radius);
+                    const double limit = radius + reach * 1.001 + 1.e-4;
                     return dx * dx + dz * dz <= limit * limit;
                 };
                 auto gather = [&](const auto &source, const std::vector<size_t> &indices) {
@@ -1025,15 +1061,19 @@ namespace openusd
                                 instancer.GetPath().GetString());
                         const GfMatrix4d world =
                             instanceTransforms[local] * instancerWorld * conversion;
-                        if (region && !region_intersects(region,
-                                prototypeBounds[prototypeIndex], world))
-                            continue;
+                        PlacementBounds placement{};
+                        if (region) {
+                            placement = placement_bounds(prototypeBounds[prototypeIndex], world);
+                            if (!selected(region, exclude, placement)) continue;
+                        }
                         ensure_prototype(static_cast<size_t>(prototypeIndex));
                         ++points_per_prototype[prototypeIndex];
                         if (assembly_instance_receiver) {
                             if (assemblyIds[prototypeIndex] ==
                                 std::numeric_limits<uint32_t>::max())
                                 continue;
+                            if (bounds_receiver && *bounds_receiver)
+                                (*bounds_receiver)(placement);
                             (*assembly_instance_receiver)(
                                 assemblyIds[prototypeIndex],
                                 to_nanite_transform(world));
@@ -1074,7 +1114,8 @@ namespace openusd
                 ? !meshCache.empty() : !data.meshes.empty();
             const bool has_instances = streaming
                 ? emitted_instances != 0u : !data.instances.empty();
-            if (!has_meshes || !has_instances)
+            // An empty chunk or a delta containing no new objects is valid.
+            if (!region && (!has_meshes || !has_instances))
                 throw std::runtime_error("USD stage contains no supported UsdGeomMesh instances");
             return data;
         }
@@ -1144,13 +1185,16 @@ namespace openusd
                                 const MeshReceiver &mesh_receiver,
                                 const InstanceReceiver &instance_receiver,
                                 const AssemblyReceiver &assembly_receiver,
-                                const AssemblyInstanceReceiver &assembly_instance_receiver)
+                                const AssemblyInstanceReceiver &assembly_instance_receiver,
+                                const BoundsReceiver &bounds_receiver,
+                                const Region *exclude)
     {
         if (!mesh_receiver || !instance_receiver || !assembly_receiver ||
             !assembly_instance_receiver)
             throw std::runtime_error("USD regional receivers must all be provided");
         (void)detail::import_stage(_impl->stage, &mesh_receiver, &instance_receiver,
-            &assembly_receiver, &assembly_instance_receiver, &region);
+            &assembly_receiver, &assembly_instance_receiver, &region,
+            &bounds_receiver, exclude);
     }
 
     scene::Data load_scene(const char *path)
