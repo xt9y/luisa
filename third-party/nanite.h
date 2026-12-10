@@ -14749,7 +14749,7 @@ static void sort_chunk_assembly_instances_spatially(Scene &scene)
 // The LuisaCompute ABI accepts logical invocation dimensions; the backend
 // derives native workgroup counts. Keep production and validation on the
 // same helpers to prevent a workgroup/thread-count regression.
-static void set_indirect_linear64(lcompute::IndirectDispatchBufferVar args,
+static void set_indirect_linear64(const lcompute::IndirectDispatchBufferVar &args,
                                  lcompute::UInt count, bool padded = false)
 {
     using namespace lcompute;
@@ -14761,7 +14761,7 @@ static void set_indirect_linear64(lcompute::IndirectDispatchBufferVar args,
 }
 
 static void set_indirect_candidate_blocks64(
-    lcompute::IndirectDispatchBufferVar args, lcompute::UInt blocks)
+    const lcompute::IndirectDispatchBufferVar &args, lcompute::UInt blocks)
 {
     using namespace lcompute;
     UInt columns = min(max(blocks, 1u), 65535u);
