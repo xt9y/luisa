@@ -35,6 +35,8 @@ namespace model
     private:
         std::string _path;
         NaniteScene _nanite{nullptr, nanite_scene_destroy};
+        std::shared_ptr<openusd::RegionalReader> _reader;
+        openusd::Region _region{};
 
         void _build_nanite()
         {
@@ -58,8 +60,7 @@ namespace model
             std::vector<uint32_t> meshIds;
             std::vector<uint32_t> assemblyIds;
             uint64_t streamed_instances = 0u;
-            openusd::stream_scene_hierarchical(_path.c_str(),
-                [&](uint32_t source_id, scene::Mesh &&source,
+            auto receive_mesh = [&](uint32_t source_id, scene::Mesh &&source,
                     const scene::Material &material) {
                 if (source_id != meshIds.size())
                     throw std::runtime_error(
@@ -79,7 +80,8 @@ namespace model
                 uint32_t id = nanite_add_mesh(built.get(), &mesh);
                 check(id != NANITE_INVALID_ID);
                 meshIds.push_back(id);
-            }, [&](uint32_t source_mesh_id,
+            };
+            auto receive_instance = [&](uint32_t source_mesh_id,
                    const std::array<float, 12> &m) {
                 if (source_mesh_id >= meshIds.size())
                     throw std::runtime_error(
@@ -93,7 +95,8 @@ namespace model
                     built.get(), meshIds[source_mesh_id], transform,
                     spatial_chunk_size));
                 ++streamed_instances;
-            }, [&](uint32_t assembly_id,
+            };
+            auto receive_assembly = [&](uint32_t assembly_id,
                    std::vector<openusd::AssemblyPart> &&source_parts) {
                 if (assembly_id != assemblyIds.size())
                     throw std::runtime_error(
@@ -112,7 +115,8 @@ namespace model
                     built.get(), parts.data(), parts.size());
                 check(id != NANITE_INVALID_ID);
                 assemblyIds.push_back(id);
-            }, [&](uint32_t source_assembly_id,
+            };
+            auto receive_assembly_instance = [&](uint32_t source_assembly_id,
                    const std::array<float, 12> &m) {
                 if (source_assembly_id >= assemblyIds.size())
                     throw std::runtime_error(
@@ -126,7 +130,13 @@ namespace model
                     built.get(), assemblyIds[source_assembly_id],
                     transform, spatial_chunk_size));
                 ++streamed_instances;
-            });
+            };
+            if (_reader)
+                _reader->stream(_region, receive_mesh, receive_instance,
+                    receive_assembly, receive_assembly_instance);
+            else
+                openusd::stream_scene_hierarchical(_path.c_str(), receive_mesh,
+                    receive_instance, receive_assembly, receive_assembly_instance);
             if (meshIds.empty() || streamed_instances == 0u)
                 throw std::runtime_error(
                     "USD scene contains no supported mesh instances");
@@ -136,6 +146,12 @@ namespace model
 
     public:
         explicit Scene(std::string path) : _path(std::move(path)) {}
+        Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region)
+            : _reader(std::move(reader)), _region(region) {}
+        void prepare() {
+            _build_nanite();
+            check(nanite_prepare_scene(_nanite.get()));
+        }
         Scene(Scene &&) noexcept = default;
         Scene &operator=(Scene &&) noexcept = default;
         Scene(const Scene &) = delete;
