@@ -189,6 +189,10 @@ uint32_t nanite_add_mesh(nanite_scene *scene, const nanite_mesh *mesh);
  * compressed pages are copied, not rebuilt; material IDs are scene-local. */
 uint32_t nanite_copy_mesh(nanite_scene *destination, const nanite_scene *source,
                          uint32_t mesh_id, const nanite_mesh *metadata);
+/* Copy an immutable assembly and its proxy using destination-local mesh IDs. */
+uint32_t nanite_copy_assembly(nanite_scene *destination, const nanite_scene *source,
+                              uint32_t assembly_id, const uint32_t *mesh_remap,
+                              size_t mesh_remap_count);
 /* Legacy flattened insertion. Shared chunk instances use the API below. */
 int nanite_add_instance(nanite_scene *scene, uint32_t mesh_id, const float transform[16]);
 uint32_t nanite_add_chunk(nanite_scene *scene);
@@ -14453,7 +14457,8 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         auto &chunk = scene.chunks[chunk_id];
         const size_t placement_count =
             chunk.instances.size() + chunk.assemblies.size();
-        if (placement_count < minimum_placements || !chunk.has_bounds)
+        if (chunk.aggregate_assembly != INVALID ||
+            placement_count < minimum_placements || !chunk.has_bounds)
             continue;
 
         size_t part_count = chunk.instances.size();
@@ -17853,6 +17858,41 @@ uint32_t nanite_copy_mesh(nanite_scene *destination, const nanite_scene *source,
     });
 }
 
+uint32_t nanite_copy_assembly(nanite_scene *destination, const nanite_scene *source,
+                              uint32_t assembly_id, const uint32_t *mesh_remap,
+                              size_t mesh_remap_count)
+{
+    using namespace nanite_detail;
+    return checked<uint32_t>(INVALID, [&] {
+        require(destination && source && destination != source && mesh_remap &&
+            !destination->sealed && !destination->failed && source->prepared &&
+            !source->failed && assembly_id < source->data->assemblies.size(),
+            "Invalid compiled assembly reuse");
+        try {
+            auto &dst = *destination->data;
+            Assembly assembly = source->data->assemblies[assembly_id];
+            auto remap = [&](auto &parts) {
+                for (auto &part : parts) {
+                    require(part.mesh < mesh_remap_count &&
+                        mesh_remap[part.mesh] < dst.assets.size(),
+                        "Compiled assembly mesh mapping is invalid");
+                    part.mesh = mesh_remap[part.mesh];
+                    part.gpu_index = narrow(dst.shared_assembly_part_count++);
+                    dst.shared_mesh_usage[part.mesh] = 1u;
+                }
+            };
+            remap(assembly.parts);
+            remap(assembly.proxy_parts);
+            const uint id = narrow(dst.assemblies.size());
+            dst.assemblies.push_back(std::move(assembly));
+            return id;
+        } catch (...) {
+            destination->failed = true;
+            throw;
+        }
+    });
+}
+
 uint32_t nanite_add_assembly(
     nanite_scene *scene, const nanite_assembly_part *parts,
     size_t part_count)
@@ -18167,7 +18207,8 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
         auto r = std::make_unique<nanite_renderer>(scene->data,
             *static_cast<lcompute::Device *>(device),
             *static_cast<lcompute::Stream *>(stream), c, shared);
-        scene->data->spatial_chunks.clear();
+        // Retain cell identities so a following resident window can reuse
+        // unchanged chunk aggregates without regenerating them.
         scene->sealed = true;
         return r.release();
     });
