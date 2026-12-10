@@ -11923,8 +11923,9 @@ struct AssemblyCandidateCache {
                     it->second.last_used < victim->second.last_used)
                     victim = it;
             }
-            require(victim != entries.end(),
-                    "Visible assembly chunks exceed the bounded GPU transform cache");
+            // Total free space can be sufficient while live ranges split
+            // it into pieces. Let the caller repack before issuing uploads.
+            if (victim == entries.end()) return INVALID;
             const uint offset = victim->second.record_offset;
             const uint released_count = victim->second.record_count;
             entries.erase(victim);
@@ -11941,10 +11942,41 @@ struct AssemblyCandidateCache {
             return {it->second.record_offset, false};
         }
         const uint offset = allocate(count);
+        if (offset == INVALID) return {INVALID, false};
         entries.emplace(chunk, Entry{offset, count, frame});
         return {offset, true};
     }
+
+    void reset_layout() {
+        entries.clear();
+        free_ranges.clear();
+        if (capacity) free_ranges.push_back({0u, capacity});
+    }
 };
+
+// Regression: a live middle range prevents a seven-record allocation even
+// though exactly seven records are free. Repacking the whole visible set
+// must succeed without growing the buffer or dropping any candidates.
+static void validate_candidate_cache()
+{
+    AssemblyCandidateCache cache(10u);
+    cache.begin_frame();
+    require(cache.reserve(1u, 3u).first == 0u, "Cache fixture A");
+    require(cache.reserve(2u, 3u).first == 3u, "Cache fixture B");
+    require(cache.reserve(3u, 4u).first == 6u, "Cache fixture C");
+    cache.begin_frame();
+    cache.touch(2u, 3u);
+    require(cache.reserve(4u, 7u).first == INVALID,
+            "Expected fragmented candidate cache");
+    cache.reset_layout();
+    require(cache.reserve(2u, 3u).first == 0u, "Cache repack B");
+    require(cache.reserve(4u, 7u).first == 3u, "Cache repack D");
+    cache.begin_frame();
+    cache.touch(2u, 3u);
+    cache.touch(4u, 7u);
+    require(!cache.reserve(2u, 3u).second &&
+            !cache.reserve(4u, 7u).second, "Cache should reuse packed ranges");
+}
 
 static void transform_box(
     float3 center, float3 extent, const std::array<float, 12> &m,
@@ -14852,8 +14884,10 @@ static auto setup(
     const bool disable_cones = env_enabled("NANITE_DISABLE_CONE_CULLING");
     const bool disable_assembly_proxies = env_enabled("NANITE_DISABLE_ASSEMBLY_PROXIES");
     const bool strict_lod = env_enabled("NANITE_STRICT_LOD");
-    if (env_enabled("NANITE_VALIDATE_INDIRECT"))
+    if (env_enabled("NANITE_VALIDATE_INDIRECT")) {
+        validate_candidate_cache();
         validate_indirect_dispatch_contract(gpu, stream);
+    }
 
     uint nc = narrow(scene.clusters.size());
     uint ng = narrow(scene.groups.size());
@@ -17052,27 +17086,46 @@ static auto setup(
                         candidate_count);
                 }
             }
-            for (const auto &visible_chunk : visible_chunks) {
+            // Plan the entire frame before building GPU block references.
+            // If fragmentation prevents a contiguous allocation, rebuild a
+            // compact layout from the immutable CPU scene in this same frame.
+            // The total visible count was already checked against capacity.
+            std::vector<uint> candidate_offsets(visible_chunks.size(), INVALID);
+            auto reserve_candidate_layout = [&]() {
+                frame_candidate_uploads.clear();
+                for (size_t i = 0u; i < visible_chunks.size(); ++i) {
+                    const auto &v = visible_chunks[i];
+                    const auto &chunk = scene.chunks[v.id];
+                    const uint count = v.aggregate ? 1u : narrow(chunk.assemblies.size());
+                    if (!count) continue;
+                    const uint64_t key = (uint64_t(v.id) << 1u) | uint64_t(v.aggregate);
+                    const auto [offset, upload] = assembly_candidate_cache.reserve(key, count);
+                    if (offset == INVALID) return false;
+                    candidate_offsets[i] = offset;
+                    if (upload)
+                        frame_candidate_uploads.push_back({
+                            offset, count, v.aggregate ? &chunk.aggregate_instance
+                                                       : chunk.assemblies.data()});
+                }
+                return true;
+            };
+            if (!reserve_candidate_layout()) {
+                assembly_candidate_cache.reset_layout();
+                require(reserve_candidate_layout(),
+                        "Candidate cache repack failed despite a bounded visible set");
+            }
+            for (size_t chunk_index = 0u; chunk_index < visible_chunks.size(); ++chunk_index) {
+                const auto &visible_chunk = visible_chunks[chunk_index];
                 const uint chunk_id = visible_chunk.id;
                 const auto &chunk = scene.chunks[chunk_id];
                 ++visible_chunk_count;
                 const uint candidate_count = visible_chunk.aggregate
                     ? 1u : narrow(chunk.assemblies.size());
                 if (candidate_count) {
-                    const uint64_t cache_key =
-                        (uint64_t(chunk_id) << 1u) |
-                        uint64_t(visible_chunk.aggregate);
-                    const AssemblyInstance *candidate_source =
-                        visible_chunk.aggregate
-                            ? &chunk.aggregate_instance
-                            : chunk.assemblies.data();
-                    const auto [cache_offset, upload_needed] =
-                        assembly_candidate_cache.reserve(
-                            cache_key, candidate_count);
-                    if (upload_needed)
-                        frame_candidate_uploads.push_back({
-                            cache_offset, candidate_count,
-                            candidate_source});
+                    const uint cache_offset = candidate_offsets[chunk_index];
+                    require(cache_offset != INVALID &&
+                            candidate_count <= shared_assembly_candidate_capacity - cache_offset,
+                            "Invalid candidate cache layout");
                     for (uint first = 0u; first < candidate_count;
                          first += SHARED_CANDIDATE_BLOCK_SIZE) {
                         const uint block_index =
