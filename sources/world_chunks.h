@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <limits>
+#include <vector>
 
 namespace world_chunks {
     struct Cell {
@@ -45,6 +47,72 @@ namespace world_chunks {
         return axis(a.cell.x, b.cell.x, a.radius, b.radius) *
                axis(a.cell.z, b.cell.z, a.radius, b.radius);
     }
+    // A compact CPU index contains only point IDs and horizontal cell keys.
+    // Large or unknown bounds remain in a conservative side list. No
+    // triangles or expanded transforms are stored here.
+    struct PointBound {
+        double x{}, z{}, reach{};
+    };
+    class PointIndex {
+        struct Entry {
+            int32_t x{}, z{};
+            uint32_t id{};
+        };
+        static constexpr double bin_size = 16.;
+        static constexpr double large_reach = 64.;
+        std::vector<Entry> _entries;
+        std::vector<uint32_t> _large;
+        double _max_reach{};
+        static bool coordinate(double v, int32_t &out) {
+            const double n = std::floor(v / bin_size);
+            if (!std::isfinite(n) || n < double(std::numeric_limits<int32_t>::min()) ||
+                n > double(std::numeric_limits<int32_t>::max())) return false;
+            out = static_cast<int32_t>(n);
+            return true;
+        }
+        static bool less(const Entry &a, const Entry &b) {
+            return a.x < b.x || (a.x == b.x && a.z < b.z);
+        }
+    public:
+        template<class F>
+        explicit PointIndex(uint32_t count, F bound) {
+            _entries.reserve(count);
+            for (uint32_t id = 0; id < count; ++id) {
+                const auto p = bound(id);
+                int32_t x{}, z{};
+                if (!std::isfinite(p.reach) || p.reach < 0. || p.reach > large_reach ||
+                    !coordinate(p.x, x) || !coordinate(p.z, z)) {
+                    _large.push_back(id);
+                    continue;
+                }
+                _max_reach = std::max(_max_reach, p.reach);
+                _entries.push_back({x, z, id});
+            }
+            std::sort(_entries.begin(), _entries.end(), less);
+        }
+        template<class F>
+        void query(double x, double z, double radius, F emit) const {
+            int32_t minx{}, maxx{}, minz{}, maxz{};
+            const double reach = radius + _max_reach;
+            if (!coordinate(x - reach, minx) || !coordinate(x + reach, maxx) ||
+                !coordinate(z - reach, minz) || !coordinate(z + reach, maxz)) {
+                for (const auto &entry : _entries) emit(entry.id);
+            } else if (int64_t(maxx) - minx < 4096) {
+                for (int64_t cx = minx; cx <= maxx; ++cx) {
+                    auto it = std::lower_bound(_entries.begin(), _entries.end(),
+                        Entry{int32_t(cx), minz, 0u}, less);
+                    for (; it != _entries.end() && it->x == cx && it->z <= maxz; ++it)
+                        emit(it->id);
+                }
+            } else {
+                auto it = std::lower_bound(_entries.begin(), _entries.end(),
+                    Entry{minx, std::numeric_limits<int32_t>::min(), 0u}, less);
+                for (; it != _entries.end() && it->x <= maxx; ++it)
+                    if (it->z >= minz && it->z <= maxz) emit(it->id);
+            }
+            for (auto id : _large) emit(id);
+        }
+    };
     inline void validate() {
         auto check = [](bool b) {
             if (!b) throw std::runtime_error("World chunk grid validation failed");
@@ -61,5 +129,14 @@ namespace world_chunks {
         check(overlap(a, a) == a.count());
         check(center({-1, 0}, 8.)[0] == -4.);
         check(half_width(a, 8.) == 20.);
+        const std::array<PointBound, 6> points{{
+            {0., 0., 0.}, {-17., 0., 2.}, {17., 0., 2.},
+            {100., 100., 1.}, {1000., 1000., 100.},
+            {-1000., -1000., std::numeric_limits<double>::infinity()}}};
+        PointIndex index(uint32_t(points.size()), [&](uint32_t id) { return points[id]; });
+        std::vector<uint32_t> ids;
+        index.query(0., 0., 16., [&](uint32_t id) { ids.push_back(id); });
+        std::sort(ids.begin(), ids.end());
+        check(ids == std::vector<uint32_t>({0, 1, 2, 4, 5}));
     }
 }
