@@ -5,6 +5,7 @@
 #endif
 
 #include "sources/scene.h"
+#include "sources/world_chunks.h"
 
 #include <algorithm>
 #include <array>
@@ -768,6 +769,19 @@ namespace openusd
                    (!exclude || !intersects(*exclude, b));
         }
 
+        // Immutable stage metadata and compact instance-location index.
+        // Build the point index on the first boundary/expansion request,
+        // not during the initial one-cell startup.
+        struct StageIndex {
+            bool traversed{};
+            std::vector<UsdPrim> meshes;
+            std::vector<UsdGeomPointInstancer> instancers;
+            std::unordered_set<std::string> validated;
+            std::unordered_map<std::string, std::unique_ptr<world_chunks::PointIndex>> points;
+            size_t indexed_points{};
+            static constexpr size_t point_budget = 4u * 1024u * 1024u;
+        };
+
         static scene::Data import_stage(
             const UsdStageRefPtr &stage,
             const MeshReceiver *mesh_receiver = nullptr,
@@ -776,7 +790,8 @@ namespace openusd
             const AssemblyInstanceReceiver *assembly_instance_receiver = nullptr,
             const Region *region = nullptr,
             const BoundsReceiver *bounds_receiver = nullptr,
-            const Region *exclude = nullptr)
+            const Region *exclude = nullptr,
+            StageIndex *stage_index = nullptr)
         {
             if ((mesh_receiver == nullptr) != (instance_receiver == nullptr))
                 throw std::runtime_error("USD streaming requires both scene receivers");
@@ -801,36 +816,35 @@ namespace openusd
                 {UsdGeomTokens->default_, UsdGeomTokens->render,
                  UsdGeomTokens->proxy, UsdGeomTokens->guide}, true, true);
 
-            std::vector<UsdGeomPointInstancer> pointInstancers;
-            std::unordered_set<std::string> pointPrototypeRoots;
-            for (const UsdPrim &prim : UsdPrimRange(
-                     stage->GetPseudoRoot(), UsdTraverseInstanceProxies()))
-            {
-                UsdGeomPointInstancer instancer(prim);
-                if (!instancer) continue;
-                pointInstancers.emplace_back(instancer);
-                SdfPathVector prototypes;
-                instancer.GetPrototypesRel().GetTargets(&prototypes);
-                for (const auto &path : prototypes)
-                    pointPrototypeRoots.insert(path.GetString());
+            StageIndex local_index;
+            auto &index = stage_index ? *stage_index : local_index;
+            if (!index.traversed) {
+                std::unordered_set<std::string> pointPrototypeRoots;
+                for (const UsdPrim &prim : UsdPrimRange(
+                         stage->GetPseudoRoot(), UsdTraverseInstanceProxies())) {
+                    UsdGeomPointInstancer instancer(prim);
+                    if (!instancer) continue;
+                    index.instancers.emplace_back(instancer);
+                    SdfPathVector prototypes;
+                    instancer.GetPrototypesRel().GetTargets(&prototypes);
+                    for (const auto &path : prototypes)
+                        pointPrototypeRoots.insert(path.GetString());
+                }
+                for (const UsdPrim &prim : UsdPrimRange(
+                         stage->GetPseudoRoot(), UsdTraverseInstanceProxies())) {
+                    if (!UsdGeomMesh(prim)) continue;
+                    bool isPointPrototype = false;
+                    for (const auto &root : pointPrototypeRoots)
+                        if (prim.GetPath().HasPrefix(SdfPath(root))) {
+                            isPointPrototype = true;
+                            break;
+                        }
+                    if (!isPointPrototype) index.meshes.push_back(prim);
+                }
+                index.traversed = true;
             }
 
-            for (const UsdPrim &prim : UsdPrimRange(
-                     stage->GetPseudoRoot(), UsdTraverseInstanceProxies()))
-            {
-                UsdGeomMesh mesh(prim);
-                if (!mesh) continue;
-                bool isPointPrototype = false;
-                for (const auto &root : pointPrototypeRoots)
-                {
-                    if (prim.GetPath().HasPrefix(SdfPath(root)))
-                    {
-                        isPointPrototype = true;
-                        break;
-                    }
-                }
-                if (isPointPrototype) continue;
-
+            for (const UsdPrim &prim : index.meshes) {
                 UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
                 UsdGeomMesh sourceMesh(sourcePrim);
                 if (!sourceMesh)
@@ -850,8 +864,9 @@ namespace openusd
                     instance_receiver, emitted_instances);
             }
 
-            for (const auto &instancer : pointInstancers)
+            for (const auto &instancer : index.instancers)
             {
+                const auto instancer_key = instancer.GetPath().GetString();
                 VtIntArray protoIndices;
                 if (!instancer.GetProtoIndicesAttr().Get(
                         &protoIndices, UsdTimeCode::Default()))
@@ -863,12 +878,14 @@ namespace openusd
                                              instancer.GetPath().GetString());
                 SdfPathVector prototypePaths;
                 instancer.GetPrototypesRel().GetTargets(&prototypePaths);
-                for (int prototypeIndex : protoIndices) {
-                    if (prototypeIndex < 0 ||
-                        static_cast<size_t>(prototypeIndex) >= prototypePaths.size())
-                        throw std::runtime_error(
-                            "USD PointInstancer protoIndex is out of range: " +
-                            instancer.GetPath().GetString());
+                if (!index.validated.count(instancer_key)) {
+                    for (int prototypeIndex : protoIndices) {
+                        if (prototypeIndex < 0 ||
+                            static_cast<size_t>(prototypeIndex) >= prototypePaths.size())
+                            throw std::runtime_error(
+                                "USD PointInstancer protoIndex is out of range: " + instancer_key);
+                    }
+                    index.validated.insert(instancer_key);
                 }
                 std::vector<std::vector<std::pair<std::vector<uint32_t>, GfMatrix4d>>> prototypes(prototypePaths.size());
                 std::vector<uint8_t> prototypeReady(prototypePaths.size(), 0u);
@@ -980,24 +997,45 @@ namespace openusd
                     accelerations.empty() && positions.size() == protoIndices.size() &&
                     (scales.empty() || scales.size() == positions.size()) &&
                     !std::getenv("NANITE_REGION_EXACT_SCAN");
-                auto may_intersect = [&](size_t i) {
-                    if (!broadPhase) return true;
-                    const auto center = instancerToWorld.Transform(GfVec3d(positions[i]));
+                auto point_bound = [&](size_t i) {
+                    const auto center = instancerToWorld.Transform(GfVec3d(std::as_const(positions)[i]));
                     double scale = 1.0;
                     if (!scales.empty())
-                        scale = std::max({std::abs(double(scales[i][0])),
-                            std::abs(double(scales[i][1])), std::abs(double(scales[i][2]))});
-                    const double reach = prototypeRadii[protoIndices[i]] * scale * worldNorm;
-                    const double dx = center[0] - region->center[0];
-                    const double dz = center[2] - region->center[2];
-                    if (!std::isfinite(reach) || !std::isfinite(dx) || !std::isfinite(dz))
-                        return true;
-                    const double radius = region->square
-                        ? double(region->radius) * 1.4142135623730951
-                        : double(region->radius);
-                    const double limit = radius + reach * 1.001 + 1.e-4;
-                    return dx * dx + dz * dz <= limit * limit;
+                        scale = std::max({std::abs(double(std::as_const(scales)[i][0])),
+                            std::abs(double(std::as_const(scales)[i][1])), std::abs(double(std::as_const(scales)[i][2]))});
+                    const double reach = prototypeRadii[std::as_const(protoIndices)[i]] * scale * worldNorm;
+                    return world_chunks::PointBound{center[0], center[2], reach * 1.001 + 1.e-4};
                 };
+                auto may_intersect = [&](size_t i) {
+                    if (!broadPhase) return true;
+                    const auto p = point_bound(i);
+                    if (!std::isfinite(p.reach) || !std::isfinite(p.x) || !std::isfinite(p.z))
+                        return true;
+                    const double dx = std::abs(p.x - region->center[0]);
+                    const double dz = std::abs(p.z - region->center[2]);
+                    const double limit = region->radius + p.reach;
+                    if (region->square ? (dx > limit || dz > limit)
+                        : (dx * dx + dz * dz > limit * limit)) return false;
+                    // If the entire conservative sphere lies in the old
+                    // square, this placement is already in the retained set.
+                    if (exclude && exclude->square &&
+                        std::abs(p.x - exclude->center[0]) + p.reach <= exclude->radius &&
+                        std::abs(p.z - exclude->center[2]) + p.reach <= exclude->radius)
+                        return false;
+                    return true;
+                };
+                const world_chunks::PointIndex *point_index = nullptr;
+                if (broadPhase && stage_index && exclude) {
+                    auto found = index.points.find(instancer_key);
+                    if (found != index.points.end()) point_index = found->second.get();
+                    else if (protoIndices.size() <= StageIndex::point_budget - index.indexed_points) {
+                        auto created = std::make_unique<world_chunks::PointIndex>(
+                            uint32_t(protoIndices.size()), point_bound);
+                        point_index = created.get();
+                        index.points.emplace(instancer_key, std::move(created));
+                        index.indexed_points += protoIndices.size();
+                    }
+                }
                 auto gather = [&](const auto &source, const std::vector<size_t> &indices) {
                     using Array = std::decay_t<decltype(source)>;
                     if (source.empty()) return Array{};
@@ -1035,18 +1073,10 @@ namespace openusd
                     return result;
                 };
 
-                for (size_t first = 0; first < protoIndices.size();
-                     first += transformBatchSize)
-                {
-                    const size_t count = std::min(
-                        transformBatchSize, protoIndices.size() - first);
-                    std::vector<size_t> candidates;
-                    candidates.reserve(count);
-                    for (size_t i = first; i < first + count; ++i) {
-                        if ((!mask.empty() && !mask[i]) || !may_intersect(i)) continue;
-                        candidates.push_back(i);
-                    }
-                    if (candidates.empty()) continue;
+                std::vector<size_t> candidates;
+                candidates.reserve(std::min(transformBatchSize, protoIndices.size()));
+                auto process_candidates = [&] {
+                    if (candidates.empty()) return;
                     VtArray<GfMatrix4d> instanceTransforms = orientationsAreFloat
                         ? compute_transform_batch(candidates, orientationsFloat)
                         : compute_transform_batch(candidates, orientationsHalf);
@@ -1091,7 +1121,18 @@ namespace openusd
                                     instance_receiver, emitted_instances);
                         }
                     }
-                }
+                    candidates.clear();
+                };
+                auto feed = [&](size_t i) {
+                    if ((!mask.empty() && !mask[i]) || !may_intersect(i)) return;
+                    candidates.push_back(i);
+                    if (candidates.size() == transformBatchSize) process_candidates();
+                };
+                if (point_index)
+                    point_index->query(region->center[0], region->center[2], region->radius, feed);
+                else
+                    for (size_t i = 0; i < protoIndices.size(); ++i) feed(i);
+                process_candidates();
                 if (FILE *stats = debug_usd_stats_file()) {
                     for (size_t i = 0; i < prototypes.size(); ++i) {
                         size_t assets = 0;
@@ -1158,6 +1199,7 @@ namespace openusd
 
     struct RegionalReader::Impl {
         UsdStageRefPtr stage;
+        detail::StageIndex index;
         explicit Impl(const char *path) : stage(open_scene_stage(path)) {}
     };
     RegionalReader::RegionalReader(const char *path)
@@ -1194,7 +1236,7 @@ namespace openusd
             throw std::runtime_error("USD regional receivers must all be provided");
         (void)detail::import_stage(_impl->stage, &mesh_receiver, &instance_receiver,
             &assembly_receiver, &assembly_instance_receiver, &region,
-            &bounds_receiver, exclude);
+            &bounds_receiver, exclude, &_impl->index);
     }
 
     scene::Data load_scene(const char *path)
