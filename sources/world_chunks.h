@@ -23,6 +23,10 @@ namespace world_chunks {
             const uint64_t side = 2ull * radius + 1ull;
             return side * side;
         }
+        bool contains(Cell other) const {
+            return std::abs(other.x - cell.x) <= int64_t(radius) &&
+                   std::abs(other.z - cell.z) <= int64_t(radius);
+        }
     };
     inline Cell cell_at(double x, double z, double size) {
         auto axis = [size](double value) -> int64_t {
