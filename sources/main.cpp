@@ -17,12 +17,12 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 #if NANITE_DEBUG_TIMING
 #include <chrono>
-#include <string>
 #endif
 
 #ifdef _WIN32
