@@ -1,6 +1,8 @@
 #include "sources/init.h"
 #include "sources/model.h"
 #include "sources/cam.h"
+#include "sources/world_chunks.h"
+#include <optional>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
@@ -73,52 +75,62 @@ namespace init
 
     Shader SHADERS[init::MAX_SHADER_COUNT];
     Nanite *NANITE;
+    using ChunkWindow = world_chunks::Window;
     struct PreparedRegion {
-        openusd::Region region;
+        ChunkWindow window;
+        std::array<float, 3> spawn;
         std::shared_ptr<openusd::RegionalReader> reader;
         std::shared_ptr<model::Scene> scene;
         double milliseconds{};
     };
-    float REGION_RADIUS = 0.f;
-    openusd::Region ACTIVE_REGION{};
-    std::array<float, 3> REQUEST_CENTER{};
+    bool CHUNK_MODE = true;
+    float CHUNK_SIZE = 8.f;
+    uint32_t CHUNK_RADIUS = 2u;
+    ChunkWindow ACTIVE_WINDOW{}, REQUEST_WINDOW{};
+    std::optional<ChunkWindow> FAILED_WINDOW;
     std::shared_ptr<openusd::RegionalReader> REGION_READER;
     std::shared_ptr<model::Scene> ACTIVE_SOURCE;
     std::future<PreparedRegion> REGION_JOB;
     std::string REGION_STATUS;
     bool EXPLICIT_SPAWN = false;
 
-    static void request_region(std::array<float, 3> center, float radius)
+    static openusd::Region region_for(ChunkWindow window, float size)
+    {
+        const auto center = world_chunks::center(window.cell, size);
+        return {{float(center[0]), 0.f, float(center[1])},
+            float(world_chunks::half_width(window, size)), true};
+    }
+
+    static void request_region(ChunkWindow window, std::array<float, 3> spawn = {})
     {
         if (REGION_JOB.valid()) return;
-        REQUEST_CENTER = center;
-        const openusd::Region region{center, radius};
-        const bool infer_spawn = !EXPLICIT_SPAWN && !ACTIVE_SOURCE && radius > 0.f;
-        REGION_STATUS = "Preparing nearby USD geometry";
+        REQUEST_WINDOW = window;
+        const bool infer_spawn = !EXPLICIT_SPAWN && !ACTIVE_SOURCE && CHUNK_MODE;
+        REGION_STATUS = "Loading entering chunks";
         const std::string path = MODEL_PATH;
+        const bool chunk_mode = CHUNK_MODE;
+        const float size = CHUNK_SIZE;
         REGION_JOB = std::async(std::launch::async,
-            [region, path, infer_spawn, reader = REGION_READER, previous = ACTIVE_SOURCE]() mutable {
+            [window, spawn, path, infer_spawn, chunk_mode, size,
+             reader = REGION_READER, previous = ACTIVE_SOURCE]() mutable {
                 const auto begin = std::chrono::steady_clock::now();
                 std::shared_ptr<model::Scene> scene;
-                if (region.radius > 0.f) {
+                if (chunk_mode) {
                     if (!reader)
                         reader = std::make_shared<openusd::RegionalReader>(path.c_str());
-                    scene = std::make_shared<model::Scene>(reader, region, previous);
+                    scene = std::make_shared<model::Scene>(reader,
+                        region_for(window, size), previous);
                 } else {
                     scene = std::make_shared<model::Scene>(path);
                 }
-                auto actual = region;
-                try {
-                    scene->prepare();
-                } catch (const std::exception &error) {
-                    if (!infer_spawn || std::string(error.what()) !=
-                        "USD stage contains no supported UsdGeomMesh instances")
-                        throw;
-                    actual.center = reader->suggest_start();
-                    scene = std::make_shared<model::Scene>(reader, actual);
+                scene->prepare();
+                if (infer_spawn && scene->empty()) {
+                    spawn = reader->suggest_start();
+                    window.cell = world_chunks::cell_at(spawn[0], spawn[2], size);
+                    scene = std::make_shared<model::Scene>(reader, region_for(window, size));
                     scene->prepare();
                 }
-                return PreparedRegion{actual, std::move(reader), std::move(scene),
+                return PreparedRegion{window, spawn, std::move(reader), std::move(scene),
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - begin).count()};
             });
@@ -251,13 +263,20 @@ namespace renderer
 
         ImGui::Begin("debug");
         ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
-        if (init::REGION_RADIUS > 0.f) {
-            ImGui::Text("Resident region: %.0f / %.0f m",
-                init::ACTIVE_REGION.radius, init::REGION_RADIUS);
+        if (init::CHUNK_MODE) {
+            const auto cell = world_chunks::cell_at(CAMERA->pos.x, CAMERA->pos.z, init::CHUNK_SIZE);
+            ImGui::Text("Player chunk: %lld, %lld", (long long)cell.x, (long long)cell.z);
+            ImGui::Text("Resident center: %lld, %lld",
+                (long long)init::ACTIVE_WINDOW.cell.x, (long long)init::ACTIVE_WINDOW.cell.z);
+            ImGui::Text("Resident cells: %llu / %llu",
+                (unsigned long long)init::ACTIVE_WINDOW.count(),
+                (unsigned long long)world_chunks::Window{cell, init::CHUNK_RADIUS}.count());
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
+            if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
+                init::FAILED_WINDOW.reset();
         }
         const float actual_radius = nanite_get_effective_streaming_radius(init::NANITE->renderer);
-        if (actual_radius != init::NANITE->config.streaming_radius)
+        if (init::NANITE->renderer && actual_radius != init::NANITE->config.streaming_radius)
             ImGui::Text("Capacity-limited render radius: %.1f m", actual_radius);
         if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
         {
@@ -275,13 +294,31 @@ namespace init
     static bool renderer(bool benchmark)
     {
         init::NANITE = new Nanite();
-        REGION_RADIUS = benchmark ? 0.f : 32.f;
+        CHUNK_MODE = !benchmark;
+        world_chunks::validate();
+        if (const char *value = std::getenv("NANITE_CHUNK_SIZE"); value && *value) {
+            char *end = nullptr;
+            CHUNK_SIZE = std::strtof(value, &end);
+            if (end == value || *end != '\0' || !std::isfinite(CHUNK_SIZE) ||
+                CHUNK_SIZE < 1.f || CHUNK_SIZE > 1024.f)
+                throw std::runtime_error("NANITE_CHUNK_SIZE must be 1..1024 meters");
+        }
         if (const char *value = std::getenv("NANITE_REGION_RADIUS"); value && *value) {
             char *end = nullptr;
-            REGION_RADIUS = std::strtof(value, &end);
-            if (end == value || *end != '\0' ||
-                !std::isfinite(REGION_RADIUS) || REGION_RADIUS < 0.f)
-                throw std::runtime_error("Invalid NANITE_REGION_RADIUS");
+            const float radius = std::strtof(value, &end);
+            if (end == value || *end != '\0' || !std::isfinite(radius) ||
+                radius < 0.f || radius / CHUNK_SIZE > 16.f)
+                throw std::runtime_error("Invalid legacy NANITE_REGION_RADIUS");
+            CHUNK_MODE = radius > 0.f;
+            CHUNK_RADIUS = uint32_t(std::floor(radius / CHUNK_SIZE));
+        }
+        if (const char *value = std::getenv("NANITE_CHUNK_RADIUS"); value && *value) {
+            char *end = nullptr;
+            const auto radius = std::strtoul(value, &end, 10);
+            if (end == value || *end != '\0' || radius > 16u)
+                throw std::runtime_error("NANITE_CHUNK_RADIUS must be 0..16 chunks");
+            CHUNK_RADIUS = uint32_t(radius);
+            CHUNK_MODE = true;
         }
         std::array<float, 3> spawn{};
         if (const char *value = std::getenv("NANITE_START_POSITION"); value && *value) {
@@ -300,7 +337,7 @@ namespace init
         init::NANITE->config = nanite_default_config();
         // Full-world mode retains the old safe default; the regional
         // importer already bounds geometry and needs no spherical cutoff.
-        init::NANITE->config.streaming_radius = REGION_RADIUS > 0.f ? 0.f : 100.f;
+        init::NANITE->config.streaming_radius = CHUNK_MODE ? 0.f : 100.f;
         auto render_extent = [](const char *name, uint32_t fallback) {
             const char *value = std::getenv(name);
             if (!value || !*value) return fallback;
@@ -354,15 +391,9 @@ namespace init
         }
 #endif
         const auto start = std::chrono::steady_clock::now();
-        float boot_radius = std::min(REGION_RADIUS, 8.f);
-        if (const char *value = std::getenv("NANITE_BOOT_RADIUS"); value && *value) {
-            char *end = nullptr;
-            const float requested = std::strtof(value, &end);
-            if (end == value || *end != '\0' || !std::isfinite(requested) || requested <= 0.f)
-                throw std::runtime_error("Invalid NANITE_BOOT_RADIUS");
-            boot_radius = std::min(REGION_RADIUS, requested);
-        }
-        request_region(spawn, boot_radius);
+        // Load exactly the player cell first. The surrounding ring is
+        // requested after first presentation, not before.
+        request_region({world_chunks::cell_at(spawn[0], spawn[2], CHUNK_SIZE), 0u}, spawn);
         while (REGION_JOB.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
             if (WINDOW->should_close()) return false;
             WINDOW->prepare_frame();
@@ -377,21 +408,24 @@ namespace init
         auto prepared = REGION_JOB.get();
         REGION_READER = std::move(prepared.reader);
         ACTIVE_SOURCE = prepared.scene;
-        ACTIVE_REGION = prepared.region;
-        REQUEST_CENTER = ACTIVE_REGION.center;
-        spawn = ACTIVE_REGION.center;
-        model::check(nanite_get_scene_info(prepared.scene->get(), &renderer::SCENE_INFO));
+        ACTIVE_WINDOW = REQUEST_WINDOW = prepared.window;
+        spawn = prepared.spawn;
+        if (prepared.scene->empty()) {
+            for (int i = 0; i < 3; ++i) {
+                renderer::SCENE_INFO.bounds_min[i] = spawn[i] - 4.f;
+                renderer::SCENE_INFO.bounds_max[i] = spawn[i] + 4.f;
+            }
+        } else {
+            model::check(nanite_get_scene_info(prepared.scene->get(), &renderer::SCENE_INFO));
+        }
         init::NANITE->info = renderer::SCENE_INFO;
         std::fprintf(stderr, "[nanite] initial region CPU preparation %.1f ms\n", prepared.milliseconds);
         const auto gpu_begin = std::chrono::steady_clock::now();
-        init::NANITE->renderer = nanite_create(
-            prepared.scene->get(),
-            &init::GPU,
-            &init::STREAM,
-            &init::NANITE->config
-        );
-        
-        model::check(bool(init::NANITE->renderer));
+        if (!prepared.scene->empty()) {
+            init::NANITE->renderer = nanite_create(
+                prepared.scene->get(), &init::GPU, &init::STREAM, &init::NANITE->config);
+            model::check(bool(init::NANITE->renderer));
+        }
 #if NANITE_DEBUG_TIMING
         if (debug_lod_pixels > 0.f) {
             init::NANITE->config.lod_pixels = debug_lod_pixels;
@@ -407,12 +441,12 @@ namespace init
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - gpu_begin).count());
         renderer::CAMERA = new Camera(renderer::SCENE_INFO);
-        if (REGION_RADIUS > 0.f) {
-            // Keep the first view inside the requested horizontal region.
+        if (CHUNK_MODE) {
+            // Preserve the actual spawn; do not jump to the chunk center.
             auto &pos = renderer::CAMERA->pos;
             pos.x = spawn[0];
-            pos.z = spawn[2] + std::min(ACTIVE_REGION.radius * .2f, 4.f);
-            if (EXPLICIT_SPAWN)
+            pos.z = spawn[2];
+            if (EXPLICIT_SPAWN || prepared.scene->empty())
                 pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
         } else if (EXPLICIT_SPAWN) {
             renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
@@ -424,6 +458,11 @@ namespace init
 
 static Shader create_nanite_preview(nanite_renderer *target)
 {
+    if (!target)
+        return init::shader("Nanite", [](luisa::compute::ImageFloat image) {
+            using namespace luisa::compute;
+            image.write(dispatch_id().xy(), make_float4(.025f, .025f, .025f, 1.f));
+        });
         auto buffers = nanite_get_buffers(target);
         auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
         auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
@@ -514,60 +553,69 @@ static Shader create_nanite_preview(nanite_renderer *target)
 static void service_world_region()
 {
     using namespace init;
-    if (!(REGION_RADIUS > 0.f)) return;
+    if (!CHUNK_MODE) return;
     const auto pos = ::renderer::CAMERA->pos;
-    auto distance_squared = [&](const std::array<float, 3> &center) {
-        const float dx = pos.x - center[0], dz = pos.z - center[2];
-        return dx * dx + dz * dz;
-    };
+    const ChunkWindow desired{world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE), CHUNK_RADIUS};
+    // A failed window remains stable until a different cell is entered or
+    // the user explicitly retries. No repeated allocation failures per frame.
+    if (FAILED_WINDOW && *FAILED_WINDOW != desired) FAILED_WINDOW.reset();
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
         try {
             auto prepared = REGION_JOB.get();
             REGION_READER = prepared.reader;
-            // Do not install an obsolete region after a large camera jump.
-            if (distance_squared(prepared.region.center) >
-                    prepared.region.radius * prepared.region.radius * .81f) {
-                REGION_STATUS = "Refreshing region after camera movement";
-                REQUEST_CENTER = ACTIVE_REGION.center;
-                return;
+            // Publish only the latest requested cell. A worker can finish
+            // after the player moved through several boundaries.
+            if (prepared.window == desired && prepared.window != ACTIVE_WINDOW) {
+                nanite_scene_info info{};
+                std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
+                const auto begin = std::chrono::steady_clock::now();
+                if (!prepared.scene->empty()) {
+                    model::check(nanite_get_scene_info(prepared.scene->get(), &info));
+                    next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
+                    model::check(bool(next));
+                }
+                auto preview = create_nanite_preview(next.get());
+                STREAM << luisa::compute::synchronize();
+                SHADERS[2].unregister(WINDOW);
+                SHADERS[2] = std::move(preview);
+                auto old = NANITE->renderer;
+                NANITE->renderer = next.release();
+                nanite_destroy(old);
+                const auto shared_cells = world_chunks::overlap(ACTIVE_WINDOW, prepared.window);
+                std::fprintf(stderr,
+                    "[chunks] center=(%lld,%lld) keep=%llu enter=%llu leave=%llu "
+                    "placements retained=%zu added=%zu meshes reused=%zu proxies reused=%zu "
+                    "CPU=%.1f ms GPU=%.1f ms\n",
+                    (long long)prepared.window.cell.x, (long long)prepared.window.cell.z,
+                    (unsigned long long)shared_cells,
+                    (unsigned long long)(prepared.window.count() - shared_cells),
+                    (unsigned long long)(ACTIVE_WINDOW.count() - shared_cells),
+                    prepared.scene->retained(), prepared.scene->added(),
+                    prepared.scene->reused_meshes(), prepared.scene->reused_chunks(),
+                    prepared.milliseconds, std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - begin).count());
+                NANITE->info = info;
+                ::renderer::SCENE_INFO = info;
+                ACTIVE_WINDOW = prepared.window;
+                ACTIVE_SOURCE = std::move(prepared.scene);
+                REGION_STATUS = "Ready";
+            } else {
+                REGION_STATUS = "Superseded chunk request discarded";
             }
-            nanite_scene_info info{};
-            model::check(nanite_get_scene_info(prepared.scene->get(), &info));
-            const auto begin = std::chrono::steady_clock::now();
-            std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(
-                nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config),
-                nanite_destroy);
-            model::check(bool(next));
-            auto preview = create_nanite_preview(next.get());
-            STREAM << luisa::compute::synchronize();
-            SHADERS[2].unregister(WINDOW);
-            SHADERS[2] = std::move(preview);
-            auto old = NANITE->renderer;
-            NANITE->renderer = next.release();
-            nanite_destroy(old);
-            NANITE->info = info;
-            ::renderer::SCENE_INFO = info;
-            ACTIVE_REGION = prepared.region;
-            ACTIVE_SOURCE = std::move(prepared.scene);
-            REGION_STATUS = "Ready";
-            std::fprintf(stderr, "[nanite] region ready: CPU %.1f ms, GPU %.1f ms\n",
-                prepared.milliseconds, std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - begin).count());
         } catch (const std::exception &error) {
-            REGION_STATUS = std::string("Region failed: ") + error.what();
-            std::fprintf(stderr, "[nanite] %s\n", REGION_STATUS.c_str());
+            FAILED_WINDOW = REQUEST_WINDOW;
+            REGION_STATUS = std::string("Chunk load failed: ") + error.what();
+            std::fprintf(stderr, "[chunks] %s\n", REGION_STATUS.c_str());
         }
     }
-    const float trigger = REGION_RADIUS * .30f;
-    // Expand the boot region even while stationary, then prefetch before
-    // reaching the edge of the current region.
-    const bool grow = ACTIVE_REGION.radius < REGION_RADIUS && REGION_STATUS == "Ready";
-    if (!REGION_JOB.valid() &&
-        (grow || (distance_squared(ACTIVE_REGION.center) > trigger * trigger &&
-                  distance_squared(REQUEST_CENTER) > trigger * trigger * .25f))) {
-        request_region({pos.x, pos.y, pos.z}, REGION_RADIUS);
-    }
+    // This is the only normal load trigger: desired integer cell/window
+    // differs from the committed one. No camera-distance threshold.
+    if (!REGION_JOB.valid() && desired != ACTIVE_WINDOW &&
+        (!FAILED_WINDOW || *FAILED_WINDOW != desired))
+        request_region(desired, {pos.x, pos.y, pos.z});
+    else if (!REGION_JOB.valid() && desired == ACTIVE_WINDOW)
+        REGION_STATUS = "Ready";
 }
 
 int main(int, char **argv)
@@ -859,7 +907,8 @@ int main(int, char **argv)
                 nanite_set_lod_pixels(init::NANITE->renderer, pixels);
             }
 #endif
-            model::check(nanite_render(init::NANITE->renderer, &view));
+            if (init::NANITE->renderer)
+                model::check(nanite_render(init::NANITE->renderer, &view));
 #if NANITE_DEBUG_TIMING
             const auto nanite_done = init::debug_clock::now();
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/nanite");
@@ -884,7 +933,8 @@ int main(int, char **argv)
 
             if (++frame % 4u == 0u)
             {
-                model::check(nanite_service(init::NANITE->renderer));
+                if (init::NANITE->renderer)
+                    model::check(nanite_service(init::NANITE->renderer));
 #if NANITE_DEBUG_TIMING
                 init::timeline_mark("frame=" + std::to_string(frame) + "/page_service");
 #endif
@@ -893,7 +943,8 @@ int main(int, char **argv)
 #if NANITE_DEBUG_TIMING
             const auto frame_done = init::debug_clock::now();
             nanite_debug_timings timings{};
-            model::check(nanite_get_debug_timings(init::NANITE->renderer, &timings));
+            if (init::NANITE->renderer)
+                model::check(nanite_get_debug_timings(init::NANITE->renderer, &timings));
             init::TIMING_CSV
                 << frame << ','
                 << std::fixed << std::setprecision(3)
