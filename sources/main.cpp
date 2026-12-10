@@ -97,8 +97,8 @@ namespace init
     static openusd::Region region_for(ChunkWindow window, float size)
     {
         const auto center = world_chunks::center(window.cell, size);
-        return {{float(center[0]), 0.f, float(center[1])},
-            float(world_chunks::half_width(window, size)), true};
+        return {{center[0], 0., center[1]},
+            world_chunks::half_width(window, size), true};
     }
 
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {})
@@ -268,9 +268,11 @@ namespace renderer
             ImGui::Text("Player chunk: %lld, %lld", (long long)cell.x, (long long)cell.z);
             ImGui::Text("Resident center: %lld, %lld",
                 (long long)init::ACTIVE_WINDOW.cell.x, (long long)init::ACTIVE_WINDOW.cell.z);
-            ImGui::Text("Resident cells: %llu / %llu",
+            ImGui::Text("Window cells: %llu / %llu",
                 (unsigned long long)init::ACTIVE_WINDOW.count(),
                 (unsigned long long)world_chunks::Window{cell, init::CHUNK_RADIUS}.count());
+            if (init::ACTIVE_SOURCE)
+                ImGui::Text("Placements: %zu", init::ACTIVE_SOURCE->retained() + init::ACTIVE_SOURCE->added());
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
@@ -570,18 +572,32 @@ static void service_world_region()
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
-                if (!prepared.scene->empty()) {
-                    model::check(nanite_get_scene_info(prepared.scene->get(), &info));
-                    next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
-                    model::check(bool(next));
+                const bool unchanged = ACTIVE_SOURCE &&
+                    prepared.scene->added() == 0u &&
+                    prepared.scene->retained() == ACTIVE_SOURCE->retained() + ACTIVE_SOURCE->added();
+                if (unchanged) {
+                    // Walking across a window boundary can leave the actual
+                    // geometry set unchanged (empty cells or a large mesh).
+                    // In that case there is no GPU work or pipeline rebuild.
+                    info = NANITE->info;
+                } else {
+                    if (!prepared.scene->empty()) {
+                        model::check(nanite_get_scene_info(prepared.scene->get(), &info));
+                        next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
+                        model::check(bool(next));
+                        // Transactional handoff: the new scene must render
+                        // successfully before the old renderer is released.
+                        const auto view = ::renderer::CAMERA->view();
+                        model::check(nanite_render(next.get(), &view));
+                    }
+                    auto preview = create_nanite_preview(next.get());
+                    STREAM << luisa::compute::synchronize();
+                    SHADERS[2].unregister(WINDOW);
+                    SHADERS[2] = std::move(preview);
+                    auto old = NANITE->renderer;
+                    NANITE->renderer = next.release();
+                    nanite_destroy(old);
                 }
-                auto preview = create_nanite_preview(next.get());
-                STREAM << luisa::compute::synchronize();
-                SHADERS[2].unregister(WINDOW);
-                SHADERS[2] = std::move(preview);
-                auto old = NANITE->renderer;
-                NANITE->renderer = next.release();
-                nanite_destroy(old);
                 const auto shared_cells = world_chunks::overlap(ACTIVE_WINDOW, prepared.window);
                 std::fprintf(stderr,
                     "[chunks] center=(%lld,%lld) keep=%llu enter=%llu leave=%llu "
