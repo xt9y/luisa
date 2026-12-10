@@ -40,6 +40,22 @@ if(NOT nanite_vk_patch_already_applied EQUAL 0)
         COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
+# Separate from the existing indirect-draw patch so already-patched
+# submodule worktrees can apply this correction without reverting local changes.
+set(nanite_visibility_patch
+    "${root}/third-party/luisa-nanite-visibility-preserve.patch")
+execute_process(
+    COMMAND git apply --check --reverse "${nanite_visibility_patch}"
+    WORKING_DIRECTORY "${source}"
+    RESULT_VARIABLE nanite_visibility_patch_already_applied
+    OUTPUT_QUIET ERROR_QUIET)
+if(NOT nanite_visibility_patch_already_applied EQUAL 0)
+    execute_process(
+        COMMAND git apply "${nanite_visibility_patch}"
+        WORKING_DIRECTORY "${source}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
 set(options
     -DCMAKE_BUILD_TYPE=Release
     -DCMAKE_INSTALL_PREFIX=${sdk}
