@@ -58,6 +58,7 @@ namespace model
         std::map<AssemblyKey, uint32_t> _assembly_ids;
         std::vector<Placement> _placements;
         std::shared_ptr<const Scene> _previous;
+        std::function<void()> _checkpoint;
         size_t _retained{}, _added{}, _reused_meshes{}, _reused_chunks{};
 
         uint32_t material_id(const scene::Material &material)
@@ -73,6 +74,8 @@ namespace model
         void _build_nanite()
         {
             if (_nanite) return;
+            auto checkpoint = [&] { if (_checkpoint) _checkpoint(); };
+            checkpoint();
             float spatial_chunk_size = 2.f;
             if (const char *value = std::getenv("NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
                 char *end = nullptr;
@@ -99,6 +102,7 @@ namespace model
                     auto found = _compiled_meshes.find(record->second.key);
                     if (found != _compiled_meshes.end()) return mapped = found->second;
                 }
+                checkpoint();
                 const auto &asset = old->data->assets.at(id);
                 nanite_mesh meta{};
                 meta.double_sided = asset.double_sided ? 1u : 0u;
@@ -154,7 +158,9 @@ namespace model
             // predicate define the intersection. No transform-based dedup:
             // coincident authored instances are legitimate separate objects.
             if (incremental) {
+                size_t tested = 0u;
                 for (auto placement : _previous->_placements) {
+                    if ((++tested & 1023u) == 0u) checkpoint();
                     if (!openusd::intersects(_region, placement.bounds)) continue;
                     placement.id = placement.assembly
                         ? copy_assembly(placement.id) : copy_mesh(placement.id);
@@ -167,6 +173,7 @@ namespace model
             openusd::PlacementBounds current_bounds{};
             auto receive_mesh = [&](uint32_t source_id, scene::Mesh &&source,
                                     const scene::Material &material) {
+                checkpoint();
                 if (source_id != meshIds.size())
                     throw std::runtime_error("USD streamed mesh IDs are not sequential");
                 const MeshKey key{source.source_path, material.source_path};
@@ -233,7 +240,7 @@ namespace model
                 _reader->stream(_region, receive_mesh, receive_instance,
                     receive_assembly, receive_assembly_instance,
                     [&](const openusd::PlacementBounds &b) { current_bounds = b; },
-                    incremental ? &_previous->_region : nullptr);
+                    incremental ? &_previous->_region : nullptr, _checkpoint);
             } else {
                 openusd::stream_scene_hierarchical(_path.c_str(), receive_mesh,
                     receive_instance, receive_assembly, receive_assembly_instance);
@@ -246,6 +253,7 @@ namespace model
                 !std::getenv("NANITE_DISABLE_CHUNK_PROXIES")) {
                 auto &dst = *built->data;
                 for (const auto &[cell, index] : dst.spatial_chunks) {
+                    checkpoint();
                     const auto found = old->data->spatial_chunks.find(cell);
                     if (found == old->data->spatial_chunks.end()) continue;
                     const auto &prior = old->data->chunks[found->second];
@@ -281,6 +289,7 @@ namespace model
                     ++_reused_chunks;
                 }
             }
+            checkpoint();
             _nanite = std::move(built);
             _previous.reset();
             _path.clear();
@@ -289,11 +298,16 @@ namespace model
     public:
         explicit Scene(std::string path) : _path(std::move(path)) {}
         Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region,
-              std::shared_ptr<const Scene> previous = {})
-            : _reader(std::move(reader)), _region(region), _previous(std::move(previous)) {}
+              std::shared_ptr<const Scene> previous = {},
+              std::function<void()> checkpoint = {})
+            : _reader(std::move(reader)), _region(region), _previous(std::move(previous)),
+              _checkpoint(std::move(checkpoint)) {}
         void prepare() {
             _build_nanite();
+            if (_checkpoint) _checkpoint();
             check(nanite_prepare_scene(_nanite.get()));
+            if (_checkpoint) _checkpoint();
+            _checkpoint = {};
         }
         bool empty() const noexcept { return _retained + _added == 0; }
         size_t retained() const noexcept { return _retained; }
