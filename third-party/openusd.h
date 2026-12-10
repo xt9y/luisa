@@ -74,7 +74,8 @@ public:
                 const AssemblyReceiver &assembly_receiver,
                 const AssemblyInstanceReceiver &assembly_instance_receiver,
                 const BoundsReceiver &bounds_receiver = {},
-                const Region *exclude = nullptr);
+                const Region *exclude = nullptr,
+                const std::function<void()> &checkpoint = {});
 };
 void register_plugins(const char *executable);
 }
@@ -791,8 +792,13 @@ namespace openusd
             const Region *region = nullptr,
             const BoundsReceiver *bounds_receiver = nullptr,
             const Region *exclude = nullptr,
-            StageIndex *stage_index = nullptr)
+            StageIndex *stage_index = nullptr,
+            const std::function<void()> *checkpoint = nullptr)
         {
+            auto check_cancel = [&] {
+                if (checkpoint && *checkpoint) (*checkpoint)();
+            };
+            check_cancel();
             if ((mesh_receiver == nullptr) != (instance_receiver == nullptr))
                 throw std::runtime_error("USD streaming requires both scene receivers");
             if ((assembly_receiver == nullptr) !=
@@ -845,6 +851,7 @@ namespace openusd
             }
 
             for (const UsdPrim &prim : index.meshes) {
+                check_cancel();
                 UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
                 UsdGeomMesh sourceMesh(sourcePrim);
                 if (!sourceMesh)
@@ -866,6 +873,7 @@ namespace openusd
 
             for (const auto &instancer : index.instancers)
             {
+                check_cancel();
                 const auto instancer_key = instancer.GetPath().GetString();
                 VtIntArray protoIndices;
                 if (!instancer.GetProtoIndicesAttr().Get(
@@ -913,9 +921,11 @@ namespace openusd
                 }
                 auto ensure_prototype = [&](size_t prototypeIndex) {
                     if (prototypeReady[prototypeIndex]) return;
+                    check_cancel();
                     const UsdPrim &root = roots[prototypeIndex];
                     auto &prototype = prototypes[prototypeIndex];
                     for (const UsdPrim &prim : UsdPrimRange(root, UsdTraverseInstanceProxies())) {
+                        check_cancel();
                         UsdGeomMesh mesh(prim);
                         if (!mesh) continue;
                         UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
@@ -1046,7 +1056,7 @@ namespace openusd
                         result[j] = source[indices[j]];
                     return result;
                 };
-                constexpr size_t transformBatchSize = 131072u;
+                const size_t transformBatchSize = region ? 16384u : 131072u;
                 auto compute_transform_batch = [&](const std::vector<size_t> &indices,
                                                     const auto &sourceOrientations) {
                     VtIntArray batchIndices = gather(protoIndices, indices);
@@ -1076,6 +1086,7 @@ namespace openusd
                 std::vector<size_t> candidates;
                 candidates.reserve(std::min(transformBatchSize, protoIndices.size()));
                 auto process_candidates = [&] {
+                    check_cancel();
                     if (candidates.empty()) return;
                     VtArray<GfMatrix4d> instanceTransforms = orientationsAreFloat
                         ? compute_transform_batch(candidates, orientationsFloat)
@@ -1123,7 +1134,9 @@ namespace openusd
                     }
                     candidates.clear();
                 };
+                size_t tested = 0u;
                 auto feed = [&](size_t i) {
+                    if ((++tested & 1023u) == 0u) check_cancel();
                     if ((!mask.empty() && !mask[i]) || !may_intersect(i)) return;
                     candidates.push_back(i);
                     if (candidates.size() == transformBatchSize) process_candidates();
@@ -1151,6 +1164,7 @@ namespace openusd
                 }
             }
 
+            check_cancel();
             const bool has_meshes = streaming
                 ? !meshCache.empty() : !data.meshes.empty();
             const bool has_instances = streaming
@@ -1229,14 +1243,15 @@ namespace openusd
                                 const AssemblyReceiver &assembly_receiver,
                                 const AssemblyInstanceReceiver &assembly_instance_receiver,
                                 const BoundsReceiver &bounds_receiver,
-                                const Region *exclude)
+                                const Region *exclude,
+                                const std::function<void()> &checkpoint)
     {
         if (!mesh_receiver || !instance_receiver || !assembly_receiver ||
             !assembly_instance_receiver)
             throw std::runtime_error("USD regional receivers must all be provided");
         (void)detail::import_stage(_impl->stage, &mesh_receiver, &instance_receiver,
             &assembly_receiver, &assembly_instance_receiver, &region,
-            &bounds_receiver, exclude, &_impl->index);
+            &bounds_receiver, exclude, &_impl->index, &checkpoint);
     }
 
     scene::Data load_scene(const char *path)
