@@ -234,6 +234,16 @@ namespace init
             "NANITE_RENDER_WIDTH", init::NANITE->config.width);
         init::NANITE->config.height = render_extent(
             "NANITE_RENDER_HEIGHT", init::NANITE->config.height);
+        // Optional explicit radius, including in non-profiling builds.
+        // Zero (the default) retains all frustum-visible distant geometry.
+        if (const char *radius = std::getenv("NANITE_STREAMING_RADIUS");
+            radius && *radius) {
+            char *end = nullptr;
+            const float value = std::strtof(radius, &end);
+            if (end == radius || *end != '\0' || !std::isfinite(value) || value < 0.f)
+                throw std::runtime_error("Invalid NANITE_STREAMING_RADIUS");
+            init::NANITE->config.streaming_radius = value;
+        }
 #if NANITE_DEBUG_TIMING
         if (const char *capacity = std::getenv(
                 "NANITE_DEBUG_VISIBLE_CAPACITY")) {
