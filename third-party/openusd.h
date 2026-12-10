@@ -42,8 +42,8 @@ void stream_scene_hierarchical(
 // Horizontal world-space region; bounds are tested conservatively so
 // objects intersecting the boundary are retained in their entirety.
 struct Region {
-    std::array<float, 3> center{};
-    float radius{};
+    std::array<double, 3> center{};
+    double radius{};
     bool square{};
 };
 // Conservative horizontal world bounds of one complete placement. Invalid
