@@ -72,6 +72,7 @@ namespace model
                 mesh.index_count = source.indices.size();
                 mesh.indices = source.indices.empty() ? nullptr : source.indices.data();
                 mesh.material_id = source.material_id;
+                mesh.double_sided = source.double_sided ? 1u : 0u;
                 std::copy(material.base_color.begin(), material.base_color.end(),
                           mesh.base_color);
 
