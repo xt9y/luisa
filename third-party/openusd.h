@@ -534,6 +534,8 @@ namespace openusd
             TfToken orientation;
             mesh.GetOrientationAttr().Get(&orientation);
             const bool flipWinding = orientation == UsdGeomTokens->leftHanded;
+            bool doubleSided = false;
+            mesh.GetDoubleSidedAttr().Get(&doubleSided, UsdTimeCode::Default());
             std::unordered_map<uint32_t, MeshBuilder> builders;
             uint32_t faceCornerOffset = 0u;
             for (uint32_t face = 0; face < faceCounts.size(); ++face)
@@ -555,6 +557,7 @@ namespace openusd
                     }
                     auto &builder = builders[faceMaterials[face]];
                     builder.mesh.material_id = faceMaterials[face];
+                    builder.mesh.double_sided = doubleSided;
                     for (auto triangle : triangles)
                     {
                         if (flipWinding) std::swap(triangle[1], triangle[2]);
