@@ -384,6 +384,7 @@ namespace openusd
 
             scene::Material imported;
             imported.name = material.GetPrim().GetName().GetString();
+            imported.source_path = path;
             for (const UsdPrim &child : material.GetPrim().GetChildren())
             {
                 UsdShadeShader shader(child);
@@ -614,6 +615,7 @@ namespace openusd
             for (auto &[id, builder] : builders)
             {
                 if (builder.mesh.indices.empty()) continue;
+                builder.mesh.source_path = path;
                 meshIds.push_back(static_cast<uint32_t>(data.meshes.size()));
                 data.meshes.emplace_back(std::move(builder.mesh));
             }
