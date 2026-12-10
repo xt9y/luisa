@@ -15019,6 +15019,65 @@ static auto setup(
     const uint shared_root_work_capacity = shared
         ? MAX_SHARED_GROUP_QUEUE_ENTRIES : 1u;
     const auto shared_chunk_bounds_cpu = shared_cpu.chunk_bounds;
+    // Cull full-frustum views without scanning every chunk each frame.
+    struct ChunkCullNode {
+        float4 bounds;
+        uint begin, count, left, right;
+    };
+    std::vector<uint> chunk_cull_ids;
+    std::vector<ChunkCullNode> chunk_cull_nodes;
+    if (shared && !env_enabled("NANITE_CHUNK_LINEAR")) {
+        for (uint id = 0u; id < scene.chunks.size(); ++id)
+            if (scene.chunks[id].has_bounds) chunk_cull_ids.push_back(id);
+        auto build_chunk_node = [&](auto &self, uint begin, uint end) -> uint {
+            float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+            float hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+            for (uint i = begin; i < end; ++i) {
+                const auto &b = shared_chunk_bounds_cpu[chunk_cull_ids[i]];
+                const float center[3] = {b.x, b.y, b.z};
+                for (uint axis = 0u; axis < 3u; ++axis) {
+                    lo[axis] = std::min(lo[axis], center[axis] - b.w);
+                    hi[axis] = std::max(hi[axis], center[axis] + b.w);
+                }
+            }
+            float center[3], extent[3];
+            uint axis = 0u;
+            for (uint a = 0u; a < 3u; ++a) {
+                center[a] = (lo[a] + hi[a]) * .5f;
+                extent[a] = (hi[a] - lo[a]) * .5f;
+                if (extent[a] > extent[axis]) axis = a;
+            }
+            const float radius = std::sqrt(extent[0] * extent[0] +
+                extent[1] * extent[1] + extent[2] * extent[2]);
+            const float padding = std::max(1.e-5f, 4.f * std::numeric_limits<float>::epsilon() *
+                std::max({std::abs(center[0]), std::abs(center[1]),
+                          std::abs(center[2]), radius}));
+            const uint index = narrow(chunk_cull_nodes.size());
+            chunk_cull_nodes.push_back({f4(center[0], center[1], center[2],
+                radius + padding), begin, end - begin, INVALID, INVALID});
+            if (end - begin > 8u) {
+                const uint mid = begin + (end - begin) / 2u;
+                auto coordinate = [&](uint id) {
+                    const auto &v = shared_chunk_bounds_cpu[id];
+                    return axis == 0u ? v.x : axis == 1u ? v.y : v.z;
+                };
+                std::nth_element(chunk_cull_ids.begin() + begin,
+                    chunk_cull_ids.begin() + mid, chunk_cull_ids.begin() + end,
+                    [&](uint a, uint b) {
+                        const float x = coordinate(a), y = coordinate(b);
+                        return x == y ? a < b : x < y;
+                    });
+                const uint left = self(self, begin, mid);
+                const uint right = self(self, mid, end);
+                chunk_cull_nodes[index].count = 0u;
+                chunk_cull_nodes[index].left = left;
+                chunk_cull_nodes[index].right = right;
+            }
+            return index;
+        };
+        if (!chunk_cull_ids.empty())
+            build_chunk_node(build_chunk_node, 0u, narrow(chunk_cull_ids.size()));
+    }
     std::vector<std::vector<float4>> shared_chunk_candidate_block_bounds;
     std::vector<float4> shared_chunk_aggregate_bounds;
     if (shared) {
@@ -16777,6 +16836,8 @@ static auto setup(
             spatial_large_chunks = std::move(spatial_large_chunks),
             unindexed_chunks = std::move(unindexed_chunks),
             chunk_proxy_state = std::move(chunk_proxy_state),
+            chunk_cull_ids = std::move(chunk_cull_ids),
+            chunk_cull_nodes = std::move(chunk_cull_nodes),
             shared_spatial_chunk_size = shared_spatial_chunk_size,
             spatial_query_margin = spatial_query_margin,
             history_valid = false,
@@ -16940,6 +17001,19 @@ static auto setup(
                     consider_chunk(chunk_id);
                 for (uint chunk_id : unindexed_chunks)
                     consider_chunk(chunk_id);
+            } else if (!chunk_cull_nodes.empty()) {
+                auto traverse = [&](auto &self, uint id) -> void {
+                    const auto &node = chunk_cull_nodes[id];
+                    if (!sphere_in_frustum_cpu(camera_frustum, node.bounds)) return;
+                    if (node.count) {
+                        for (uint i = node.begin; i < node.begin + node.count; ++i)
+                            consider_chunk(chunk_cull_ids[i]);
+                    } else {
+                        self(self, node.left);
+                        self(self, node.right);
+                    }
+                };
+                traverse(traverse, 0u);
             } else {
                 for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id)
                     consider_chunk(chunk_id);
