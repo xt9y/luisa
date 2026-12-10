@@ -14218,8 +14218,13 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
                 break;
             }
         }
-        if (simplified_index_count == 0u)
-            continue;
+        // A proxy must cover every source material group, even when the
+        // simplifier cannot reduce that group.
+        if (simplified_index_count == 0u) {
+            simplified_indices = input.indices;
+            simplified_index_count = input.indices.size();
+            simplification_error_relative = 0.f;
+        }
         simplified_indices.resize(simplified_index_count);
         const float simplification_error_world =
             simplification_error_relative * simplification_error_scale;
@@ -15073,6 +15078,9 @@ static auto setup(
         ? MAX_SHARED_STATE_WORDS : 1u;
     auto shared_active = gpu.create_buffer<uint>(shared_state_capacity_words);
     auto shared_group_visible = gpu.create_buffer<uint>(shared_state_capacity_words);
+    // Scheduling is not acceptance: a queued child is not a valid refinement
+    // until its dependencies and residency have been evaluated.
+    auto shared_scheduled = gpu.create_buffer<uint>(shared_state_capacity_words);
     const uint shared_group_queue_entries = shared
         ? MAX_SHARED_GROUP_QUEUE_ENTRIES : 1u;
     std::vector<uint2> shared_group_queue_layout_cpu(
@@ -15172,6 +15180,11 @@ static auto setup(
             Float2 hi = make_float2(
                 (r * .5f + .5f) * float(width),
                 (.5f - bottom * .5f) * float(height));
+            // Off-screen or partially clipped historical bounds cannot be
+            // proven occluded by clamping their rectangle to edge pixels.
+            Bool inside = (lo.x >= 0.f) & (lo.y >= 0.f) &
+                (hi.x <= float(width)) & (hi.y <= float(height));
+            if_(inside, [&] {
             UInt2 a = cast<uint2>(clamp(
                 floor(lo) - 1.f, make_float2(0.f),
                 make_float2(float(width - 1u), float(height - 1u))));
@@ -15197,6 +15210,7 @@ static auto setup(
 
             Float margin = max(nearz * 1.e-4f, eye.w * 1.e-3f);
             hidden = nearz > as<float>(farthest) + margin;
+            });
         });
         return hidden;
     };
@@ -15405,6 +15419,7 @@ static auto setup(
         if_(word < words, [&] {
             shared_active->write(word, 0u);
             shared_group_visible->write(word, 0u);
+            shared_scheduled->write(word, 0u);
         });
     });
 
@@ -15867,7 +15882,7 @@ static auto setup(
                     UInt child_local = child_id - mesh.x;
                     UInt child_state = instance.y + child_local;
                     UInt child_bit = 1u << (child_state & 31u);
-                    UInt previous = shared_active->atomic(
+                    UInt previous = shared_scheduled->atomic(
                         child_state >> 5u).fetch_or(child_bit);
                     if_((previous & child_bit) == 0u, [&] {
                         UInt2 queue_layout = shared_group_queue_layout->read(
@@ -15882,7 +15897,7 @@ static auto setup(
                             vis.debug_counts->atomic(4u).fetch_add(1u);
 #endif
                         }).else_([&] {
-                            shared_active->atomic(
+                            shared_scheduled->atomic(
                                 child_state >> 5u).fetch_and(~child_bit);
                             shared_group_queue_counts->atomic(
                                 shared_max_levels + child.w).fetch_add(1u);
@@ -15896,7 +15911,10 @@ static auto setup(
         });
     });
 
-    auto seed_shared_root_work = gpu.compile<1>([&] {
+    auto reset_shared_root_work = gpu.compile<1>([&] {
+        shared_root_count->write(0u, 0u);
+    });
+    auto seed_shared_root_work = gpu.compile<1>([&](UInt depth) {
         set_block_size(64u, 1u, 1u);
         UInt instance_id = dispatch_id().x;
         UInt visible_count = min(shared_instance_counts->read(4u),
@@ -15904,7 +15922,7 @@ static auto setup(
         if_(instance_id >= visible_count, [&] { return_(); });
         UInt4 instance = shared_instances->read(instance_id);
         if_(instance.x == INVALID, [&] { return_(); });
-        for (auto depth : range(shared_max_levels)) {
+        {
             UInt2 roots = shared_mesh_root_group_ranges->read(
                 instance.x * shared_max_levels + depth);
             for (auto i : dynamic_range(roots.y)) {
@@ -16453,6 +16471,7 @@ static auto setup(
         shared_root_work,
         shared_root_count,
         shared_root_indirect,
+        reset_shared_root_work,
         seed_shared_root_work,
         build_shared_root_args,
         shared_group_children,
@@ -16460,6 +16479,7 @@ static auto setup(
         shared_group_cluster_ranges,
         shared_active,
         shared_group_visible,
+        shared_scheduled,
         shared_group_queue,
         shared_group_queue_layout,
         shared_group_queue_counts,
@@ -16559,10 +16579,9 @@ static auto setup(
             same3(camera.up, previous_camera.up) &&
             camera.near_plane == previous_camera.near_plane &&
             camera.tan_half_fov_y == previous_camera.tan_half_fov_y;
-        const bool early_hzb_valid = same_camera &&
-            lod_pixels == previous_lod_pixels &&
-            streaming_radius == previous_streaming_radius &&
-            pages.revision == previous_residency_revision;
+        // Early assembly rejection currently has no same-level recovery.
+        // Keep the correct cluster-level two-pass path until it does.
+        const bool early_hzb_valid = false;
         const bool reset_request_epochs =
             request_epoch == std::numeric_limits<uint>::max();
         request_epoch = reset_request_epochs ? 1u : request_epoch + 1u;
@@ -17098,18 +17117,21 @@ static auto setup(
                 shared_cluster_indirect).dispatch(1u);
             commands << clear_shared_state(0u)
                 .dispatch(shared_cluster_indirect, 0u, 1u);
-            commands << build_shared_seed_args(
-                shared_selection_indirect).dispatch(1u);
-            commands << seed_shared_root_work()
-                .dispatch(shared_selection_indirect, 0u, 1u);
-            commands << build_shared_root_args(shared_root_indirect).dispatch(1u);
-            commands << select_shared_groups(
-                0u, 0u, 0u, 2u, eye, fwd, right, up, lod_pixels,
-                request_epoch
-            ).dispatch(shared_root_indirect, 0u, 1u);
-
+            // The child queue has two parity buffers. Seeding roots from
+            // all depths before traversal lets unrelated depths overwrite
+            // the same parity buffer. Process roots at their own depth.
             for (uint depth = shared_max_levels; depth > 0u; --depth) {
                 const uint level = depth - 1u;
+                commands << reset_shared_root_work().dispatch(1u);
+                commands << build_shared_seed_args(
+                    shared_selection_indirect).dispatch(1u);
+                commands << seed_shared_root_work(level)
+                    .dispatch(shared_selection_indirect, 0u, 1u);
+                commands << build_shared_root_args(shared_root_indirect).dispatch(1u);
+                commands << select_shared_groups(
+                    0u, level, 0u, 2u, eye, fwd, right, up, lod_pixels,
+                    request_epoch
+                ).dispatch(shared_root_indirect, 0u, 1u);
                 // Queue entries are child groups emitted only by active,
                 // visible parents. The queue dispatch is indirect because its
                 // actual size is known only after GPU traversal.
@@ -17200,6 +17222,10 @@ static auto setup(
                     raster_bucket_clusters, bucket, camera);
         }
         commands << copy_visibility_ids(0u).dispatch(pixels);
+        commands << hzb_base().dispatch(pixels);
+        for (uint i = 1; i < mip_count; ++i) {
+            commands << hzb_reduce(i).dispatch(mip_cpu[i].y, mip_cpu[i].z);
+        }
         commands << hzb_previous.copy_from(hzb_current.view());
 #if NANITE_DEBUG_TIMING
         if (append_indexed_benchmark)
