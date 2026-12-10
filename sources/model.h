@@ -33,131 +33,254 @@ namespace model
 
     class Scene
     {
-    private:
+        using MeshKey = std::pair<std::string, std::string>;
+        using PartKey = std::pair<uint32_t, std::array<float, 12>>;
+        using AssemblyKey = std::vector<PartKey>;
+        struct MeshRecord {
+            MeshKey key;
+            size_t triangles{};
+        };
+        struct Placement {
+            openusd::PlacementBounds bounds;
+            std::array<float, 12> transform;
+            uint32_t id{};
+            bool assembly{};
+        };
+
         std::string _path;
         NaniteScene _nanite{nullptr, nanite_scene_destroy};
         std::shared_ptr<openusd::RegionalReader> _reader;
         openusd::Region _region{};
-        using MeshKey = std::pair<std::string, std::string>;
         std::map<MeshKey, uint32_t> _compiled_meshes;
+        std::map<uint32_t, MeshRecord> _mesh_records;
+        std::vector<scene::Material> _materials;
+        std::map<std::string, uint32_t> _material_ids;
+        std::map<AssemblyKey, uint32_t> _assembly_ids;
+        std::vector<Placement> _placements;
         std::shared_ptr<const Scene> _previous;
+        size_t _retained{}, _added{}, _reused_meshes{}, _reused_chunks{};
+
+        uint32_t material_id(const scene::Material &material)
+        {
+            auto found = _material_ids.find(material.source_path);
+            if (found != _material_ids.end()) return found->second;
+            const auto id = nanite_detail::narrow(_materials.size());
+            _materials.push_back(material);
+            _material_ids.emplace(material.source_path, id);
+            return id;
+        }
 
         void _build_nanite()
         {
             if (_nanite) return;
-
-            float spatial_chunk_size = 2.0f;
-            if (const char *value = std::getenv(
-                    "NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
+            float spatial_chunk_size = 2.f;
+            if (const char *value = std::getenv("NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
                 char *end = nullptr;
                 spatial_chunk_size = std::strtof(value, &end);
                 if (end == value || *end != '\0' ||
-                    !std::isfinite(spatial_chunk_size) ||
-                    spatial_chunk_size <= 0.0f)
-                    throw std::runtime_error(
-                        "NANITE_DEBUG_SPATIAL_CHUNK_SIZE must be a finite positive number");
+                    !std::isfinite(spatial_chunk_size) || spatial_chunk_size <= 0.f)
+                    throw std::runtime_error("Invalid NANITE_DEBUG_SPATIAL_CHUNK_SIZE");
             }
-
             NaniteScene built(nanite_scene_create(), nanite_scene_destroy);
             check(bool(built));
+            material_id(scene::Material{});
+            const bool incremental = _previous && _reader &&
+                _reader == _previous->_reader && _previous->_nanite;
+            const auto *old = incremental ? _previous->_nanite.get() : nullptr;
+            std::vector<uint32_t> old_mesh(old ? old->data->assets.size() : 0u,
+                                          NANITE_INVALID_ID);
+            std::vector<uint32_t> old_assembly(old ? old->data->assemblies.size() : 0u,
+                                              NANITE_INVALID_ID);
+            auto copy_mesh = [&](uint32_t id) {
+                auto &mapped = old_mesh.at(id);
+                if (mapped != NANITE_INVALID_ID) return mapped;
+                auto record = _previous->_mesh_records.find(id);
+                if (record != _previous->_mesh_records.end() && !record->second.key.first.empty()) {
+                    auto found = _compiled_meshes.find(record->second.key);
+                    if (found != _compiled_meshes.end()) return mapped = found->second;
+                }
+                const auto &asset = old->data->assets.at(id);
+                nanite_mesh meta{};
+                meta.double_sided = asset.double_sided ? 1u : 0u;
+                meta.material_id = asset.material < _previous->_materials.size()
+                    ? material_id(_previous->_materials[asset.material]) : asset.material;
+                meta.base_color[0] = asset.color.x; meta.base_color[1] = asset.color.y;
+                meta.base_color[2] = asset.color.z; meta.base_color[3] = asset.color.w;
+                if (record != _previous->_mesh_records.end())
+                    meta.vertex_count = record->second.triangles * 3u;
+                mapped = nanite_copy_mesh(built.get(), old, id, &meta);
+                check(mapped != NANITE_INVALID_ID);
+                if (record != _previous->_mesh_records.end()) {
+                    _mesh_records.emplace(mapped, record->second);
+                    if (!record->second.key.first.empty())
+                        _compiled_meshes.emplace(record->second.key, mapped);
+                }
+                ++_reused_meshes;
+                return mapped;
+            };
+            auto copy_assembly = [&](uint32_t id) {
+                auto &mapped = old_assembly.at(id);
+                if (mapped != NANITE_INVALID_ID) return mapped;
+                const auto &source = old->data->assemblies.at(id);
+                AssemblyKey key;
+                for (const auto &part : source.parts)
+                    key.emplace_back(copy_mesh(part.mesh), part.transform);
+                if (!source.proxy_only) {
+                    auto found = _assembly_ids.find(key);
+                    if (found != _assembly_ids.end()) return mapped = found->second;
+                }
+                for (const auto &part : source.proxy_parts) copy_mesh(part.mesh);
+                mapped = nanite_copy_assembly(built.get(), old, id,
+                    old_mesh.data(), old_mesh.size());
+                check(mapped != NANITE_INVALID_ID);
+                if (!source.proxy_only) _assembly_ids.emplace(std::move(key), mapped);
+                return mapped;
+            };
+            auto insert = [&](Placement placement) {
+                const auto &m = placement.transform;
+                const float transform[16] = {
+                    m[0], m[4], m[8], 0.f, m[1], m[5], m[9], 0.f,
+                    m[2], m[6], m[10], 0.f, m[3], m[7], m[11], 1.f};
+                if (placement.assembly)
+                    check(nanite_add_spatial_assembly_instance(built.get(),
+                        placement.id, transform, spatial_chunk_size));
+                else
+                    check(nanite_add_spatial_instance(built.get(),
+                        placement.id, transform, spatial_chunk_size));
+                if (_reader) _placements.push_back(std::move(placement));
+            };
 
-            std::vector<uint32_t> meshIds;
-            std::vector<uint32_t> assemblyIds;
-            uint64_t streamed_instances = 0u;
+            // The old complete placement set and the exact same USD bounds
+            // predicate define the intersection. No transform-based dedup:
+            // coincident authored instances are legitimate separate objects.
+            if (incremental) {
+                for (auto placement : _previous->_placements) {
+                    if (!openusd::intersects(_region, placement.bounds)) continue;
+                    placement.id = placement.assembly
+                        ? copy_assembly(placement.id) : copy_mesh(placement.id);
+                    insert(std::move(placement));
+                    ++_retained;
+                }
+            }
+
+            std::vector<uint32_t> meshIds, assemblyIds;
+            openusd::PlacementBounds current_bounds{};
             auto receive_mesh = [&](uint32_t source_id, scene::Mesh &&source,
-                    const scene::Material &material) {
+                                    const scene::Material &material) {
                 if (source_id != meshIds.size())
-                    throw std::runtime_error(
-                        "USD streamed mesh IDs are not sequential");
-                nanite_mesh mesh{};
-                mesh.vertex_count = source.positions.size() / 3u;
-                mesh.positions = source.positions.data();
-                mesh.normals = source.normals.empty() ? nullptr : source.normals.data();
-                mesh.uvs = source.uvs.empty() ? nullptr : source.uvs.data();
-                mesh.index_count = source.indices.size();
-                mesh.indices = source.indices.empty() ? nullptr : source.indices.data();
-                mesh.material_id = source.material_id;
-                mesh.double_sided = source.double_sided ? 1u : 0u;
-                std::copy(material.base_color.begin(), material.base_color.end(),
-                          mesh.base_color);
-
+                    throw std::runtime_error("USD streamed mesh IDs are not sequential");
                 const MeshKey key{source.source_path, material.source_path};
                 uint32_t id = NANITE_INVALID_ID;
-                if (_previous && _reader && _reader == _previous->_reader &&
-                    !source.source_path.empty()) {
-                    auto found = _previous->_compiled_meshes.find(key);
-                    if (found != _previous->_compiled_meshes.end()) {
-                        id = nanite_copy_mesh(built.get(), _previous->_nanite.get(),
-                                              found->second, &mesh);
-                        check(id != NANITE_INVALID_ID);
+                if (!key.first.empty()) {
+                    auto found = _compiled_meshes.find(key);
+                    if (found != _compiled_meshes.end()) id = found->second;
+                    if (id == NANITE_INVALID_ID && incremental) {
+                        auto prior = _previous->_compiled_meshes.find(key);
+                        if (prior != _previous->_compiled_meshes.end())
+                            id = copy_mesh(prior->second);
                     }
                 }
-                if (id == NANITE_INVALID_ID)
+                if (id == NANITE_INVALID_ID) {
+                    nanite_mesh mesh{};
+                    mesh.vertex_count = source.positions.size() / 3u;
+                    mesh.positions = source.positions.data();
+                    mesh.normals = source.normals.empty() ? nullptr : source.normals.data();
+                    mesh.uvs = source.uvs.empty() ? nullptr : source.uvs.data();
+                    mesh.index_count = source.indices.size();
+                    mesh.indices = source.indices.empty() ? nullptr : source.indices.data();
+                    mesh.material_id = material_id(material);
+                    mesh.double_sided = source.double_sided ? 1u : 0u;
+                    std::copy(material.base_color.begin(), material.base_color.end(), mesh.base_color);
                     id = nanite_add_mesh(built.get(), &mesh);
-                check(id != NANITE_INVALID_ID);
-                if (!source.source_path.empty())
-                    _compiled_meshes.emplace(key, id);
+                    check(id != NANITE_INVALID_ID);
+                    _mesh_records.emplace(id, MeshRecord{key,
+                        (mesh.indices ? mesh.index_count : mesh.vertex_count) / 3u});
+                    if (!key.first.empty()) _compiled_meshes.emplace(key, id);
+                }
                 meshIds.push_back(id);
             };
-            auto receive_instance = [&](uint32_t source_mesh_id,
-                   const std::array<float, 12> &m) {
-                if (source_mesh_id >= meshIds.size())
-                    throw std::runtime_error(
-                        "USD importer produced an invalid streamed mesh reference");
-                const float transform[16] = {
-                    m[0], m[4], m[8], 0.f,
-                    m[1], m[5], m[9], 0.f,
-                    m[2], m[6], m[10], 0.f,
-                    m[3], m[7], m[11], 1.f};
-                check(nanite_add_spatial_instance(
-                    built.get(), meshIds[source_mesh_id], transform,
-                    spatial_chunk_size));
-                ++streamed_instances;
+            auto receive_instance = [&](uint32_t id, const std::array<float, 12> &m) {
+                insert({current_bounds, m, meshIds.at(id), false});
+                ++_added;
             };
-            auto receive_assembly = [&](uint32_t assembly_id,
-                   std::vector<openusd::AssemblyPart> &&source_parts) {
-                if (assembly_id != assemblyIds.size())
-                    throw std::runtime_error(
-                        "USD assembly IDs are not sequential");
+            auto receive_assembly = [&](uint32_t source_id,
+                                        std::vector<openusd::AssemblyPart> &&source_parts) {
+                if (source_id != assemblyIds.size())
+                    throw std::runtime_error("USD assembly IDs are not sequential");
                 std::vector<nanite_assembly_part> parts(source_parts.size());
+                AssemblyKey key;
                 for (size_t i = 0u; i < source_parts.size(); ++i) {
                     const auto &source = source_parts[i];
-                    if (source.mesh_id >= meshIds.size())
-                        throw std::runtime_error(
-                            "USD assembly references an invalid streamed mesh");
-                    parts[i].mesh_id = meshIds[source.mesh_id];
-                    std::copy(source.transform.begin(),
-                              source.transform.end(), parts[i].transform);
+                    parts[i].mesh_id = meshIds.at(source.mesh_id);
+                    std::copy(source.transform.begin(), source.transform.end(), parts[i].transform);
+                    key.emplace_back(parts[i].mesh_id, source.transform);
                 }
-                const uint32_t id = nanite_add_assembly(
-                    built.get(), parts.data(), parts.size());
-                check(id != NANITE_INVALID_ID);
+                auto found = _assembly_ids.find(key);
+                uint32_t id;
+                if (found != _assembly_ids.end()) id = found->second;
+                else {
+                    id = nanite_add_assembly(built.get(), parts.data(), parts.size());
+                    check(id != NANITE_INVALID_ID);
+                    _assembly_ids.emplace(std::move(key), id);
+                }
                 assemblyIds.push_back(id);
             };
-            auto receive_assembly_instance = [&](uint32_t source_assembly_id,
-                   const std::array<float, 12> &m) {
-                if (source_assembly_id >= assemblyIds.size())
-                    throw std::runtime_error(
-                        "USD importer produced an invalid assembly reference");
-                const float transform[16] = {
-                    m[0], m[4], m[8], 0.f,
-                    m[1], m[5], m[9], 0.f,
-                    m[2], m[6], m[10], 0.f,
-                    m[3], m[7], m[11], 1.f};
-                check(nanite_add_spatial_assembly_instance(
-                    built.get(), assemblyIds[source_assembly_id],
-                    transform, spatial_chunk_size));
-                ++streamed_instances;
+            auto receive_assembly_instance = [&](uint32_t id, const std::array<float, 12> &m) {
+                insert({current_bounds, m, assemblyIds.at(id), true});
+                ++_added;
             };
-            if (_reader)
+            if (_reader) {
                 _reader->stream(_region, receive_mesh, receive_instance,
-                    receive_assembly, receive_assembly_instance);
-            else
+                    receive_assembly, receive_assembly_instance,
+                    [&](const openusd::PlacementBounds &b) { current_bounds = b; },
+                    incremental ? &_previous->_region : nullptr);
+            } else {
                 openusd::stream_scene_hierarchical(_path.c_str(), receive_mesh,
                     receive_instance, receive_assembly, receive_assembly_instance);
-            if (meshIds.empty() || streamed_instances == 0u)
-                throw std::runtime_error(
-                    "USD scene contains no supported mesh instances");
+                if (!_added) throw std::runtime_error("USD scene contains no supported mesh instances");
+            }
+
+            // Reuse a chunk's compiled aggregate only if the multiset of
+            // placements, including transforms, is exactly unchanged.
+            if (incremental && old->data->spatial_chunk_size == spatial_chunk_size &&
+                !std::getenv("NANITE_DISABLE_CHUNK_PROXIES")) {
+                auto &dst = *built->data;
+                for (const auto &[cell, index] : dst.spatial_chunks) {
+                    const auto found = old->data->spatial_chunks.find(cell);
+                    if (found == old->data->spatial_chunks.end()) continue;
+                    const auto &prior = old->data->chunks[found->second];
+                    auto &chunk = dst.chunks[index];
+                    if (prior.aggregate_assembly == NANITE_INVALID_ID ||
+                        prior.instances.size() != chunk.instances.size() ||
+                        prior.assemblies.size() != chunk.assemblies.size()) continue;
+                    auto same = [](const auto &a, const auto &b, const auto &remap, auto id) {
+                        std::vector<PartKey> first, second;
+                        first.reserve(a.size()); second.reserve(b.size());
+                        for (const auto &p : a) {
+                            const auto mapped = remap.at(id(p));
+                            if (mapped == NANITE_INVALID_ID) return false;
+                            first.emplace_back(mapped, p.transform);
+                        }
+                        for (const auto &p : b) second.emplace_back(id(p), p.transform);
+                        std::sort(first.begin(), first.end());
+                        std::sort(second.begin(), second.end());
+                        return first == second;
+                    };
+                    if (!same(prior.instances, chunk.instances, old_mesh,
+                              [](const auto &p) { return p.mesh; }) ||
+                        !same(prior.assemblies, chunk.assemblies, old_assembly,
+                              [](const auto &p) { return p.assembly; })) continue;
+                    const auto aggregate = copy_assembly(prior.aggregate_assembly);
+                    chunk.aggregate_assembly = aggregate;
+                    chunk.aggregate_instance = prior.aggregate_instance;
+                    chunk.aggregate_instance.assembly = aggregate;
+                    chunk.aggregate_error = prior.aggregate_error;
+                    chunk.aggregate_output_part_bound = prior.aggregate_output_part_bound;
+                    chunk.aggregate_group_state_bound = prior.aggregate_group_state_bound;
+                    chunk.aggregate_root_work_bound = prior.aggregate_root_work_bound;
+                    ++_reused_chunks;
+                }
+            }
             _nanite = std::move(built);
             _previous.reset();
             _path.clear();
@@ -172,22 +295,17 @@ namespace model
             _build_nanite();
             check(nanite_prepare_scene(_nanite.get()));
         }
+        bool empty() const noexcept { return _retained + _added == 0; }
+        size_t retained() const noexcept { return _retained; }
+        size_t added() const noexcept { return _added; }
+        size_t reused_meshes() const noexcept { return _reused_meshes; }
+        size_t reused_chunks() const noexcept { return _reused_chunks; }
         Scene(Scene &&) noexcept = default;
         Scene &operator=(Scene &&) noexcept = default;
         Scene(const Scene &) = delete;
         Scene &operator=(const Scene &) = delete;
-
-        nanite_scene *get()
-        {
-            _build_nanite();
-            return _nanite.get();
-        }
-
-        void reset()
-        {
-            _nanite.reset();
-            _path.clear();
-        }
+        nanite_scene *get() { _build_nanite(); return _nanite.get(); }
+        void reset() { _nanite.reset(); _path.clear(); }
     };
 
     static void register_usd_plugins(const char *executable)
