@@ -20,10 +20,9 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#if NANITE_DEBUG_TIMING
 #include <chrono>
-#endif
+#include <future>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -55,7 +54,7 @@ typedef struct Shader {
 typedef struct Nanite {
     nanite_scene_info info{};
     nanite_config config;
-    nanite_renderer *renderer;
+    nanite_renderer *renderer{};
 
 } Nanite;
 
@@ -74,6 +73,44 @@ namespace init
 
     Shader SHADERS[init::MAX_SHADER_COUNT];
     Nanite *NANITE;
+    struct PreparedRegion {
+        openusd::Region region;
+        std::shared_ptr<openusd::RegionalReader> reader;
+        std::unique_ptr<model::Scene> scene;
+        double milliseconds{};
+    };
+    float REGION_RADIUS = 0.f;
+    openusd::Region ACTIVE_REGION{};
+    std::array<float, 3> REQUEST_CENTER{};
+    std::shared_ptr<openusd::RegionalReader> REGION_READER;
+    std::future<PreparedRegion> REGION_JOB;
+    std::string REGION_STATUS;
+    bool EXPLICIT_SPAWN = false;
+
+    static void request_region(std::array<float, 3> center)
+    {
+        if (REGION_JOB.valid()) return;
+        REQUEST_CENTER = center;
+        const openusd::Region region{center, REGION_RADIUS};
+        REGION_STATUS = "Preparing nearby USD geometry";
+        const std::string path = MODEL_PATH;
+        REGION_JOB = std::async(std::launch::async,
+            [region, path, reader = REGION_READER]() mutable {
+                const auto begin = std::chrono::steady_clock::now();
+                std::unique_ptr<model::Scene> scene;
+                if (region.radius > 0.f) {
+                    if (!reader)
+                        reader = std::make_shared<openusd::RegionalReader>(path.c_str());
+                    scene = std::make_unique<model::Scene>(reader, region);
+                } else {
+                    scene = std::make_unique<model::Scene>(path);
+                }
+                scene->prepare();
+                return PreparedRegion{region, std::move(reader), std::move(scene),
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - begin).count()};
+            });
+    }
 
 #if NANITE_DEBUG_TIMING
     using debug_clock = std::chrono::steady_clock;
@@ -202,6 +239,10 @@ namespace renderer
 
         ImGui::Begin("debug");
         ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
+        if (init::REGION_RADIUS > 0.f) {
+            ImGui::Text("Region: %.0f m", init::REGION_RADIUS);
+            ImGui::TextUnformatted(init::REGION_STATUS.c_str());
+        }
         if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
         {
             nanite_set_lod_pixels(
@@ -215,12 +256,35 @@ namespace renderer
 
 namespace init
 {
-    static void renderer() 
+    static bool renderer(bool benchmark)
     {
-        renderer::SCENE = new model::Scene(model::load_scene(init::MODEL_PATH));    
         init::NANITE = new Nanite();
+        REGION_RADIUS = benchmark ? 0.f : 32.f;
+        if (const char *value = std::getenv("NANITE_REGION_RADIUS"); value && *value) {
+            char *end = nullptr;
+            REGION_RADIUS = std::strtof(value, &end);
+            if (end == value || *end != '\0' ||
+                !std::isfinite(REGION_RADIUS) || REGION_RADIUS < 0.f)
+                throw std::runtime_error("Invalid NANITE_REGION_RADIUS");
+        }
+        std::array<float, 3> spawn{};
+        if (const char *value = std::getenv("NANITE_START_POSITION"); value && *value) {
+            EXPLICIT_SPAWN = true;
+            const char *cursor = value;
+            for (size_t i = 0; i < spawn.size(); ++i) {
+                char *end = nullptr;
+                spawn[i] = std::strtof(cursor, &end);
+                if (end == cursor || !std::isfinite(spawn[i]) ||
+                    (i + 1u < spawn.size() ? *end != ',' : *end != '\0'))
+                    throw std::runtime_error("NANITE_START_POSITION must be x,y,z");
+                cursor = end + (i + 1u < spawn.size() ? 1u : 0u);
+            }
+        }
 
         init::NANITE->config = nanite_default_config();
+        // Full-world mode retains the old safe default; the regional
+        // importer already bounds geometry and needs no spherical cutoff.
+        init::NANITE->config.streaming_radius = REGION_RADIUS > 0.f ? 0.f : 100.f;
         auto render_extent = [](const char *name, uint32_t fallback) {
             const char *value = std::getenv(name);
             if (!value || !*value) return fallback;
@@ -273,11 +337,28 @@ namespace init
                 debug_streaming_radius = value;
         }
 #endif
-        model::check(nanite_get_scene_info(renderer::SCENE->get(), &renderer::SCENE_INFO));
-        model::check(nanite_get_scene_info(renderer::SCENE->get(), &init::NANITE->info));
-
+        const auto start = std::chrono::steady_clock::now();
+        request_region(spawn);
+        while (REGION_JOB.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            if (WINDOW->should_close()) return false;
+            WINDOW->prepare_frame();
+            ImGui::Begin("Loading scene");
+            ImGui::TextUnformatted(REGION_STATUS.c_str());
+            ImGui::Text("CPU preparation: %.1f s", std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count());
+            ImGui::End();
+            WINDOW->render_frame();
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+        auto prepared = REGION_JOB.get();
+        REGION_READER = std::move(prepared.reader);
+        ACTIVE_REGION = prepared.region;
+        model::check(nanite_get_scene_info(prepared.scene->get(), &renderer::SCENE_INFO));
+        init::NANITE->info = renderer::SCENE_INFO;
+        std::fprintf(stderr, "[nanite] initial region CPU preparation %.1f ms\n", prepared.milliseconds);
+        const auto gpu_begin = std::chrono::steady_clock::now();
         init::NANITE->renderer = nanite_create(
-            renderer::SCENE->get(),
+            prepared.scene->get(),
             &init::GPU,
             &init::STREAM,
             &init::NANITE->config
@@ -295,10 +376,169 @@ namespace init
                 init::NANITE->renderer, debug_streaming_radius);
         }
 #endif
-        renderer::SCENE->reset();
+        std::fprintf(stderr, "[nanite] initial GPU setup %.1f ms\n",
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - gpu_begin).count());
         renderer::CAMERA = new Camera(renderer::SCENE_INFO);
+        if (REGION_RADIUS > 0.f) {
+            // Keep the first view inside the requested horizontal region.
+            auto &pos = renderer::CAMERA->pos;
+            pos.x = spawn[0];
+            pos.z = spawn[2] + std::min(REGION_RADIUS * .2f, 4.f);
+            if (EXPLICIT_SPAWN)
+                pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
+        } else if (EXPLICIT_SPAWN) {
+            renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
+        }
+        REGION_STATUS = "Ready";
+        return true;
     }
 };
+
+static Shader create_nanite_preview(nanite_renderer *target)
+{
+        auto buffers = nanite_get_buffers(target);
+        auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
+        auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
+            buffers.clusters);
+        auto &cluster_info = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
+            buffers.cluster_info);
+        auto &counts = *static_cast<luisa::compute::Buffer<uint> *>(buffers.counts);
+        auto &depth = *static_cast<luisa::compute::Buffer<uint> *>(buffers.depth);
+        auto &page_table = *static_cast<luisa::compute::Buffer<uint> *>(buffers.page_table);
+        auto &page_pool = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.page_pool);
+        auto &transforms = *static_cast<luisa::compute::Buffer<luisa::float4> *>(buffers.transforms);
+        const uint cluster_capacity = static_cast<uint>(clusters.size());
+        const uint page_count = static_cast<uint>(page_table.size());
+        const uint pool_clusters = static_cast<uint>(page_pool.size() / NANITE_WORDS_PER_CLUSTER);
+        const uint transform_count = static_cast<uint>(transforms.size() / 3u);
+        const char *preview = std::getenv("NANITE_PREVIEW_MODE");
+        const bool validation_preview = preview && std::strcmp(preview, "validation") == 0;
+        const bool depth_preview = preview && std::strcmp(preview, "depth") == 0;
+        const bool lod_preview = preview && std::strcmp(preview, "lod") == 0;
+
+        return init::shader("Nanite", [&](luisa::compute::ImageFloat image) {
+            using namespace luisa::compute;
+            UInt2 xy = dispatch_id().xy();
+            UInt pixel = xy.y * buffers.width + xy.x;
+            UInt id = ids->read(pixel);
+            Float4 background = make_float4(.025f, .025f, .025f, 1.f);
+            Float4 invalid = make_float4(1.f, 0.f, 1.f, 1.f);
+            Float4 color = background;
+
+            if_(id != NANITE_INVALID_ID, [&] {
+                UInt cluster_index = id / NANITE_CLUSTER_TRIANGLES;
+                UInt triangle_index = id % NANITE_CLUSTER_TRIANGLES;
+                UInt limit = cluster_capacity;
+                if (buffers.frame_local_clusters)
+                    limit = min(limit, counts->read(0u));
+                color = invalid;
+                if_(cluster_index < limit, [&] {
+                    UInt4 cluster = clusters->read(cluster_index);
+                    UInt4 info = cluster_info->read(cluster_index);
+                    Bool valid = triangle_index < info.x;
+                    if (validation_preview) {
+                        UInt z = depth->read(pixel);
+                        valid = valid & (z > 0u) & (z < 0x7f800000u) &
+                            (info.y < transform_count) & (cluster.x < page_count);
+                        if_(valid, [&] {
+                            UInt slot = page_table->read(cluster.x);
+                            valid = (slot < pool_clusters) &
+                                (cluster.y < pool_clusters - slot);
+                        });
+                    }
+                    if_(valid, [&] {
+                        if (validation_preview) {
+                            color = make_float4(.1f, .85f, .25f, 1.f);
+                        } else if (depth_preview) {
+                            Float z = as<float>(depth->read(pixel));
+                            Float v = 1.f / (1.f + max(z, 0.f));
+                            color = make_float4(v, v, v, 1.f);
+                        } else if (lod_preview) {
+                            Float v = min(cast<float>(info.z) / 12.f, 1.f);
+                            color = make_float4(v, 1.f - v, .25f, 1.f);
+                        } else {
+                            UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
+                            hash ^= hash >> 16u;
+                            hash *= 0x7feb352du;
+                            hash ^= hash >> 15u;
+                            hash *= 0x846ca68bu;
+                            hash ^= hash >> 16u;
+                            Float3 rgb = make_float3(
+                                cast<float>(hash & 255u),
+                                cast<float>((hash >> 8u) & 255u),
+                                cast<float>((hash >> 16u) & 255u)
+                            ) / 255.f;
+                            color = make_float4(rgb * .8f + .2f, 1.f);
+                        }
+                    });
+                });
+            }).else_([&] {
+                if (validation_preview)
+                    if_(depth->read(pixel) != 0x7f800000u, [&] {
+                        color = invalid;
+                    });
+            });
+
+            image.write(xy, color);
+        });
+}
+
+static void service_world_region()
+{
+    using namespace init;
+    if (!(REGION_RADIUS > 0.f)) return;
+    const auto pos = renderer::CAMERA->pos;
+    auto distance_squared = [&](const std::array<float, 3> &center) {
+        const float dx = pos.x - center[0], dz = pos.z - center[2];
+        return dx * dx + dz * dz;
+    };
+    if (REGION_JOB.valid() &&
+        REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+        try {
+            auto prepared = REGION_JOB.get();
+            REGION_READER = prepared.reader;
+            // Do not install an obsolete region after a large camera jump.
+            if (distance_squared(prepared.region.center) >
+                    prepared.region.radius * prepared.region.radius * .81f) {
+                REGION_STATUS = "Refreshing region after camera movement";
+                REQUEST_CENTER = ACTIVE_REGION.center;
+                return;
+            }
+            nanite_scene_info info{};
+            model::check(nanite_get_scene_info(prepared.scene->get(), &info));
+            const auto begin = std::chrono::steady_clock::now();
+            std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(
+                nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config),
+                nanite_destroy);
+            model::check(bool(next));
+            auto preview = create_nanite_preview(next.get());
+            STREAM << luisa::compute::synchronize();
+            SHADERS[2].unregister(WINDOW);
+            SHADERS[2] = std::move(preview);
+            auto old = NANITE->renderer;
+            NANITE->renderer = next.release();
+            nanite_destroy(old);
+            NANITE->info = info;
+            renderer::SCENE_INFO = info;
+            ACTIVE_REGION = prepared.region;
+            REGION_STATUS = "Ready";
+            std::fprintf(stderr, "[nanite] region ready: CPU %.1f ms, GPU %.1f ms\n",
+                prepared.milliseconds, std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - begin).count());
+        } catch (const std::exception &error) {
+            REGION_STATUS = std::string("Region failed: ") + error.what();
+            std::fprintf(stderr, "[nanite] %s\n", REGION_STATUS.c_str());
+        }
+    }
+    const float trigger = REGION_RADIUS * .30f;
+    // Keep the old region while loading; prefetch before reaching its edge.
+    if (!REGION_JOB.valid() &&
+        distance_squared(ACTIVE_REGION.center) > trigger * trigger &&
+        distance_squared(REQUEST_CENTER) > trigger * trigger * .25f) {
+        request_region({pos.x, pos.y, pos.z});
+    }
+}
 
 int main(int, char **argv)
 {
@@ -423,7 +663,7 @@ int main(int, char **argv)
         init::luisa(argv);
         init::imgui();
         model::register_usd_plugins(argv[0]);
-        init::renderer(); 
+        if (!init::renderer(benchmark_frame_limit != 0u)) return 0;
 
 #if NANITE_DEBUG_TIMING
         if (benchmark_frames != 0u) {
@@ -448,26 +688,6 @@ int main(int, char **argv)
         }
 #endif
 
-        auto buffers = nanite_get_buffers(init::NANITE->renderer);
-        auto &ids = *static_cast<luisa::compute::Buffer<uint> *>(buffers.id);
-        auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
-            buffers.clusters);
-        auto &cluster_info = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(
-            buffers.cluster_info);
-        auto &counts = *static_cast<luisa::compute::Buffer<uint> *>(buffers.counts);
-        auto &depth = *static_cast<luisa::compute::Buffer<uint> *>(buffers.depth);
-        auto &page_table = *static_cast<luisa::compute::Buffer<uint> *>(buffers.page_table);
-        auto &page_pool = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.page_pool);
-        auto &transforms = *static_cast<luisa::compute::Buffer<luisa::float4> *>(buffers.transforms);
-        const uint cluster_capacity = static_cast<uint>(clusters.size());
-        const uint page_count = static_cast<uint>(page_table.size());
-        const uint pool_clusters = static_cast<uint>(page_pool.size() / NANITE_WORDS_PER_CLUSTER);
-        const uint transform_count = static_cast<uint>(transforms.size() / 3u);
-        const char *preview = std::getenv("NANITE_PREVIEW_MODE");
-        const bool validation_preview = preview && std::strcmp(preview, "validation") == 0;
-        const bool depth_preview = preview && std::strcmp(preview, "depth") == 0;
-        const bool lod_preview = preview && std::strcmp(preview, "lod") == 0;
-
         init::SHADERS[0] = init::shader(nullptr, [](luisa::compute::ImageFloat image) {
             image.write(
                 luisa::compute::dispatch_id().xy(),
@@ -478,71 +698,7 @@ int main(int, char **argv)
         init::timeline_label("FrameClear", init::SHADERS[0].viewport_shader.handle());
 #endif
 
-        init::SHADERS[2] = init::shader("Nanite", [&](luisa::compute::ImageFloat image) {
-            using namespace luisa::compute;
-            UInt2 xy = dispatch_id().xy();
-            UInt pixel = xy.y * buffers.width + xy.x;
-            UInt id = ids->read(pixel);
-            Float4 background = make_float4(.025f, .025f, .025f, 1.f);
-            Float4 invalid = make_float4(1.f, 0.f, 1.f, 1.f);
-            Float4 color = background;
-
-            if_(id != NANITE_INVALID_ID, [&] {
-                UInt cluster_index = id / NANITE_CLUSTER_TRIANGLES;
-                UInt triangle_index = id % NANITE_CLUSTER_TRIANGLES;
-                UInt limit = cluster_capacity;
-                if (buffers.frame_local_clusters)
-                    limit = min(limit, counts->read(0u));
-                color = invalid;
-                if_(cluster_index < limit, [&] {
-                    UInt4 cluster = clusters->read(cluster_index);
-                    UInt4 info = cluster_info->read(cluster_index);
-                    Bool valid = triangle_index < info.x;
-                    if (validation_preview) {
-                        UInt z = depth->read(pixel);
-                        valid = valid & (z > 0u) & (z < 0x7f800000u) &
-                            (info.y < transform_count) & (cluster.x < page_count);
-                        if_(valid, [&] {
-                            UInt slot = page_table->read(cluster.x);
-                            valid = (slot < pool_clusters) &
-                                (cluster.y < pool_clusters - slot);
-                        });
-                    }
-                    if_(valid, [&] {
-                        if (validation_preview) {
-                            color = make_float4(.1f, .85f, .25f, 1.f);
-                        } else if (depth_preview) {
-                            Float z = as<float>(depth->read(pixel));
-                            Float v = 1.f / (1.f + max(z, 0.f));
-                            color = make_float4(v, v, v, 1.f);
-                        } else if (lod_preview) {
-                            Float v = min(cast<float>(info.z) / 12.f, 1.f);
-                            color = make_float4(v, 1.f - v, .25f, 1.f);
-                        } else {
-                            UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
-                            hash ^= hash >> 16u;
-                            hash *= 0x7feb352du;
-                            hash ^= hash >> 15u;
-                            hash *= 0x846ca68bu;
-                            hash ^= hash >> 16u;
-                            Float3 rgb = make_float3(
-                                cast<float>(hash & 255u),
-                                cast<float>((hash >> 8u) & 255u),
-                                cast<float>((hash >> 16u) & 255u)
-                            ) / 255.f;
-                            color = make_float4(rgb * .8f + .2f, 1.f);
-                        }
-                    });
-                });
-            }).else_([&] {
-                if (validation_preview)
-                    if_(depth->read(pixel) != 0x7f800000u, [&] {
-                        color = invalid;
-                    });
-            });
-
-            image.write(xy, color);
-        });
+        init::SHADERS[2] = create_nanite_preview(init::NANITE->renderer);
 #if NANITE_DEBUG_TIMING
         init::timeline_label("NanitePreview", init::SHADERS[2].viewport_shader.handle());
         init::TIMING_CSV.open("build/nanite-frame-timing.csv", std::ios::out | std::ios::trunc);
@@ -703,6 +859,7 @@ int main(int, char **argv)
                 init::timeline_mark("frame=" + std::to_string(frame) + "/page_service");
 #endif
             }
+            service_world_region();
 #if NANITE_DEBUG_TIMING
             const auto frame_done = init::debug_clock::now();
             nanite_debug_timings timings{};
@@ -822,6 +979,10 @@ int main(int, char **argv)
             shader.unregister(init::WINDOW);
         }
 
+        // Release the worker before destroying application resources.
+        if (init::REGION_JOB.valid()) init::REGION_JOB.wait();
+        init::SHADERS[2] = Shader{};
+        nanite_destroy(init::NANITE->renderer);
         delete init::NANITE;
         delete renderer::SCENE;
         delete renderer::CAMERA;
