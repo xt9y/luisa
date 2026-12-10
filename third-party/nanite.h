@@ -228,6 +228,8 @@ void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius);
 /* Actual radius after bounded-workload fallback (zero = unlimited). */
 float nanite_get_effective_streaming_radius(const nanite_renderer *renderer);
+/* Fixed world-chunk windows must never change their radius implicitly. */
+void nanite_set_capacity_radius_fallback(nanite_renderer *renderer, int enabled);
 int nanite_service(nanite_renderer *renderer);
 nanite_buffers nanite_get_buffers(nanite_renderer *renderer);
 #if NANITE_DEBUG_TIMING
@@ -17703,6 +17705,7 @@ struct nanite_renderer {
     bool rendered = false;
     float effective_streaming_radius{};
     uint32_t radius_recovery_frames{};
+    bool capacity_radius_fallback = true;
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
@@ -18242,6 +18245,14 @@ float nanite_get_effective_streaming_radius(const nanite_renderer *renderer)
     return renderer ? renderer->effective_streaming_radius : 0.f;
 }
 
+void nanite_set_capacity_radius_fallback(nanite_renderer *renderer, int enabled)
+{
+    if (!renderer) return;
+    renderer->capacity_radius_fallback = enabled != 0;
+    renderer->effective_streaming_radius = renderer->config.streaming_radius;
+    renderer->radius_recovery_frames = 0u;
+}
+
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
 {
     using namespace nanite_detail;
@@ -18315,7 +18326,8 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         // submitted. Retry with a bounded radius rather than aborting the
         // application. Never hide this degraded mode: expose the radius
         // and periodically probe for recovery. Strict tests opt out.
-        const bool allow_fallback = !env_enabled("NANITE_STRICT_LOD") &&
+        const bool allow_fallback = renderer->capacity_radius_fallback &&
+            !env_enabled("NANITE_STRICT_LOD") &&
             !env_enabled("NANITE_DISABLE_CAPACITY_FALLBACK") &&
             !env_enabled("NANITE_BENCHMARK_FRAMES");
         const float requested_radius = renderer->config.streaming_radius;
