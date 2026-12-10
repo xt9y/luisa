@@ -61,6 +61,7 @@ void register_plugins(const char *executable);
 
 #include <pxr/pxr.h>
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/range3d.h>
 #include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/vec2f.h>
 #include <pxr/base/gf/vec3d.h>
@@ -95,6 +96,7 @@ void register_plugins(const char *executable);
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -704,6 +706,18 @@ namespace openusd
 
         // Use the untransformed prototype bounds with the exact placement
         // matrix. Unknown bounds are kept, never rejected by an origin test.
+        static double range_origin_radius(const GfRange3d &range)
+        {
+            if (range.IsEmpty()) return std::numeric_limits<double>::infinity();
+            const auto lo = range.GetMin(), hi = range.GetMax();
+            double radius2 = 0.0;
+            for (unsigned axis = 0u; axis < 3u; ++axis) {
+                const double r = std::max(std::abs(lo[axis]), std::abs(hi[axis]));
+                radius2 += r * r;
+            }
+            return std::sqrt(radius2);
+        }
+
         static bool region_intersects(const Region *region,
                                       const GfRange3d &local,
                                       const GfMatrix4d &world)
@@ -711,20 +725,17 @@ namespace openusd
             if (!region || !(region->radius > 0.f) || local.IsEmpty())
                 return true;
             const auto lo = local.GetMin(), hi = local.GetMax();
-            double minx = std::numeric_limits<double>::infinity();
-            double minz = minx, maxx = -minx, maxz = -minx;
-            for (unsigned i = 0; i < 8; ++i) {
-                const auto p = world.Transform(GfVec3d(
-                    i & 1u ? hi[0] : lo[0],
-                    i & 2u ? hi[1] : lo[1],
-                    i & 4u ? hi[2] : lo[2]));
-                if (!std::isfinite(p[0]) || !std::isfinite(p[2])) return true;
-                minx = std::min(minx, p[0]); maxx = std::max(maxx, p[0]);
-                minz = std::min(minz, p[2]); maxz = std::max(maxz, p[2]);
+            const auto center = world.Transform((lo + hi) * .5);
+            const auto extent = (hi - lo) * .5;
+            double ex = 0.0, ez = 0.0;
+            for (unsigned i = 0u; i < 3u; ++i) {
+                ex += std::abs(world[i][0]) * extent[i];
+                ez += std::abs(world[i][2]) * extent[i];
             }
-            const double x = region->center[0], z = region->center[2];
-            const double dx = std::max({minx - x, x - maxx, 0.0});
-            const double dz = std::max({minz - z, z - maxz, 0.0});
+            if (!std::isfinite(center[0]) || !std::isfinite(center[2]) ||
+                !std::isfinite(ex) || !std::isfinite(ez)) return true;
+            const double dx = std::max(0.0, std::abs(center[0] - region->center[0]) - ex);
+            const double dz = std::max(0.0, std::abs(center[2] - region->center[2]) - ez);
             return dx * dx + dz * dz <= double(region->radius) * region->radius;
         }
 
@@ -828,6 +839,8 @@ namespace openusd
                 std::vector<std::vector<std::pair<std::vector<uint32_t>, GfMatrix4d>>> prototypes(prototypePaths.size());
                 std::vector<uint8_t> prototypeReady(prototypePaths.size(), 0u);
                 std::vector<GfRange3d> prototypeBounds(prototypePaths.size());
+                std::vector<double> prototypeRadii(prototypePaths.size(),
+                    std::numeric_limits<double>::infinity());
                 std::vector<UsdPrim> roots;
                 roots.reserve(prototypePaths.size());
                 std::vector<uint32_t> assemblyIds(prototypePaths.size(),
@@ -836,9 +849,15 @@ namespace openusd
                     UsdPrim root = stage->GetPrimAtPath(path);
                     if (!root)
                         throw std::runtime_error("USD PointInstancer prototype is missing: " + path.GetString());
-                    if (region)
+                    if (region) {
                         prototypeBounds[roots.size()] =
                             bounds.ComputeUntransformedBound(root).ComputeAlignedRange();
+                        // Local bound includes the prototype root transform;
+                        // rotation about the instance origin cannot enlarge
+                        // this sphere, and scale is accounted for below.
+                        prototypeRadii[roots.size()] = range_origin_radius(
+                            bounds.ComputeLocalBound(root).ComputeAlignedRange());
+                    }
                     roots.push_back(root);
                 }
                 auto ensure_prototype = [&](size_t prototypeIndex) {
@@ -915,18 +934,51 @@ namespace openusd
 
                 UsdStageWeakPtr weakStage = instancer.GetPrim().GetStage();
                 std::vector<bool> noMask;
+                const auto instancerToWorld = instancerWorld * conversion;
+                double worldNorm2 = 0.0;
+                for (unsigned i = 0u; i < 3u; ++i)
+                    for (unsigned j = 0u; j < 3u; ++j)
+                        worldNorm2 += instancerToWorld[i][j] * instancerToWorld[i][j];
+                const double worldNorm = std::sqrt(worldNorm2);
+                // Only use the static-position bound when time-sampled motion
+                // cannot displace the point away from its sampled position.
+                const bool broadPhase = region && velocities.empty() &&
+                    accelerations.empty() && positions.size() == protoIndices.size() &&
+                    (scales.empty() || scales.size() == positions.size()) &&
+                    !std::getenv("NANITE_REGION_EXACT_SCAN");
+                auto may_intersect = [&](size_t i) {
+                    if (!broadPhase) return true;
+                    const auto center = instancerToWorld.Transform(GfVec3d(positions[i]));
+                    double scale = 1.0;
+                    if (!scales.empty())
+                        scale = std::max({std::abs(double(scales[i][0])),
+                            std::abs(double(scales[i][1])), std::abs(double(scales[i][2]))});
+                    const double reach = prototypeRadii[protoIndices[i]] * scale * worldNorm;
+                    const double dx = center[0] - region->center[0];
+                    const double dz = center[2] - region->center[2];
+                    if (!std::isfinite(reach) || !std::isfinite(dx) || !std::isfinite(dz))
+                        return true;
+                    const double limit = region->radius + reach * 1.001 + 1.e-4;
+                    return dx * dx + dz * dz <= limit * limit;
+                };
+                auto gather = [&](const auto &source, const std::vector<size_t> &indices) {
+                    using Array = std::decay_t<decltype(source)>;
+                    if (source.empty()) return Array{};
+                    Array result(indices.size());
+                    for (size_t j = 0; j < indices.size(); ++j)
+                        result[j] = source[indices[j]];
+                    return result;
+                };
                 constexpr size_t transformBatchSize = 131072u;
-                auto compute_transform_batch = [&](size_t first, size_t count,
+                auto compute_transform_batch = [&](const std::vector<size_t> &indices,
                                                     const auto &sourceOrientations) {
-                    VtIntArray batchIndices = slice_array(protoIndices, first, count);
-                    VtVec3fArray batchPositions = slice_array(positions, first, count);
-                    VtVec3fArray batchVelocities = slice_array(velocities, first, count);
-                    VtVec3fArray batchAccelerations = slice_array(accelerations, first, count);
-                    VtVec3fArray batchScales = slice_array(scales, first, count);
-                    VtVec3fArray batchAngularVelocities =
-                        slice_array(angularVelocities, first, count);
-                    auto batchOrientations = slice_array(
-                        sourceOrientations, first, count);
+                    VtIntArray batchIndices = gather(protoIndices, indices);
+                    VtVec3fArray batchPositions = gather(positions, indices);
+                    VtVec3fArray batchVelocities = gather(velocities, indices);
+                    VtVec3fArray batchAccelerations = gather(accelerations, indices);
+                    VtVec3fArray batchScales = gather(scales, indices);
+                    VtVec3fArray batchAngularVelocities = gather(angularVelocities, indices);
+                    auto batchOrientations = gather(sourceOrientations, indices);
                     VtArray<GfMatrix4d> result;
                     if (!UsdGeomPointInstancer::ComputeInstanceTransformsAtTime(
                             &result, weakStage, UsdTimeCode::Default(),
@@ -937,7 +989,7 @@ namespace openusd
                         throw std::runtime_error(
                             "Could not evaluate USD PointInstancer transforms: " +
                             instancer.GetPath().GetString());
-                    if (result.size() != count)
+                    if (result.size() != indices.size())
                         throw std::runtime_error(
                             "USD PointInstancer transform count mismatch: " +
                             instancer.GetPath().GetString());
@@ -949,13 +1001,19 @@ namespace openusd
                 {
                     const size_t count = std::min(
                         transformBatchSize, protoIndices.size() - first);
+                    std::vector<size_t> candidates;
+                    candidates.reserve(count);
+                    for (size_t i = first; i < first + count; ++i) {
+                        if ((!mask.empty() && !mask[i]) || !may_intersect(i)) continue;
+                        candidates.push_back(i);
+                    }
+                    if (candidates.empty()) continue;
                     VtArray<GfMatrix4d> instanceTransforms = orientationsAreFloat
-                        ? compute_transform_batch(first, count, orientationsFloat)
-                        : compute_transform_batch(first, count, orientationsHalf);
-                    for (size_t local = 0; local < count; ++local)
+                        ? compute_transform_batch(candidates, orientationsFloat)
+                        : compute_transform_batch(candidates, orientationsHalf);
+                    for (size_t local = 0; local < candidates.size(); ++local)
                     {
-                        const size_t i = first + local;
-                        if (!mask.empty() && !mask[i]) continue;
+                        const size_t i = candidates[local];
                         const int prototypeIndex = protoIndices[i];
                         if (prototypeIndex < 0 ||
                             static_cast<size_t>(prototypeIndex) >= prototypes.size())
