@@ -11701,8 +11701,8 @@ constexpr uint LANES = NANITE_CLUSTER_TRIANGLES;
 constexpr uint FAR_DEPTH = 0x7f800000u;
 constexpr uint WORDS_PER_CLUSTER = NANITE_WORDS_PER_CLUSTER;
 // Transient shared-instance selection state is bounded independently of total
-// scene size. Two bitsets at this limit consume 16 MiB and only the active
-// prefix is cleared each frame.
+// scene size. Three bitsets at this limit consume 24 MiB and only the
+// active prefix is cleared each frame.
 constexpr uint64_t MAX_SHARED_GROUP_STATES = 64ull * 1024ull * 1024ull;
 constexpr uint MAX_SHARED_STATE_WORDS =
     static_cast<uint>(MAX_SHARED_GROUP_STATES / 32ull);
@@ -12108,6 +12108,12 @@ static uint bits(float f)
 static float4 f4(float x, float y, float z, float w = 0.f)
 {
     return luisa::make_float4(x, y, z, w);
+}
+
+static bool env_enabled(const char *name) noexcept
+{
+    const char *value = std::getenv(name);
+    return value && value[0] != '\0' && value[0] != '0';
 }
 
 #if NANITE_DEBUG_TIMING
@@ -14124,8 +14130,17 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly) {
         }
         input.source_error = std::max(input.source_error, part_source_error);
 
+        const auto &m = part.transform;
+        const double determinant =
+            double(m[0]) * (double(m[5]) * m[10] - double(m[6]) * m[9]) -
+            double(m[1]) * (double(m[4]) * m[10] - double(m[6]) * m[8]) +
+            double(m[2]) * (double(m[4]) * m[9] - double(m[5]) * m[8]);
         std::vector<uint> part_vertex_remap(root_vertex_count, INVALID);
-        for (uint source_index : asset.root_indices) {
+        for (size_t corner = 0u; corner < asset.root_indices.size(); ++corner) {
+            const size_t lane = corner % 3u;
+            const size_t source_corner = determinant < 0.0 && lane != 0u
+                ? corner - lane + (3u - lane) : corner;
+            const uint source_index = asset.root_indices[source_corner];
             require(source_index < asset.root_positions.size() / 3u,
                     "Assembly proxy root index is out of range");
             uint &proxy_vertex = part_vertex_remap[source_index];
@@ -14739,6 +14754,11 @@ static auto setup(
 
     const uint width = config.width, height = config.height;
     const uint pixels = width * height;
+    const bool raster_unbucketed = env_enabled("NANITE_RASTER_UNBUCKETED");
+    const bool disable_occlusion = env_enabled("NANITE_DISABLE_OCCLUSION");
+    const bool disable_cones = env_enabled("NANITE_DISABLE_CONE_CULLING");
+    const bool disable_assembly_proxies = env_enabled("NANITE_DISABLE_ASSEMBLY_PROXIES");
+    const bool strict_lod = env_enabled("NANITE_STRICT_LOD");
 
     uint nc = narrow(scene.clusters.size());
     uint ng = narrow(scene.groups.size());
@@ -15272,7 +15292,7 @@ static auto setup(
                                  make_uint3(columns * 64u, rows, 1u));
     });
 
-    auto cull_shared_assembly_candidates = gpu.compile<1>([&](
+    auto cull_shared_assembly_candidates = gpu.compile<2>([&](
         UInt first,
         Float4 eye, Float4 fwd, Float4 right, Float4 up,
         Float streaming_radius, UInt direct_instance_count, Float lod_pixels,
@@ -15346,7 +15366,7 @@ static auto setup(
                     base_scale, eye, up, height);
             Bool use_proxy = (assembly.w > 0u) &
                 ((shared_assembly_proxy_only->read(assembly_id) != 0u) |
-                 (proxy_error <= lod_pixels));
+                 (!disable_assembly_proxies & (proxy_error <= lod_pixels)));
             UInt output_part_count = ite(use_proxy, assembly.w, assembly.y);
             UInt group_state_count = ite(use_proxy, group_states.y, group_states.x);
             UInt state_base = shared_instance_counts->atomic(2u)
@@ -15368,7 +15388,8 @@ static auto setup(
                     UInt base_index = direct_instance_count + slot;
                     if_(slot < shared_instance_capacity_value, [&] {
                         shared_assembly_instances->write(slot, make_uint4(
-                            assembly_id, output_base, state_base, base_index));
+                            assembly_id, output_base, state_base,
+                            base_index | ite(use_proxy, 0x80000000u, 0u)));
                         shared_assembly_instance_cone_valid->write(
                             base_index, cone_valid);
                         shared_base_transforms->write(
@@ -15444,14 +15465,15 @@ static auto setup(
         if_(id >= min(shared_instance_counts->read(0u),
                       shared_instance_capacity_value), [&] { return_(); });
         UInt4 assembly_instance = shared_assembly_instances->read(id);
+        UInt base_index = assembly_instance.w & 0x7fffffffu;
         UInt4 assembly = shared_assembly_info->read(assembly_instance.x);
         Float4 base0 = shared_base_transforms->read(
-            assembly_instance.w * 3u + 0u);
+            base_index * 3u + 0u);
         Float4 base1 = shared_base_transforms->read(
-            assembly_instance.w * 3u + 1u);
+            base_index * 3u + 1u);
         Float4 base2 = shared_base_transforms->read(
-            assembly_instance.w * 3u + 2u);
-        Float base_scale = shared_base_scales->read(assembly_instance.w);
+            base_index * 3u + 2u);
+        Float base_scale = shared_base_scales->read(base_index);
         Float4 world_assembly_bounds = transformed_sphere(
             shared_assembly_bounds->read(assembly_instance.x),
             base0, base1, base2, base_scale);
@@ -15462,8 +15484,8 @@ static auto setup(
             eye, up, height);
         UInt proxy_only = shared_assembly_proxy_only->read(
             assembly_instance.x);
-        Bool use_proxy = (assembly.w > 0u) &
-            ((proxy_only != 0u) | (source_error_pixels <= lod_pixels));
+        // Use the exact same representation that reserved the output slots.
+        Bool use_proxy = (assembly_instance.w & 0x80000000u) != 0u;
 #if NANITE_DEBUG_TIMING
         if_(assembly.w > 0u, [&] {
             if_(use_proxy, [&] {
@@ -15508,12 +15530,12 @@ static auto setup(
                 if_(part_visible, [&] {
                     shared_instances->write(output_id, make_uint4(
                         part.x, assembly_instance.z + part.z,
-                        assembly_instance.w, output_id));
+                        base_index, output_id));
                     shared_instance_parts->write(
                         output_id, make_uint2(
                             part_id, part.y &
                                 shared_assembly_instance_cone_valid->read(
-                                    assembly_instance.w)));
+                                    base_index)));
                     shared_instance_lod_bias->write(
                         output_id, selected_lod_bias);
                     vis.colors->write(
@@ -15553,7 +15575,7 @@ static auto setup(
                 }).else_([&] {
                     shared_instances->write(output_id, make_uint4(
                         INVALID, assembly_instance.z + part.z,
-                        assembly_instance.w, output_id));
+                        base_index, output_id));
                     shared_instance_parts->write(
                         output_id, make_uint2(INVALID, 0u));
                     shared_instance_lod_bias->write(output_id, 0.f);
@@ -15561,7 +15583,7 @@ static auto setup(
             }).else_([&] {
                 shared_instances->write(output_id, make_uint4(
                     INVALID, assembly_instance.z,
-                    assembly_instance.w, output_id));
+                    base_index, output_id));
                 shared_instance_parts->write(
                     output_id, make_uint2(INVALID, 0u));
                 shared_instance_lod_bias->write(output_id, 0.f);
@@ -16032,7 +16054,8 @@ static auto setup(
             Bool cone_culled = backface_cone_culled(
                 bounds, cone, eye.xyz(), axis,
                 shared_instance_parts->read(instance.w).y != 0u);
-            keep_cluster = keep_cluster & !cone_culled;
+            if (!disable_cones)
+                keep_cluster = keep_cluster & !cone_culled;
             keep_cluster = keep_cluster &
                 (pages.table->read(cluster.x) != INVALID);
 
@@ -16076,7 +16099,8 @@ static auto setup(
         Bool cone_culled = backface_cone_culled(
             bounds, cone, eye.xyz(), transformed_axis(cone.xyz(), row0, row1, row2),
             transform_cone_valid->read(info.y) != 0u);
-        if_(cone_culled, [&] { return_(); });
+        if (!disable_cones)
+            if_(cone_culled, [&] { return_(); });
 
         UInt dst = counts->atomic(0u).fetch_add(1u);
         if_(dst < uint(vis.capacity), [&] {
@@ -16159,6 +16183,17 @@ static auto setup(
                 (page_slot + cluster.y) * 256u);
             first_triangle = info.y;
         });
+
+        if (raster_unbucketed) {
+            // Diagnostic/reference path: one fixed-width draw, no bucket
+            // histogram or shared-memory prefix scan.
+            if_(active, [&] {
+                raster_bucket_clusters->write(i,
+                    make_uint4(page_base, first_triangle, triangle_count,
+                               cid * LANES));
+            });
+            return;
+        }
 
         UInt lane = thread_x();
         Shared<uint> local_buckets{64u};
@@ -16262,6 +16297,7 @@ static auto setup(
             UInt bucket = min(
                 (triangle_count - 1u) / RASTER_TRIANGLES_PER_BUCKET,
                 RASTER_TRIANGLE_BUCKET_COUNT - 1u);
+            if (raster_unbucketed) bucket = RASTER_TRIANGLE_BUCKET_COUNT - 1u;
             raster_bucket_counts->atomic(bucket).fetch_add(1u);
 #if NANITE_DEBUG_TIMING
             vis.debug_counts->atomic(10u).fetch_add(triangle_count);
@@ -16284,6 +16320,7 @@ static auto setup(
             UInt bucket = min(
                 (triangle_count - 1u) / RASTER_TRIANGLES_PER_BUCKET,
                 RASTER_TRIANGLE_BUCKET_COUNT - 1u);
+            if (raster_unbucketed) bucket = RASTER_TRIANGLE_BUCKET_COUNT - 1u;
             raster_bucket_counts->atomic(bucket).fetch_add(1u);
 #if NANITE_DEBUG_TIMING
             vis.debug_counts->atomic(11u).fetch_add(triangle_count);
@@ -16293,7 +16330,7 @@ static auto setup(
 
     auto make_hardware_draw = [
       raster_shader, &pages, &vis, raster_draw_args, raster_bucket_offsets,
-        raster_indirect_base_instance,
+        raster_indirect_base_instance, raster_unbucketed,
         visibility_id_target, depth_attachment, mesh_format, raster_state,
         width, height
     ](const Buffer<uint4> &list, uint args_record,
@@ -16354,7 +16391,7 @@ static auto setup(
         luisa::vector<RasterMesh> scene;
         scene.emplace_back(
             luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
-        if (raster_indirect_base_instance) {
+        if (raster_indirect_base_instance && !raster_unbucketed) {
             return std::move(launcher).draw_indirect_batch(
                 std::move(scene), raster_draw_args.view(),
                 RASTER_TRIANGLE_BUCKET_COUNT,
@@ -16790,6 +16827,8 @@ static auto setup(
                     const auto &chunk = scene.chunks[visible_chunk.id];
                     if (visible_chunk.aggregate ||
                         chunk.aggregate_assembly == INVALID ||
+                        (strict_lod &&
+                         visible_chunk.aggregate_error_pixels > lod_pixels) ||
                         chunk.aggregate_output_part_bound >
                             chunk.output_part_bound ||
                         chunk.aggregate_group_state_bound >
@@ -17192,7 +17231,7 @@ static auto setup(
         commands << clear_raster_buckets().dispatch(
             RASTER_TRIANGLE_BUCKET_COUNT);
         commands << hzb_cull(
-            history_valid, previous_eye, previous_fwd,
+            history_valid && !disable_occlusion, previous_eye, previous_fwd,
             previous_right, previous_up
         ).dispatch(indirect, 0u, 1u);
         commands << build_raster_bucket_offsets().dispatch(1u);
@@ -17200,7 +17239,10 @@ static auto setup(
         commands << scatter_raster_buckets(0u).dispatch(indirect, 0u, 1u);
         commands << build_raster_draw_args().dispatch(
             RASTER_TRIANGLE_BUCKET_COUNT);
-        if (raster_indirect_base_instance) {
+        if (raster_unbucketed) {
+            commands << make_hardware_draw(raster_bucket_clusters,
+                RASTER_TRIANGLE_BUCKET_COUNT - 1u, camera);
+        } else if (raster_indirect_base_instance) {
             commands << make_hardware_draw(
                 raster_bucket_clusters, 0u, camera);
         } else {
@@ -17227,7 +17269,10 @@ static auto setup(
         commands << scatter_raster_buckets(1u).dispatch(indirect, 0u, 1u);
         commands << build_raster_draw_args().dispatch(
             RASTER_TRIANGLE_BUCKET_COUNT);
-        if (raster_indirect_base_instance) {
+        if (raster_unbucketed) {
+            commands << make_hardware_draw(raster_bucket_clusters,
+                RASTER_TRIANGLE_BUCKET_COUNT - 1u, camera);
+        } else if (raster_indirect_base_instance) {
             commands << make_hardware_draw(
                 raster_bucket_clusters, 0u, camera);
         } else {
@@ -17711,7 +17756,7 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                 "Invalid streaming radius");
         if (shared)
             sort_chunk_assembly_instances_spatially(*scene->data);
-        if (shared)
+        if (shared && !env_enabled("NANITE_DISABLE_CHUNK_PROXIES"))
             build_spatial_chunk_proxies(*scene->data);
         size_t root_pool_mib = required_root_pool_mib(*scene->data);
         if (root_pool_mib > 4096u)
