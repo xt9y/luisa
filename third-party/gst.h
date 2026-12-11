@@ -33,7 +33,8 @@ using luisa::make_uint4;
 constexpr uint32_t invalid = UINT32_MAX;
 constexpr uint32_t beam_branch=UINT32_MAX-1u;
 constexpr double pi = 3.14159265358979323846;
-constexpr uint32_t spatial_samples = 6u;
+constexpr uint32_t spatial_samples = 12u;
+constexpr uint32_t group_bit=0x80000000u;
 
 struct V {
     double x{}, y{}, z{};
@@ -67,6 +68,8 @@ struct Config {
     uint32_t max_iterations=96;
     uint32_t refinement_ray_budget=48000000;
     double residual_tolerance=1.e-4;
+    bool physical_correction=true,gradient_reconstruction=true;
+    uint32_t correction_iterations=12u;
     uint32_t visibility_budget_mib=512;
 };
 struct Stats {
@@ -85,7 +88,8 @@ struct Stats {
     uint64_t visibility_triangles=0,visibility_bytes=0;
     bool visibility_available=false;
     double max_row=0.,mean_escape=0.,mean_missing=0.,mean_compression_l1=0.,max_row_closure=0.;
-    uint64_t compressed_rows=0;
+    uint64_t compressed_rows=0,correction_rays=0,correction_nodes=0;
+    double physical_residual_rms=0.,physical_residual_se=0.,correction_rms=0.;
     uint32_t shadow_pages=0,shadow_candidates=0;
     uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0,solar_branches=0;
     std::array<uint32_t,2> iterations{};
@@ -268,6 +272,7 @@ struct Transport {
     std::vector<float4> rho,emission,source_rho,source_emission;
     Visibility visibility;
     std::vector<float> quality;
+    std::vector<uint32_t> integration_count;
     std::vector<float4> first_solar,first_emission;
     std::vector<float4> basis_meta;
     std::vector<uint32_t> solar_indices;
@@ -737,7 +742,7 @@ struct Transport {
         // Allocate resolution before constructing any nodal mass. The old
         // per-chart step had no global bound and could exhaust the node table
         // on a highly segmented model even when most charts were tiny.
-        struct ChartPlan {uint32_t id,axis;double base,coarse,area;bool linear=true;};
+        struct ChartPlan {uint32_t id,axis;double base,coarse,area,importance;bool linear=true;};
         std::vector<ChartPlan> plans;plans.reserve(t.materials.size());
         double input_area=0.;
         for(uint32_t id=0;id<t.materials.size();++id){
@@ -755,7 +760,8 @@ struct Transport {
             base=std::max(base,size/16000.);
             // With a step >= twice the chart span, the chart fits in a
             // single lattice cell, at most eight nodes for both sides.
-            plans.push_back({id,a,base,std::max(base,2.*size),m.area,false});
+            double detail=std::clamp(component(span,a)/std::max(base,1.e-12),0.,3.);
+            plans.push_back({id,a,base,std::max(base,2.*size),m.area,1.+detail,false});
             m.orientation=vec4(m.normal,float(a));
         }
         // A constant chart is the degenerate grid (scale zero). Both CPU
@@ -808,7 +814,7 @@ struct Transport {
             // and upgrades with the largest reduction in spatial cell area.
             double old_step=p.linear?p.base*scales[i]:p.coarse*2.;
             double new_step=p.base*scale;
-            double benefit=p.area*std::max(0.,old_step-new_step)/p.base;
+            double benefit=p.importance*p.area*std::max(0.,old_step-new_step)/p.base;
             queue.push({benefit/double(std::max<uint64_t>(1u,cost)),scale,cost,i});
         };
         for(uint32_t i=0;i<plans.size();++i)propose(i);
@@ -942,15 +948,50 @@ struct Transport {
         // Area-proportional ray allocation concentrates integration on the
         // surfaces that occupy the image rather than tiny ornamental charts.
         std::vector<double>().swap(importance);
-        t.first_solar.resize(n);t.first_emission.resize(n);
+        t.first_solar.resize(n);t.first_emission.resize(n);t.integration_count.resize(n);
         t.col.resize(offsets.back());t.value.resize(offsets.back());
         std::vector<float> escape(n),missing(n),compression(n);
         std::atomic<uint64_t> rays{0},unmapped{0},solar_rays{0};
         std::atomic<uint32_t> compressed{0};
+        // Reserve 1/3 of the requested hemisphere budget for independent correction.
         if(uint64_t(config.refinement_ray_budget)<6ull*n)throw std::runtime_error("GST requires at least six rays per receiver node");
-        const uint32_t ray_base=std::min(12u,config.refinement_ray_budget/n);
-        const uint64_t extra_rays=config.refinement_ray_budget>uint64_t(ray_base)*n?
-            config.refinement_ray_budget-uint64_t(ray_base)*n:0u;
+        const uint64_t construction_budget=config.physical_correction&&config.max_iterations?
+            std::max<uint64_t>(6ull*n,uint64_t(config.refinement_ray_budget)*2u/3u):config.refinement_ray_budget;
+        const uint32_t ray_base=uint32_t(std::min<uint64_t>(12u,construction_budget/n));
+        const uint64_t extra_rays=construction_budget-uint64_t(ray_base)*n;
+        // Shared same-chart, same-side far-field groups. No near-field
+        // interaction is replaced by a group on geometric grounds alone.
+        struct Group {V center{};double radius=0.,area=0.;};
+        std::vector<Group> groups;
+        std::vector<uint32_t> parent(n,invalid);
+        std::vector<std::pair<uint64_t,uint32_t>> order;
+        order.reserve(n);
+        for(uint32_t i=0;i<n;++i){
+            auto &p=t.patches[i];uint32_t key=p.key;
+            uint32_t coarse=((key&16383u)>>2u)|((((key>>14u)&16383u)>>2u)<<14u)|(key&(1u<<28u));
+            order.emplace_back((uint64_t(p.material)<<32u)|coarse,i);
+        }
+        std::sort(order.begin(),order.end());
+        t.block_row={0u};
+        for(size_t begin=0;begin<order.size();){
+            size_t end=begin+1u;while(end<order.size()&&order[end].first==order[begin].first)++end;
+            if(end-begin>=2u){
+                Group g;uint32_t id=uint32_t(groups.size());
+                for(size_t j=begin;j<end;++j){
+                    auto &p=t.patches[order[j].second];g.center=g.center+p.position_sum;g.area+=p.area;
+                }
+                g.center=g.center*(1./g.area);
+                for(size_t j=begin;j<end;++j){
+                    uint32_t i=order[j].second;auto &p=t.patches[i];
+                    for(const auto &q:p.points){V d=Visibility::point(q)-g.center;g.radius=std::max(g.radius,std::sqrt(dot(d,d)));}
+                    parent[i]=id;t.block_nodes.push_back(i);t.block_weights.push_back(float(p.area/g.area));
+                }
+                groups.push_back(g);t.block_row.push_back(uint32_t(t.block_nodes.size()));
+            }
+            begin=end;
+        }
+        std::vector<std::pair<uint64_t,uint32_t>>().swap(order);
+        std::atomic<uint64_t> grouped_links{0};
         // The cap prevents one very large node monopolizing startup work.
         // Unused allocations are not charged to the measured ray count.
         auto radical_inverse=[](uint32_t x){
@@ -963,7 +1004,7 @@ struct Transport {
         };
         next_node.store(0);
         auto integrate_rows=[&]{
-            uint64_t local_rays=0,local_unmapped=0,local_solar=0;uint32_t local_compressed=0;
+            uint64_t local_rays=0,local_unmapped=0,local_solar=0,local_grouped=0;uint32_t local_compressed=0;
             std::vector<std::pair<uint32_t,double>> entries,compact;
             entries.reserve(384);compact.reserve(128);
             for(;;){
@@ -973,6 +1014,7 @@ struct Transport {
                     const auto &p=t.patches[i];
                     uint32_t quota=offsets[i+1u]-offsets[i];
                     uint32_t count=ray_base+uint32_t(std::min(500.,std::floor(double(extra_rays)*p.area/mass)));
+                    t.integration_count[i]=count;
                     // Divide directions into interleaved spatial samples;
                     // stratify radius over the whole hemisphere at each site.
                     entries.clear();compact.clear();
@@ -1035,6 +1077,23 @@ struct Transport {
                         if(!compact.empty()&&compact.back().first==e.first)compact.back().second+=e.second;
                         else compact.push_back(e);
                     }
+                    if(compact.size()>quota){
+                        V c=p.position_sum*(1./p.area);
+                        for(auto &e:compact){
+                            uint32_t g=parent[e.first];if(g==invalid)continue;
+                            V delta=groups[g].center-c;
+                            if(dot(delta,delta)>64.*groups[g].radius*groups[g].radius&&groups[g].radius>0.){
+                                e.first=g|group_bit;++local_grouped;
+                            }
+                        }
+                        std::sort(compact.begin(),compact.end(),[](auto a,auto b){return a.first<b.first;});
+                        size_t used=0;
+                        for(auto e:compact){
+                            if(used&&compact[used-1u].first==e.first)compact[used-1u].second+=e.second;
+                            else compact[used++]=e;
+                        }
+                        compact.resize(used);
+                    }
                     double retained=0.;for(auto e:compact)retained+=e.second;
                     double error=0.;
                     uint32_t at=offsets[i];
@@ -1078,7 +1137,7 @@ struct Transport {
                     t.quality[i]=float(std::clamp(std::max({lost,split,error*.5}),0.,1.));
                 }
             }
-            rays.fetch_add(local_rays);unmapped.fetch_add(local_unmapped);compressed.fetch_add(local_compressed);solar_rays.fetch_add(local_solar);
+            rays.fetch_add(local_rays);unmapped.fetch_add(local_unmapped);compressed.fetch_add(local_compressed);solar_rays.fetch_add(local_solar);grouped_links.fetch_add(local_grouped);
         };
         threads.clear();
         for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(integrate_rows);
@@ -1105,7 +1164,8 @@ struct Transport {
             if(t.quality[i]>.01f)++t.stats.unresolved_seeds;
         }
         t.row[n]=cursor;t.col.resize(cursor);t.value.resize(cursor);
-        t.block_row={0u};t.incident_row.assign(size_t(n)+1u,0u);
+        t.incident_row.assign(size_t(n)+1u,0u);
+        t.stats.far_blocks=groups.size();t.stats.compressed_pairs=grouped_links.load();
         t.stats.mean_escape=escaped_mass/mass;t.stats.mean_missing=missing_mass/mass;
         t.stats.mean_compression_l1=compression_mass/mass;
         t.stats.integrated_seeds=n;t.stats.refinement_rays=rays.load();
@@ -1248,7 +1308,15 @@ public:
             step[a]=gpu_.compile<1>([&,a,c](UInt mode){
                 UInt i=dispatch_id().x;Float4 sum=lcompute::make_float4(0.f);
                 for(auto j:lcompute::dynamic_range(row_->read(i),row_->read(i+1u)))
-                    sum+=b_[a]->read(col_->read(j))*value_->read(j);
+                    {
+                         UInt target=col_->read(j);
+                         Float4 v=lcompute::make_float4(0.f);
+                         if(sides){
+                             if_((target&group_bit)!=0u,[&]{v=block_means_->read(target&~group_bit);})
+                             .else_([&]{v=b_[a]->read(target);});
+                         }else v=b_[a]->read(target);
+                         sum+=v*value_->read(j);
+                    }
                 if(sides)for(auto j:lcompute::dynamic_range(incident_row_->read(i),incident_row_->read(i+1u)))
                     sum+=block_means_->read(incident_side_->read(j))*incident_weights_->read(j);
                 b_[c]->write(i,source(i,mode)+rho_->read(i)*sum);
@@ -1283,7 +1351,7 @@ public:
                 }
                 for(uint32_t i=0;i<n_;++i){
                     auto sum=luisa::make_float4(0.f);
-                    for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=b[t.col[j]]*t.value[j];
+                    for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=((t.col[j]&group_bit)?means[t.col[j]&~group_bit]:b[t.col[j]])*t.value[j];
                     for(uint32_t j=t.incident_row[i];j<t.incident_row[i+1u];++j)
                         sum+=means[t.incident_side[j]]*t.incident_weights[j];
                     next[i]=d[i]+t.rho[i]*sum;
