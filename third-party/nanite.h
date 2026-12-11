@@ -16252,7 +16252,17 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     require(scene.basic_instance_bounds.size()==scene.colors.size()&&
         scene.basic_instance_scales.size()==scene.colors.size(),"Missing instance bounds or scales");
     instances.reserve(scene.colors.size());
-    triangles.reserve(scene.stored_triangles);
+    auto raster_cut_enabled=[&](const Scene::BasicDraw &d) {
+        // Adaptive sources are visibility lists. Their unused uniform
+        // triangle cuts must not duplicate the active DAG's triangle IDs.
+        return !scene.basic_draws[d.source_draw].adaptive_source||
+            d.dag_group!=INVALID||d.kind==1u;
+    };
+    uint64_t raster_triangle_capacity=0u;
+    for(const auto &d:scene.basic_draws)if(raster_cut_enabled(d))
+        raster_triangle_capacity+=d.triangles;
+    require(raster_triangle_capacity<=uint64_t(INVALID)/3u,"Basic raster triangle range exceeded");
+    triangles.reserve(size_t(raster_triangle_capacity));
     uint64_t submitted_triangles=0u,padded_triangles=0u;
     for(uint draw=0u;draw<scene.basic_draws.size();++draw) {
         const auto &d=scene.basic_draws[draw];
@@ -16264,19 +16274,20 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         cut_error_cpu.push_back(d.error);
         cut_kind_cpu.push_back(d.kind);
         require(uint64_t(d.first_cluster)+d.cluster_count<=records.size(),"Invalid basic draw range");
-        require((uint64_t(triangles.size())+d.triangles)*3u<=INVALID,"Basic draw vertex range exceeded");
+        const bool raster_enabled=raster_cut_enabled(d);
+        require(!raster_enabled||(uint64_t(triangles.size())+d.triangles)*3u<=INVALID,"Basic draw vertex range exceeded");
         const uint first_vertex=narrow(triangles.size()*3u);
         const uint instance_offset=narrow(instances.size());
         for(uint i=d.first_cluster;i<d.first_cluster+d.cluster_count;++i) {
             records[i].y=instance_offset;
-            for(uint t=0;t<records[i].z;++t)triangles.push_back(i*LANES+t);
+            if(raster_enabled)for(uint t=0;t<records[i].z;++t)triangles.push_back(i*LANES+t);
         }
         args.push_back(narrow(triangles.size()*3u-first_vertex));
         args.push_back(original?narrow(source.instances.size()):0u);
         args.push_back(first_vertex);args.push_back(0u);
         draw_base_cpu.push_back(instance_offset);
         if(!original) {
-            instances.resize(instances.size()+source.instances.size(),0u);
+            if(raster_enabled)instances.resize(instances.size()+source.instances.size(),0u);
             continue;
         }
         auto ordered=source.instances;
@@ -16329,6 +16340,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     std::vector<uint64_t> raster_triangle_cost;
     for(uint draw=0u;draw<scene.basic_draws.size();++draw) {
         const auto &d=scene.basic_draws[draw];
+        if(!raster_cut_enabled(d))continue;
         const uint n=narrow(scene.basic_draws[d.source_draw].instances.size());
         const uint original_base=draw_base_cpu[draw];
         uint batches=1u;
