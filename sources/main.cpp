@@ -492,7 +492,8 @@ namespace renderer
     using ErrorShader=lc::Shader2D<lc::Image<float>,lc::Image<float>,luisa::uint2,float>;
     struct ReferenceViews {
         bool ready=false,diff_ready=false,valid=false;
-        uint32_t spp=0,source_width=0,source_height=0;
+        bool running=false;
+        uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
         int max_bounces=8;
         int spp_step=1;
         float gain=4.f;
@@ -514,7 +515,7 @@ namespace renderer
             trace=ReferenceShader{};compare=ErrorShader{};gst_shader=DrawShader{};
             preview=lc::Image<float>{};gst_hdr=lc::Image<float>{};error=lc::Image<float>{};
             mean=lc::Buffer<luisa::float4>{};
-            ready=diff_ready=valid=false;spp=0;
+            ready=diff_ready=valid=false;spp=diff_spp=0;
         }
 
         void ensure(){
@@ -611,6 +612,7 @@ namespace renderer
             }
             draw(gst_shader,gst_hdr,view);
             init::STREAM<<compare(error,gst_hdr,extent,gain).dispatch(extent);
+            diff_spp=spp;
         }
 
         void show(uint64_t texture){
@@ -622,23 +624,38 @@ namespace renderer
         }
 
         void windows(const nanite_camera &view){
+            // Global edge-triggered control. Holding Enter cannot repeatedly
+            // toggle it, and editing a text field must not start a GPU job.
+            if(!ImGui::GetIO().WantTextInput &&
+                (ImGui::IsKeyPressed(ImGuiKey_Enter,false) ||
+                 ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false))){
+                if(GI->exact_visibility())running=!running;
+            }
             bool advanced=false;
             auto advance_once=[&]{
-                if(!advanced){advance(view);advanced=true;}
+                if(running&&!advanced){
+                    advance(view);
+                    advanced=true;
+                }
             };
             ImGui::SetNextWindowCollapsed(true,ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowBgAlpha(.25f);
             if(ImGui::Begin("Path traced reference")){
                 if(!GI->exact_visibility())ImGui::TextWrapped("Unavailable: original model visibility exceeds its budget.");
                 else {
+                    ImGui::TextUnformatted(running?"Tracing | Enter to pause":"Paused | Enter to trace");
                     ImGui::SliderInt("Bounces",&max_bounces,1,16);
                     ImGui::SliderInt("SPP / frame",&spp_step,1,4);
                     if(ImGui::Button("Reset accumulation"))valid=false;
                     auto available=ImGui::GetContentRegionAvail();
                     if(available.x>1.f&&available.y>24.f){
                         advance_once();
-                        ImGui::Text("%u SPP | %u x %u | diffuse / no sky",spp,extent.x,extent.y);
-                        show(preview_texture);
+                        // While paused, do not ensure(), reset, resize, compile
+                        // or dispatch. Keep displaying the last completed image.
+                        if(ready&&spp>0u){
+                            ImGui::Text("%u SPP | %u x %u | diffuse / no sky",spp,extent.x,extent.y);
+                            show(preview_texture);
+                        }else ImGui::TextUnformatted("No reference captured yet.");
                     }
                 }
             }
@@ -648,14 +665,21 @@ namespace renderer
             if(ImGui::Begin("GST vs path tracing")){
                 if(!GI->exact_visibility())ImGui::TextWrapped("Unavailable: reference requires original model visibility.");
                 else {
+                    ImGui::TextUnformatted(running?"Tracing | Enter to pause":"Paused | Enter to trace");
                     ImGui::SliderFloat("Error gain",&gain,.25f,16.f);
                     ImGui::TextUnformatted("Linear HDR RMS: black = match, blue / magenta / white = increasing error");
                     auto available=ImGui::GetContentRegionAvail();
                     if(available.x>1.f&&available.y>24.f){
-                        advance_once();
-                        difference(view);
-                        ImGui::Text("%u reference SPP (noise and LOD differences included)",spp);
-                        show(error_texture);
+                        if(running){
+                            advance_once();
+                            if(ready&&spp>0u)difference(view);
+                        }
+                        // A cached comparison is a snapshot, not an error
+                        // against the live camera while the reference is paused.
+                        if(diff_ready&&diff_spp>0u){
+                            ImGui::Text("%u reference SPP (noise and LOD differences included)",diff_spp);
+                            show(error_texture);
+                        }else ImGui::TextUnformatted("Open this view while tracing to capture a comparison.");
                     }
                 }
             }
