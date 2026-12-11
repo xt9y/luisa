@@ -24,7 +24,7 @@
 
 namespace model
 {
-    using NaniteScene = std::unique_ptr<nanite_scene, decltype(&nanite_scene_destroy)>;
+    using NaniteScene = std::shared_ptr<nanite_scene>;
 
     static void check(int ok)
     {
@@ -51,6 +51,7 @@ namespace model
         NaniteScene _nanite{nullptr, nanite_scene_destroy};
         std::shared_ptr<openusd::RegionalReader> _reader;
         openusd::Region _region{};
+        float _spatial_chunk_size = 2.f;
         std::map<MeshKey, uint32_t> _compiled_meshes;
         std::map<uint32_t, MeshRecord> _mesh_records;
         std::vector<scene::Material> _materials;
@@ -76,7 +77,7 @@ namespace model
             if (_nanite) return;
             auto checkpoint = [&] { if (_checkpoint) _checkpoint(); };
             checkpoint();
-            float spatial_chunk_size = 2.f;
+            float spatial_chunk_size = _spatial_chunk_size;
             if (const char *value = std::getenv("NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
                 char *end = nullptr;
                 spatial_chunk_size = std::strtof(value, &end);
@@ -153,21 +154,6 @@ namespace model
                         placement.id, transform, spatial_chunk_size));
                 if (_reader) _placements.push_back(std::move(placement));
             };
-
-            // The old complete placement set and the exact same USD bounds
-            // predicate define the intersection. No transform-based dedup:
-            // coincident authored instances are legitimate separate objects.
-            if (incremental) {
-                size_t tested = 0u;
-                for (auto placement : _previous->_placements) {
-                    if ((++tested & 1023u) == 0u) checkpoint();
-                    if (!openusd::intersects(_region, placement.bounds)) continue;
-                    placement.id = placement.assembly
-                        ? copy_assembly(placement.id) : copy_mesh(placement.id);
-                    insert(std::move(placement));
-                    ++_retained;
-                }
-            }
 
             std::vector<uint32_t> meshIds, assemblyIds;
             openusd::PlacementBounds current_bounds{};
@@ -247,6 +233,48 @@ namespace model
                 if (!_added) throw std::runtime_error("USD scene contains no supported mesh instances");
             }
 
+            // Discover entering placements first. Empty expansion rings must
+            // not clone compressed geometry or rebuild the immutable scene.
+            if (incremental && _added == 0u &&
+                old->data->spatial_chunk_size == spatial_chunk_size) {
+                bool all_retained = true;
+                size_t tested = 0u;
+                for (const auto &placement : _previous->_placements) {
+                    if ((++tested & 1023u) == 0u) checkpoint();
+                    if (!openusd::intersects(_region, placement.bounds)) {
+                        all_retained = false;
+                        break;
+                    }
+                }
+                if (all_retained) {
+                    _nanite = _previous->_nanite;
+                    _compiled_meshes = _previous->_compiled_meshes;
+                    _mesh_records = _previous->_mesh_records;
+                    _materials = _previous->_materials;
+                    _material_ids = _previous->_material_ids;
+                    _assembly_ids = _previous->_assembly_ids;
+                    _placements = _previous->_placements;
+                    _retained = _placements.size();
+                    _previous.reset();
+                    _path.clear();
+                    return;
+                }
+            }
+            // The old complete placement set and the exact same USD bounds
+            // predicate define the intersection. No transform-based dedup:
+            // coincident authored instances are legitimate separate objects.
+            if (incremental) {
+                size_t tested = 0u;
+                for (auto placement : _previous->_placements) {
+                    if ((++tested & 1023u) == 0u) checkpoint();
+                    if (!openusd::intersects(_region, placement.bounds)) continue;
+                    placement.id = placement.assembly
+                        ? copy_assembly(placement.id) : copy_mesh(placement.id);
+                    insert(std::move(placement));
+                    ++_retained;
+                }
+            }
+
             // Reuse a chunk's compiled aggregate only if the multiset of
             // placements, including transforms, is exactly unchanged.
             if (incremental && old->data->spatial_chunk_size == spatial_chunk_size &&
@@ -299,8 +327,8 @@ namespace model
         explicit Scene(std::string path) : _path(std::move(path)) {}
         Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region,
               std::shared_ptr<const Scene> previous = {},
-              std::function<void()> checkpoint = {})
-            : _reader(std::move(reader)), _region(region), _previous(std::move(previous)),
+              std::function<void()> checkpoint = {}, float spatial_chunk_size = 2.f)
+            : _reader(std::move(reader)), _region(region), _spatial_chunk_size(spatial_chunk_size), _previous(std::move(previous)),
               _checkpoint(std::move(checkpoint)) {}
         void prepare() {
             _build_nanite();
