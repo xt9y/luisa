@@ -13254,7 +13254,14 @@ struct Residency {
     void set_world_requests(std::vector<uint> requested) {
         std::sort(requested.begin(), requested.end());
         requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
-        if (requested == last_world_requests) return;
+        if (requested == last_world_requests) {
+            // A missing root can become admissible after another page was
+            // evicted; a stationary parent cut still needs to retry it.
+            for (uint page : requested)
+                if (offsets[page] == INVALID && request_state[page] == 0u)
+                    refresh_priority(page);
+            return;
+        }
         auto old = std::move(last_world_requests);
         last_world_requests = std::move(requested);
         for (uint page : old) world_priority[page] = 0u;
@@ -15971,12 +15978,17 @@ static auto setup(
     };
     if (shared) {
         for (const auto &chunk : scene.chunks) {
-            total_group_states = capped_add(total_group_states,
-                std::max(chunk.group_state_bound, uint64_t(chunk.aggregate_group_state_bound)),
-                MAX_SHARED_GROUP_STATES);
-            total_root_work = capped_add(total_root_work,
-                std::max(chunk.root_work_bound, chunk.aggregate_root_work_bound),
-                MAX_SHARED_GROUP_QUEUE_ENTRIES);
+            // Synthetic parents reuse their children's source accounting.
+            // Only count their additional proxy representation, not every
+            // descendant again at each HLOD level.
+            const uint64_t states = chunk.world_children.empty() ?
+                std::max(chunk.group_state_bound, uint64_t(chunk.aggregate_group_state_bound)) :
+                chunk.aggregate_group_state_bound;
+            const uint64_t roots = chunk.world_children.empty() ?
+                std::max(chunk.root_work_bound, chunk.aggregate_root_work_bound) :
+                chunk.aggregate_root_work_bound;
+            total_group_states = capped_add(total_group_states, states, MAX_SHARED_GROUP_STATES);
+            total_root_work = capped_add(total_root_work, roots, MAX_SHARED_GROUP_QUEUE_ENTRIES);
         }
     }
     const uint shared_root_work_capacity = static_cast<uint>(
