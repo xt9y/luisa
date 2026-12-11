@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -90,9 +92,15 @@ namespace model
             NaniteScene built(nanite_scene_create(), nanite_scene_destroy);
             check(bool(built));
             material_id(scene::Material{});
-            const bool incremental = _previous && _reader &&
+            const bool reuse_compiled = _previous && _reader &&
                 _reader == _previous->_reader && _previous->_nanite;
-            const auto *old = incremental ? _previous->_nanite.get() : nullptr;
+            const bool complete_world = _reader && !(_region.radius > 0.0);
+            // A whole-world scan already visits every authored placement.
+            // Don't evaluate millions of placement bounds just to exclude
+            // the bootstrap region. Only reuse its compiled mesh/proxy data.
+            const bool incremental = reuse_compiled && !complete_world;
+            const auto *old = reuse_compiled ? _previous->_nanite.get() : nullptr;
+            std::map<uint32_t, uint32_t> old_mesh_by_new;
             std::vector<uint32_t> old_mesh(old ? old->data->assets.size() : 0u,
                                           NANITE_INVALID_ID);
             std::vector<uint32_t> old_assembly(old ? old->data->assemblies.size() : 0u,
@@ -103,7 +111,11 @@ namespace model
                 auto record = _previous->_mesh_records.find(id);
                 if (record != _previous->_mesh_records.end() && !record->second.key.first.empty()) {
                     auto found = _compiled_meshes.find(record->second.key);
-                    if (found != _compiled_meshes.end()) return mapped = found->second;
+                    if (found != _compiled_meshes.end()) {
+                        mapped = found->second;
+                        old_mesh_by_new.emplace(mapped, id);
+                        return mapped;
+                    }
                 }
                 checkpoint();
                 const auto &asset = old->data->assets.at(id);
@@ -117,6 +129,7 @@ namespace model
                     meta.vertex_count = record->second.triangles * 3u;
                 mapped = nanite_copy_mesh(built.get(), old, id, &meta);
                 check(mapped != NANITE_INVALID_ID);
+                old_mesh_by_new.emplace(mapped, id);
                 if (record != _previous->_mesh_records.end()) {
                     _mesh_records.emplace(mapped, record->second);
                     if (!record->second.key.first.empty())
@@ -154,7 +167,7 @@ namespace model
                 else
                     check(nanite_add_spatial_instance(built.get(),
                         placement.id, transform, spatial_chunk_size));
-                if (_reader) _placements.push_back(std::move(placement));
+                if (_reader && !complete_world) _placements.push_back(std::move(placement));
             };
 
             std::vector<uint32_t> meshIds, assemblyIds;
@@ -169,7 +182,7 @@ namespace model
                 if (!key.first.empty()) {
                     auto found = _compiled_meshes.find(key);
                     if (found != _compiled_meshes.end()) id = found->second;
-                    if (id == NANITE_INVALID_ID && incremental) {
+                    if (id == NANITE_INVALID_ID && reuse_compiled) {
                         auto prior = _previous->_compiled_meshes.find(key);
                         if (prior != _previous->_compiled_meshes.end())
                             id = copy_mesh(prior->second);
@@ -211,9 +224,22 @@ namespace model
                     key.emplace_back(parts[i].mesh_id, source.transform);
                 }
                 auto found = _assembly_ids.find(key);
-                uint32_t id;
+                uint32_t id = NANITE_INVALID_ID;
                 if (found != _assembly_ids.end()) id = found->second;
-                else {
+                else if (reuse_compiled) {
+                    AssemblyKey prior_key;
+                    prior_key.reserve(key.size());
+                    for (const auto &part : key) {
+                        const auto prior = old_mesh_by_new.find(part.first);
+                        if (prior == old_mesh_by_new.end()) break;
+                        prior_key.emplace_back(prior->second, part.second);
+                    }
+                    if (prior_key.size() == key.size()) {
+                        const auto prior = _previous->_assembly_ids.find(prior_key);
+                        if (prior != _previous->_assembly_ids.end()) id = copy_assembly(prior->second);
+                    }
+                }
+                if (id == NANITE_INVALID_ID) {
                     id = nanite_add_assembly(built.get(), parts.data(), parts.size());
                     check(id != NANITE_INVALID_ID);
                     _assembly_ids.emplace(std::move(key), id);
@@ -279,7 +305,7 @@ namespace model
 
             // Reuse a chunk's compiled aggregate only if the multiset of
             // placements, including transforms, is exactly unchanged.
-            if (incremental && old->data->spatial_chunk_size == spatial_chunk_size &&
+            if (reuse_compiled && old->data->spatial_chunk_size == spatial_chunk_size &&
                 !std::getenv("NANITE_DISABLE_CHUNK_PROXIES")) {
                 auto &dst = *built->data;
                 for (const auto &[cell, index] : dst.spatial_chunks) {
@@ -334,11 +360,18 @@ namespace model
             : _reader(std::move(reader)), _region(region), _spatial_chunk_size(spatial_chunk_size), _previous(std::move(previous)),
               _checkpoint(std::move(checkpoint)) {}
         void prepare() {
+            const auto begin = std::chrono::steady_clock::now();
             _build_nanite();
+            const auto imported = std::chrono::steady_clock::now();
             if (_checkpoint) _checkpoint();
             check(nanite_prepare_scene(_nanite.get()));
             if (_checkpoint) _checkpoint();
             _checkpoint = {};
+            if (_reader && !(_region.radius > 0.0))
+                std::fprintf(stderr, "[world] import + mesh hierarchies %.1f ms; chunk proxy preparation %.1f ms; %zu reused meshes\n",
+                    std::chrono::duration<double, std::milli>(imported - begin).count(),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - imported).count(),
+                    _reused_meshes);
         }
         bool empty() const noexcept { return _retained + _added == 0; }
         size_t retained() const noexcept { return _retained; }
