@@ -5,6 +5,10 @@
 #include <array>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
+#ifndef GLFW_INCLUDE_NONE
+#define GLFW_INCLUDE_NONE
+#endif
+#include <GLFW/glfw3.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -140,6 +144,10 @@ namespace init
         WINDOW = new luisa::compute::ImGuiWindow(
             GPU, STREAM, "Luisa", CONFIG
         );
+
+        // Use the OS work area, preserving title bar, borders and taskbar.
+        // Never attach the window to a monitor (exclusive fullscreen).
+        glfwMaximizeWindow(WINDOW->handle());
 
         WINDOW->with_context([] {
             ImGui::GetIO().ConfigWindowsResizeFromEdges = true;
