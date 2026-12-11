@@ -20,6 +20,7 @@
 #include <nanite.h>
 #undef NANITE_IMPLEMENTATION
 #include "sources/world_archive.h"
+#include "sources/world_spool.h"
 
 #define OPENUSD_IMPLEMENTATION
 #include <openusd.h>
@@ -56,6 +57,7 @@ namespace model
         openusd::Region _region{};
         uint64_t _reader_revision{};
         bool _archive_cook = false;
+        std::string _cook_destination;
         float _spatial_chunk_size = 2.f;
         std::map<MeshKey, uint32_t> _compiled_meshes;
         std::map<uint32_t, MeshRecord> _mesh_records;
@@ -102,6 +104,11 @@ namespace model
             check(bool(built));
             built->data->load_progress = _load_progress;
             built->data->archive_cook = _archive_cook;
+            std::unique_ptr<world_spool::Cook> spool;
+            if (_archive_cook) {
+                spool = std::make_unique<world_spool::Cook>(_cook_destination);
+                spool->bind(*built->data);
+            }
             material_id(scene::Material{});
             const bool reuse_compiled = _previous && _reader &&
                 _reader == _previous->_reader && _previous->_nanite;
@@ -216,6 +223,7 @@ namespace model
                     std::copy(material.base_color.begin(), material.base_color.end(), mesh.base_color);
                     id = nanite_add_mesh(built.get(), &mesh);
                     check(id != NANITE_INVALID_ID);
+                    if (spool) spool->drain_pages(*built->data);
                     _mesh_records.emplace(id, MeshRecord{key,
                         (mesh.indices ? mesh.index_count : mesh.vertex_count) / 3u});
                     if (!key.first.empty()) _compiled_meshes.emplace(key, id);
@@ -257,6 +265,7 @@ namespace model
                 if (id == NANITE_INVALID_ID) {
                     id = nanite_add_assembly(built.get(), parts.data(), parts.size());
                     check(id != NANITE_INVALID_ID);
+                    if (spool) spool->drain_pages(*built->data);
                     _assembly_ids.emplace(std::move(key), id);
                 }
                 assemblyIds.push_back(id);
@@ -274,6 +283,12 @@ namespace model
                 openusd::stream_scene_hierarchical(_path.c_str(), receive_mesh,
                     receive_instance, receive_assembly, receive_assembly_instance);
                 if (!_added) throw std::runtime_error("USD scene contains no supported mesh instances");
+            }
+
+            if (spool) {
+                if (_load_progress) _load_progress("Finalizing disk-backed placements", 0u, 0u);
+                spool->finish(*built->data, _checkpoint);
+                spool.reset();
             }
 
             // Discover entering placements first. Empty expansion rings must
@@ -389,9 +404,10 @@ namespace model
             _observer = std::move(observer);
             _load_progress = std::move(progress);
         }
-        void set_archive_cook() {
+        void set_archive_cook(std::string destination) {
             if (_nanite) throw std::runtime_error("Archive cook must be selected before preparing the scene");
             _archive_cook = true;
+            _cook_destination = std::move(destination);
         }
         void prepare() {
             const auto begin = std::chrono::steady_clock::now();
