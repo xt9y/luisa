@@ -766,6 +766,30 @@ namespace init
             } else throw std::runtime_error("NANITE_WORLD_LOAD must be background, startup or regional");
         }
         std::array<float, 3> spawn{};
+        // JungleRuins temple overlook. Y is elevation; north is -Z,
+        // west is -X. Keep benchmark and other scene defaults unchanged.
+        const bool temple_spawn = !benchmark &&
+            std::string(MODEL_PATH).find("JungleRuins") != std::string::npos;
+        if (temple_spawn) {
+            spawn = {72.f, 20.f, -100.f};
+            EXPLICIT_SPAWN = true;
+        }
+        float spawn_yaw = std::atan2(-.7f, .3f);
+        float spawn_pitch = -0.5235987756f;
+        bool spawn_rotation = temple_spawn;
+        if (const char *value = std::getenv("NANITE_START_ROTATION"); value && *value && !benchmark) {
+            char *end = nullptr;
+            const float yaw_degrees = std::strtof(value, &end);
+            if (end == value || *end != ',' || !std::isfinite(yaw_degrees))
+                throw std::runtime_error("NANITE_START_ROTATION must be yaw,pitch in degrees");
+            const char *pitch_start = end + 1;
+            const float pitch_degrees = std::strtof(pitch_start, &end);
+            if (end == pitch_start || *end != '\0' || !std::isfinite(pitch_degrees))
+                throw std::runtime_error("NANITE_START_ROTATION must be yaw,pitch in degrees");
+            spawn_yaw = std::remainder(yaw_degrees, 360.f) * 0.01745329252f;
+            spawn_pitch = std::clamp(pitch_degrees * 0.01745329252f, -1.55f, 1.55f);
+            spawn_rotation = true;
+        }
         if (const char *value = std::getenv("NANITE_START_POSITION"); value && *value) {
             EXPLICIT_SPAWN = true;
             const char *cursor = value;
@@ -880,6 +904,10 @@ namespace init
             NANITE->info = renderer::SCENE_INFO;
             renderer::CAMERA = new Camera(renderer::SCENE_INFO);
             renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
+            if (spawn_rotation) {
+                renderer::CAMERA->yaw = spawn_yaw;
+                renderer::CAMERA->pitch = spawn_pitch;
+            }
             REGION_STATUS = "Waiting for first frame";
             return true;
         }
@@ -953,6 +981,10 @@ namespace init
                 pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
         } else if (EXPLICIT_SPAWN) {
             renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
+        }
+        if (spawn_rotation) {
+            renderer::CAMERA->yaw = spawn_yaw;
+            renderer::CAMERA->pitch = spawn_pitch;
         }
         REGION_STATUS = WORLD_LOADED ? "Complete model in memory" : "Ready";
         publish_loading_progress();
