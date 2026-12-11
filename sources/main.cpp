@@ -5,10 +5,12 @@
 #include <array>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
+#ifndef _WIN32
 #ifndef GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_NONE
 #endif
 #include <GLFW/glfw3.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -147,7 +149,26 @@ namespace init
 
         // Use the OS work area, preserving title bar, borders and taskbar.
         // Never attach the window to a monitor (exclusive fullscreen).
+#ifdef _WIN32
+        // GLFW is private to the installed Windows GUI DLL. Maximize our
+        // own native window without importing GLFW symbols into the app.
+        struct WindowSearch { DWORD pid; HWND window; };
+        WindowSearch search{GetCurrentProcessId(), nullptr};
+        EnumWindows([](HWND hwnd, LPARAM context) -> BOOL {
+            auto &state = *reinterpret_cast<WindowSearch *>(context);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != state.pid || !IsWindowVisible(hwnd)) return TRUE;
+            wchar_t title[32]{};
+            GetWindowTextW(hwnd, title, 32);
+            if (lstrcmpW(title, L"Luisa") != 0) return TRUE;
+            state.window = hwnd;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&search));
+        if (search.window) ShowWindow(search.window, SW_MAXIMIZE);
+#else
         glfwMaximizeWindow(WINDOW->handle());
+#endif
 
         WINDOW->with_context([] {
             ImGui::GetIO().ConfigWindowsResizeFromEdges = true;
