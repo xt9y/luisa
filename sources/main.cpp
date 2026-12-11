@@ -208,10 +208,17 @@ namespace init
                     std::fprintf(stderr, "[world] full CPU import %.1f ms; %zu placements; preparing GPU resources\n",
                         cpu_ms, result.scene->retained() + result.scene->added());
                     const auto gpu_begin = std::chrono::steady_clock::now();
-                    auto upload_stream = GPU.create_stream(luisa::compute::StreamTag::GRAPHICS);
-                    result.renderer.reset(nanite_create_with_upload_stream(result.scene->get(), &GPU,
-                        &STREAM, &upload_stream, &config));
-                    model::check(bool(result.renderer));
+                    try {
+                        auto upload_stream = GPU.create_stream(luisa::compute::StreamTag::GRAPHICS);
+                        result.renderer.reset(nanite_create_with_upload_stream(result.scene->get(), &GPU,
+                            &STREAM, &upload_stream, &config));
+                        model::check(bool(result.renderer));
+                    } catch (const std::exception &error) {
+                        // Do not discard the completed CPU import if an older
+                        // backend cannot initialize resources on another stream.
+                        std::fprintf(stderr, "[world] background GPU initialization failed: %s; retaining prepared CPU scene for render-thread setup\n",
+                            error.what());
+                    }
                     result.gpu_milliseconds = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - gpu_begin).count();
                 }
@@ -434,6 +441,10 @@ namespace renderer
             if (init::ACTIVE_SOURCE)
                 ImGui::Text("Placements: %zu", init::ACTIVE_SOURCE->retained() + init::ACTIVE_SOURCE->added());
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
+            if (init::WORLD_LOADED) {
+                ImGui::Text("Source triangles: %zu | pages: %zu", init::NANITE->info.source_triangles, init::NANITE->info.pages);
+                ImGui::TextUnformatted("Chunks control LOD; model import is finished");
+            }
             if (!init::FULL_WORLD_MODE) {
                 int distance = int(init::CHUNK_RADIUS);
                 if (ImGui::SliderInt("Background expansion rings", &distance, 2, 128))
@@ -822,8 +833,8 @@ static void service_world_region()
                 }
                 const auto shared_cells = world_chunks::overlap(ACTIVE_WINDOW, prepared.window);
                 if (prepared.full_world) {
-                    std::fprintf(stderr, "[world] complete model: %zu placements (%zu retained, %zu new); CPU=%.1f ms GPU background=%.1f ms handoff=%.1f ms\n",
-                        prepared.scene->retained() + prepared.scene->added(), prepared.scene->retained(), prepared.scene->added(),
+                    std::fprintf(stderr, "[world] complete model: %zu placements; %zu reused compiled meshes; CPU=%.1f ms GPU background=%.1f ms handoff=%.1f ms\n",
+                        prepared.scene->retained() + prepared.scene->added(), prepared.scene->reused_meshes(),
                         prepared.milliseconds, prepared.gpu_milliseconds, std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - begin).count());
                 } else std::fprintf(stderr,
