@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 4u; // bounded macrocell proxy cook
+    inline constexpr uint32_t version = 5u; // separate metadata and mapped payload ranges
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -94,11 +94,24 @@ namespace world_archive {
     };
 
     struct Writer {
-        std::ofstream out;
-        explicit Writer(const std::filesystem::path &path)
-            : out(path, std::ios::binary | std::ios::trunc) {
-            check(bool(out), "Cannot create Nanite world archive");
+        std::ofstream out, payload;
+        explicit Writer(const std::filesystem::path &metadata, const std::filesystem::path &path)
+            : out(metadata, std::ios::binary | std::ios::trunc),
+              payload(path, std::ios::binary | std::ios::trunc) {
+            check(bool(out) && bool(payload), "Cannot create Nanite world archive");
         }
+        uint64_t payload_offset() {
+            const auto pos = payload.tellp();
+            check(pos >= std::streampos(0), "Cannot locate archive payload");
+            return uint64_t(std::streamoff(pos));
+        }
+        void payload_bytes(const void *src, size_t n) {
+            if (!n) return;
+            check(n <= size_t(std::numeric_limits<std::streamsize>::max()), "Archive payload too large");
+            payload.write(static_cast<const char *>(src), std::streamsize(n));
+            check(bool(payload), "Nanite payload write failed");
+        }
+        template<class T> void payload_scalar(const T &v) { payload_bytes(&v, sizeof(v)); }
         void bytes(const void *src, size_t n) {
             if (!n) return;
             check(n <= size_t(std::numeric_limits<std::streamsize>::max()), "Archive write too large");
@@ -123,18 +136,18 @@ namespace world_archive {
             static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 64u);
             const auto view = mapped.empty() ? std::span<const T>{owned} : mapped;
             scalar(uint64_t(view.size()));
-            const auto pos = out.tellp();
-            check(pos >= std::streampos(0), "Cannot align archived placement array");
-            const auto offset = uint64_t(std::streamoff(pos));
+            const auto offset = payload_offset();
             const size_t padding = (alignof(T) - offset % alignof(T)) % alignof(T);
             const std::array<unsigned char, 64> zeros{};
-            bytes(zeros.data(), padding);
-            bytes(view.data(), view.size_bytes());
+            payload_bytes(zeros.data(), padding);
+            scalar(payload_offset());
+            payload_bytes(view.data(), view.size_bytes());
         }
         void page(Page &p) {
             values(p.count, p.depth, p.pinned);
             scalar(uint64_t(p.bytes_size()));
-            bytes(p.bytes_data(), p.bytes_size());
+            scalar(payload_offset());
+            payload_bytes(p.bytes_data(), p.bytes_size());
         }
         void cells(std::map<std::array<int64_t,3>, uint> &cells) {
             scalar(uint64_t(cells.size()));
@@ -145,6 +158,13 @@ namespace world_archive {
     struct Reader {
         const unsigned char *p;
         size_t remaining;
+        const unsigned char *payload_base{};
+        size_t payload_limit{};
+        const unsigned char *range(uint64_t offset, size_t bytes) const {
+            check(payload_base && offset <= payload_limit &&
+                  bytes <= payload_limit - size_t(offset), "Invalid archive payload range");
+            return payload_base + size_t(offset);
+        }
         const unsigned char *take(size_t n) {
             check(n <= remaining, "Truncated Nanite world archive");
             const auto *result = p;
@@ -181,20 +201,22 @@ namespace world_archive {
         }
         template<class T> void placements(std::vector<T> &owned, std::span<const T> &mapped) {
             static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 64u);
-            const auto n = count(sizeof(T));
-            const auto address = reinterpret_cast<uintptr_t>(p);
-            const size_t padding = (alignof(T) - address % alignof(T)) % alignof(T);
-            take(padding);
-            const auto *src = take(n * sizeof(T));
+            uint64_t n{}, offset{};
+            values(n, offset);
+            check(n <= std::numeric_limits<size_t>::max() / sizeof(T) &&
+                  offset % alignof(T) == 0u, "Invalid archive placement range");
+            const auto *src = range(offset, size_t(n) * sizeof(T));
             owned.clear();
-            mapped = std::span<const T>{reinterpret_cast<const T *>(src), n};
+            mapped = std::span<const T>{reinterpret_cast<const T *>(src), size_t(n)};
         }
         void page(Page &p) {
             values(p.count, p.depth, p.pinned);
-            const auto n = count(1u);
-            check(p.count != 0u && n != 0u, "Invalid archived geometry page");
-            p.mapped_bytes = take(n);
-            p.mapped_size = n;
+            uint64_t n{}, offset{};
+            values(n, offset);
+            check(p.count != 0u && n != 0u && n <= std::numeric_limits<size_t>::max(),
+                  "Invalid archived geometry page");
+            p.mapped_bytes = range(offset, size_t(n));
+            p.mapped_size = size_t(n);
         }
         void cells(std::map<std::array<int64_t,3>, uint> &cells) {
             const auto n = count(sizeof(std::array<int64_t,3>) + sizeof(uint));
@@ -270,16 +292,34 @@ namespace world_archive {
         check(std::endian::native == std::endian::little, "Archive requires little endian");
         auto target = std::filesystem::path(path);
         auto temporary = target; temporary += ".tmp";
+        auto metadata = target; metadata += ".index.tmp";
         try {
-            Writer w(temporary);
-            w.scalar(magic); w.scalar(version); w.scalar(abi);
-            w.scalar(source.data->spatial_chunk_size);
+            Writer w(metadata, temporary);
+            w.payload_scalar(magic); w.payload_scalar(version); w.payload_scalar(abi);
+            w.payload_scalar(source.data->spatial_chunk_size);
+            const auto offset_field = w.payload_offset();
+            w.payload_scalar(uint64_t(0));
             for (auto &chunk : source.data->chunks)
                 build_candidate_block_bounds(*source.data, chunk,
                     chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
             scene(w, *source.data);
             w.out.flush(); check(bool(w.out), "Archive flush failed");
             w.out.close(); check(bool(w.out), "Archive close failed");
+            const auto index_offset = w.payload_offset();
+            std::ifstream index(metadata, std::ios::binary);
+            check(bool(index), "Cannot reopen archive index");
+            std::vector<char> transfer(1024u * 1024u);
+            while (index) {
+                index.read(transfer.data(), std::streamsize(transfer.size()));
+                w.payload_bytes(transfer.data(), size_t(index.gcount()));
+            }
+            check(index.eof() && !index.bad(), "Archive index read failed");
+            index.close();
+            w.payload.seekp(std::streamoff(offset_field));
+            w.payload_scalar(index_offset);
+            w.payload.flush(); check(bool(w.payload), "Archive payload flush failed");
+            w.payload.close(); check(bool(w.payload), "Archive payload close failed");
+            std::filesystem::remove(metadata);
 #ifdef _WIN32
             check(MoveFileExW(temporary.wstring().c_str(), target.wstring().c_str(),
                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0,
@@ -289,6 +329,7 @@ namespace world_archive {
 #endif
         } catch (...) {
             std::error_code ec; std::filesystem::remove(temporary, ec);
+            std::filesystem::remove(metadata, ec);
             throw;
         }
     }
@@ -327,6 +368,14 @@ namespace world_archive {
               "Incompatible Nanite world archive; rebuild it with this executable");
         float chunk_size{};
         r.scalar(chunk_size);
+        uint64_t index_offset{};
+        r.scalar(index_offset);
+        check(index_offset >= size_t(r.p - mapping.data) && index_offset < mapping.size,
+              "Invalid archive index offset");
+        r.p = mapping.data + size_t(index_offset);
+        r.remaining = mapping.size - size_t(index_offset);
+        r.payload_base = mapping.data;
+        r.payload_limit = size_t(index_offset);
         auto result = std::shared_ptr<nanite_scene>(nanite_scene_create(), nanite_scene_destroy);
         check(bool(result), "Cannot allocate Nanite archive scene");
         result->data->archive_backing = mapping.owner;
