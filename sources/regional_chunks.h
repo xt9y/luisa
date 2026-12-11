@@ -16,7 +16,7 @@ inline Cells sphere(Cell center,uint32_t radius) {
     return result;
 }
 inline fs::path directory(const std::string &archive,float size) {
-    return fs::path(archive+".chunks-v2") / std::to_string(std::bit_cast<uint32_t>(size));
+    return fs::path(archive+".chunks-v3") / std::to_string(std::bit_cast<uint32_t>(size));
 }
 inline fs::path entry(const fs::path &dir,const Cell &cell) {
     return dir/(std::to_string(cell[0])+"_"+std::to_string(cell[1])+"_"+std::to_string(cell[2])+".cell");

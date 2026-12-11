@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 10u; // exact 3D source-only chunk archive
+    inline constexpr uint32_t version = 11u; // source geometry plus crack-free hierarchy cuts
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -282,8 +282,12 @@ namespace world_archive {
         uint64_t offset{}, size{};
         uint32_t count{};
     };
+    struct BasicCutRecord {
+        uint64_t offset{},count{};
+        float error{};
+    };
     struct BasicAssetRecord {
-        uint64_t cluster_offset{}, cluster_count{}, page_offset{}, page_count{};
+        uint64_t cluster_offset{}, cluster_count{}, page_offset{}, page_count{},cut_offset{},cut_count{};
         uint32_t material{};
         std::array<float,4> color{};
     };
@@ -326,8 +330,36 @@ namespace world_archive {
                 if(!s.shared_mesh_usage[id])continue;
                 const auto &a=s.assets[id];
                 auto &record=assets[id];
-                check(a.levels==1u && !a.voxel_proxy,"Unexpected LOD in basic archive");
-                for(const auto &c:a.clusters)check(c.refined==INVALID,"Unexpected refinement");
+                check(a.levels>=1u && !a.voxel_proxy,"Invalid source hierarchy");
+                // Complete cuts through the meshoptimizer DAG. All parents
+                // of a refined group are above it in depth, so a uniform
+                // depth cut preserves shared group boundaries.
+                std::vector<BasicCutRecord> cuts;
+                uint64_t previous_triangles=std::numeric_limits<uint64_t>::max();
+                float previous_error=0.f;
+                for(uint depth=0u;depth<a.levels;++depth) {
+                    if(checkpoint)checkpoint();
+                    auto active=[&](uint g){return a.parents[g].empty()||uint(a.groups[g].depth)>=depth;};
+                    std::vector<uint> selected;
+                    uint64_t triangles=0u;
+                    float error=0.f;
+                    for(uint id=0u;id<a.clusters.size();++id) {
+                        const auto &c=a.clusters[id];
+                        if(!active(c.page)||(c.refined!=INVALID&&active(c.refined)))continue;
+                        selected.push_back(id);triangles+=c.triangles;
+                        error=std::max(error,c.bounds.error);
+                    }
+                    check(!selected.empty(),"Empty hierarchy cut");
+                    if(depth==0u) {
+                        for(uint id:selected)check(a.clusters[id].refined==INVALID,"Source cut is not exact");
+                        error=0.f;
+                    } else if(!std::isfinite(error)||error<0.f||triangles>=previous_triangles)continue;
+                    error=std::max(error,previous_error);
+                    cuts.push_back({basic_write_span(w,std::span<const uint>{selected}),selected.size(),error});
+                    previous_triangles=triangles;previous_error=error;
+                }
+                record.cut_offset=basic_write_span(w,std::span<const BasicCutRecord>{cuts});
+                record.cut_count=cuts.size();
                 record.cluster_offset=basic_write_span(w,std::span<const Cluster>{a.clusters});
                 record.cluster_count=a.clusters.size();
                 record.material=a.material;
@@ -336,7 +368,7 @@ namespace world_archive {
                 pages.reserve(a.groups.size());
                 for(size_t i=0;i<a.groups.size();++i) {
                     const auto &p=s.pages.at(a.page_base+i);
-                    check(p.pinned&&p.count&&p.bytes_size(),"Invalid source page");
+                    check(p.count&&p.bytes_size(),"Invalid hierarchy page");
                     pages.push_back({w.payload_offset(),p.bytes_size(),p.count});
                     w.payload_bytes(p.bytes_data(),p.bytes_size());
                 }
@@ -447,6 +479,7 @@ namespace world_archive {
             uint material{};
             std::array<float,4> color{};
             std::array<double,3> lo{},hi{};
+            std::span<const BasicCutRecord> cuts;
         };
         uint64_t page_bytes=0u;
         const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
@@ -476,7 +509,8 @@ namespace world_archive {
             const auto &a=archive->assets[id];
             Mesh mesh{narrow(s.pages.size()),
                 archive->span<Cluster>(a.cluster_offset,a.cluster_count),a.material,a.color};
-            check(!mesh.clusters.empty()&&a.page_count,"Missing basic mesh data");
+            mesh.cuts=archive->span<BasicCutRecord>(a.cut_offset,a.cut_count);
+            check(!mesh.clusters.empty()&&a.page_count&&!mesh.cuts.empty(),"Missing hierarchy data");
             mesh.lo.fill(std::numeric_limits<double>::infinity());
             mesh.hi.fill(-std::numeric_limits<double>::infinity());
             for(const auto &c:mesh.clusters) {
@@ -503,7 +537,7 @@ namespace world_archive {
                 if(g.page_count!=records.size()||g.clusters.size()!=mesh.clusters.size())continue;
                 bool same=std::equal(g.clusters.begin(),g.clusters.end(),mesh.clusters.begin(),
                     [](const Cluster &x,const Cluster &y){
-                        return x.page==y.page&&x.local==y.local&&x.triangles==y.triangles&&x.refined==y.refined;
+                        return x.page==y.page&&x.local==y.local&&x.triangles==y.triangles&&x.refined==y.refined&&x.bounds.error==y.bounds.error;
                     });
                 for(size_t j=0;same&&j<records.size();++j) {
                     const auto &p=records[j];const auto &old=s.pages[g.page_base+j];
@@ -568,22 +602,32 @@ namespace world_archive {
                 const double pad=1.e-4+1.e-6*std::max({std::abs(world[0]),std::abs(world[1]),std::abs(world[2])});
                 const float reach=float(std::sqrt(half[0]*half[0]+half[1]*half[1]+half[2]*half[2])+pad);
                 s.basic_instance_bounds.push_back(f4(float(world[0]),float(world[1]),float(world[2]),reach));
+                double frobenius=0.;
+                for(unsigned row=0;row<3;++row)for(unsigned k=0;k<3;++k)
+                    frobenius+=double(p.transform[row*4+k])*p.transform[row*4+k];
+                s.basic_instance_scales.push_back(float(std::sqrt(frobenius)*1.00001));
                 auto [draw_it,inserted]=draw_by_page.try_emplace(mesh.page_base,narrow(s.basic_draws.size()));
                 if(inserted) {
-                    const uint first=narrow(s.clusters.size());
-                    check(mesh.clusters.size()<=size_t(INVALID)/LANES-first,
-                          "Unique prototype visibility ID range exceeded");
-                    s.basic_draws.push_back({first,narrow(mesh.clusters.size()),0u,{}});
-                    auto &draw=s.basic_draws.back();
-                    for(const auto &c:mesh.clusters) {
-                        check(c.refined==INVALID,"Unexpected simplified cluster");
-                        s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
-                        // Representative transform for legacy cluster debug;
-                        // actual instance transform comes from the draw list.
-                        s.cluster_info.push_back(u4(c.triangles,instance_id,0u,mesh.material));
-                        draw.triangles+=c.triangles;
+                    const uint source=narrow(s.basic_draws.size());
+                    for(uint level=0u;level<mesh.cuts.size();++level) {
+                        const auto &cut=mesh.cuts[level];
+                        const auto selected=archive->span<uint>(cut.offset,cut.count);
+                        const uint first=narrow(s.clusters.size());
+                        check(!selected.empty()&&selected.size()<=size_t(INVALID)/LANES-first,
+                              "Unique prototype visibility ID range exceeded");
+                        s.basic_draws.push_back({first,narrow(selected.size()),0u,{},cut.error,
+                            level==0u?narrow(mesh.cuts.size()):0u,source});
+                        auto &draw=s.basic_draws.back();
+                        for(uint id:selected) {
+                            check(id<mesh.clusters.size(),"Invalid cut cluster");
+                            const auto &c=mesh.clusters[id];
+                            if(level==0u)check(c.refined==INVALID,"Source cut changed");
+                            s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
+                            s.cluster_info.push_back(u4(c.triangles,instance_id,level,mesh.material));
+                            draw.triangles+=c.triangles;
+                        }
+                        s.stored_triangles+=draw.triangles;
                     }
-                    s.stored_triangles+=draw.triangles;
                 }
                 auto &draw=s.basic_draws.at(draw_it->second);
                 draw.instances.push_back(instance_id);

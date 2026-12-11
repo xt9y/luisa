@@ -12184,10 +12184,16 @@ struct Scene {
     struct BasicDraw {
         uint first_cluster{},cluster_count{};
         uint64_t triangles{};
-        std::vector<uint> instances;
+        std::vector<uint> instances; // only source cut owns placements
+        float error{};
+        uint cut_count=1u;
+        uint source_draw=INVALID;
     };
     std::vector<BasicDraw> basic_draws;
     std::vector<float4> basic_instance_bounds;
+    std::vector<float> basic_instance_scales;
+    bool basic_hierarchy_cook=false;
+    float basic_lock_cell=0.f;
     // The cooker owns these callbacks only until the placement and page
     // streams are finalized. Bounds and capacity accounting stay unchanged.
     std::function<void(uint, const ChunkInstance &)> spool_instance;
@@ -12485,13 +12491,25 @@ static Asset cluster(
 
     auto config = nanite_clodDefaultConfig(LANES);
 
-    config.simplify_ratio = 1.f;
+    config.simplify_ratio = scene.basic_hierarchy_cook ? .5f : 1.f;
     config.simplify_permissive = false;
     config.simplify_fallback_sloppy = false;
     if (const char *sloppy = std::getenv(
             "NANITE_DEBUG_SLOPPY_FALLBACK"))
         config.simplify_fallback_sloppy = std::strcmp(sloppy, "1") == 0;
     config.optimize_bounds = true;
+    std::vector<unsigned char> border_locks;
+    if(scene.basic_hierarchy_cook&&scene.basic_lock_cell>0.f) {
+        border_locks.resize(p.vertex_count,0u);
+        const float epsilon=std::max(1.e-5f,scene.basic_lock_cell*1.e-6f);
+        for(size_t i=0;i<p.vertex_count;++i)
+            for(unsigned k=0;k<3;++k) {
+                const float v=positions[i*3u+k];
+                if(std::abs(v)<=epsilon||std::abs(v-scene.basic_lock_cell)<=epsilon)
+                    border_locks[i]|=nanite_meshopt_SimplifyVertex_Lock;
+            }
+        mesh.vertex_lock=border_locks.data();
+    }
 
     std::vector<uint> root_vertex_remap(p.vertex_count, INVALID);
 
@@ -12505,7 +12523,7 @@ static Asset cluster(
         // A terminal group is a root representation in this DAG. Retain its
         // compact triangle soup so assemblies can build a shared, coarser
         // hierarchy across their mesh parts without keeping source meshes.
-        if (group.simplified.error == FLT_MAX) {
+        if (scene.basic_hierarchy_cook ? group.depth==0 : group.simplified.error == FLT_MAX) {
             for (size_t j = 0u; j < count; ++j) {
                 const auto &cluster = cs[j];
                 for (size_t k = 0u; k < cluster.index_count; ++k) {

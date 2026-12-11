@@ -133,7 +133,9 @@ class Cooker {
         mesh.material_id=material;
         mesh.double_sided=flags&1u;
         std::copy(b.color.begin(),b.color.end(),mesh.base_color);
+        target->data->basic_lock_cell=float(size);
         const uint id=nanite_add_mesh(target,&mesh);
+        target->data->basic_lock_cell=0.f;
         if(id==INVALID)throw std::runtime_error(nanite_error());
         // Baked chunks are terminal placements, never input to another bake.
         auto &asset=target->data->assets[id];
@@ -179,6 +181,7 @@ public:
          checkpoint(std::move(check_progress)),wanted(cells) {
         require(std::isfinite(size)&&size>0.,"Invalid basic chunk size");
         target->data->spatial_chunk_size=cell_size;
+        target->data->basic_hierarchy_cook=true;
     }
     // Keep source triangles unclustered until a contained instance needs
     // them. Large terrain is clipped before any cluster construction.
