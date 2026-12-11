@@ -230,7 +230,7 @@ namespace init
         reader->release_stage();
         if (checkpoint) checkpoint();
         if (progress) progress->report("Writing compiled world archive");
-        world_archive::write(destination, *scene.get());
+        world_archive::write(destination, *scene.get(), checkpoint);
         std::fprintf(stderr, "[archive] wrote %s in %.1f ms\n", destination.c_str(),
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - begin).count());
