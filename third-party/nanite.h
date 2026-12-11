@@ -11754,6 +11754,16 @@ constexpr uint RASTER_TRIANGLES_PER_BUCKET =
 
 struct Page {
     std::vector<unsigned char> compressed;
+    // Runtime world archives map compressed detail pages directly from disk.
+    // The owning Scene retains the mapping for every asynchronous decode.
+    const unsigned char *mapped_bytes{};
+    size_t mapped_size{};
+    const unsigned char *bytes_data() const noexcept {
+        return mapped_bytes ? mapped_bytes : compressed.data();
+    }
+    size_t bytes_size() const noexcept {
+        return mapped_bytes ? mapped_size : compressed.size();
+    }
 
     uint count = 0;
     uint depth = 0;
@@ -12108,6 +12118,7 @@ struct DebugMeshInstance {
 #endif
 
 struct Scene {
+    std::shared_ptr<void> archive_backing;
     std::function<void(const char *, uint64_t, uint64_t)> load_progress;
     // Runtime aggregates are optional; source instancing remains authoritative.
     size_t spatial_proxy_bytes = 0u;
@@ -13066,7 +13077,7 @@ struct Residency {
                 require(offset <= staging.size() && words <= staging.size() - offset,
                         "Root staging range is invalid");
                 if (nanite_meshopt_decodeVertexBuffer(staging.data() + offset,
-                    words, sizeof(uint4), p.compressed.data(), p.compressed.size()) != 0)
+                    words, sizeof(uint4), p.bytes_data(), p.bytes_size()) != 0)
                     throw std::runtime_error("Page decode failed");
             };
             const unsigned workers = count >= 262144u && end - first >= 8u
@@ -13358,8 +13369,8 @@ struct Residency {
                             size_t(page.count) * WORDS_PER_CLUSTER)};
                     if (nanite_meshopt_decodeVertexBuffer(
                             decoded.words.data(), decoded.words.size(),
-                            sizeof(uint4), page.compressed.data(),
-                            page.compressed.size()) != 0)
+                            sizeof(uint4), page.bytes_data(),
+                            page.bytes_size()) != 0)
                         throw std::runtime_error("Page decode failed");
                     batch.pages.push_back(std::move(decoded));
                 }
@@ -18521,6 +18532,7 @@ uint32_t nanite_copy_mesh(nanite_scene *destination, const nanite_scene *source,
             require(asset.double_sided == (metadata->double_sided != 0u),
                     "Compiled mesh sidedness mismatch");
             const uint new_base = narrow(dst.pages.size());
+            require(!src.archive_backing, "Mapped archive scenes cannot be copied into mutable regional scenes");
             dst.pages.insert(dst.pages.end(), src.pages.begin() + asset.page_base,
                              src.pages.begin() + asset.page_base + page_count);
             asset.page_base = new_base;
@@ -18951,7 +18963,8 @@ int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer
             const auto &a = src.scene.pages[old_page];
             const auto &b = dst.scene.pages[page];
             // Validate actual bytes, not just asset IDs.
-            if (a.count != b.count || a.compressed != b.compressed) continue;
+            if (a.count != b.count || a.bytes_size() != b.bytes_size() ||
+                !std::equal(a.bytes_data(), a.bytes_data() + a.bytes_size(), b.bytes_data())) continue;
             const uint slot = dst.allocate(b.count);
             if (slot == INVALID) continue;
             dst.priority[page] = src.priority[old_page];
