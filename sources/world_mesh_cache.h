@@ -48,7 +48,8 @@ inline Key key(const nanite_mesh &mesh) {
     Key k;
     k.scalar(version);
     k.scalar(world_archive::abi);
-    const bool sloppy = env_enabled("NANITE_DEBUG_SLOPPY_FALLBACK");
+    const char *sloppy_value = std::getenv("NANITE_DEBUG_SLOPPY_FALLBACK");
+    const bool sloppy = sloppy_value && std::strcmp(sloppy_value, "1") == 0;
     k.scalar(sloppy);
     k.scalar(mesh.double_sided);
     k.array(mesh.positions, mesh.vertex_count * 3u);
