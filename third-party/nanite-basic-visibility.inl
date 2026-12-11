@@ -1,0 +1,122 @@
+// Included within setup_basic after the raster targets are allocated.
+// All depth comparisons are conservative; historical rejects are recovered
+// using current-frame occluders before publication.
+    const uint block_count=narrow(block_bounds.size());
+    auto instance_metadata=upload(gpu,upload_stream,instance_meta);
+    auto instance_bounds=upload(gpu,upload_stream,scene.basic_instance_bounds);
+    auto coarse_bounds=upload(gpu,upload_stream,block_bounds);
+    auto draw_base=upload(gpu,upload_stream,draw_base_cpu);
+    auto coarse_visible=gpu.create_buffer<uint>(block_count);
+    auto deferred=gpu.create_buffer<uint>(triangle_offset);
+    std::vector<uint4> mip_cpu;
+    uint mip_words=0u,mw=width,mh=height,scale=1u;
+    for(;;) {
+        mip_cpu.push_back(u4(mip_words,mw,mh,scale));mip_words+=mw*mh;
+        if(mw==1u&&mh==1u)break;
+        mw=(mw+1u)/2u;mh=(mh+1u)/2u;scale*=2u;
+    }
+    const uint mip_count=narrow(mip_cpu.size());
+    auto mip_info=upload(gpu,upload_stream,mip_cpu);
+    auto hzb=gpu.create_buffer<uint>(mip_words);
+    auto hzb_base=gpu.compile<1>([&] {
+        UInt i=dispatch_id().x;
+        if_(i>=pixels,[&]{return_();});
+        hzb->write(i,target->read(make_uint2(i%width,i/width)).y);
+    });
+    auto hzb_reduce=gpu.compile<2>([&](UInt level) {
+        UInt4 src=mip_info->read(level-1u),dst=mip_info->read(level);
+        UInt2 xy=dispatch_id().xy();
+        if_((xy.x>=dst.y)|(xy.y>=dst.z),[&]{return_();});
+        UInt value=0u;
+        for(uint y=0;y<2u;++y)for(uint x=0;x<2u;++x) {
+            UInt2 p=xy*2u+make_uint2(x,y);
+            if_((p.x<src.y)&(p.y<src.z),[&]{
+                value=max(value,hzb->read(src.x+p.y*src.y+p.x));
+            });
+        }
+        hzb->write(dst.x+xy.y*dst.y+xy.x,value);
+    });
+    auto hidden_by_hzb=[&](Float4 b,Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+        Float3 p=view_point(b.xyz(),eye,fwd,right,up);
+        Float nearz=p.z-b.w,farz=p.z+b.w;
+        Bool hidden=false;
+        if_(nearz>eye.w,[&]{
+            Float xmin=p.x-b.w,xmax=p.x+b.w,ymin=p.y-b.w,ymax=p.y+b.w;
+            Float l=min(xmin/nearz,xmin/farz)/right.w;
+            Float r=max(xmax/nearz,xmax/farz)/right.w;
+            Float bottom=min(ymin/nearz,ymin/farz)/up.w;
+            Float top=max(ymax/nearz,ymax/farz)/up.w;
+            Float2 lo=make_float2((l*.5f+.5f)*float(width),(.5f-top*.5f)*float(height));
+            Float2 hi=make_float2((r*.5f+.5f)*float(width),(.5f-bottom*.5f)*float(height));
+            if_((lo.x>=0.f)&(lo.y>=0.f)&(hi.x<=float(width))&(hi.y<=float(height)),[&]{
+                UInt2 a=cast<uint2>(clamp(floor(lo)-1.f,make_float2(0.f),
+                    make_float2(float(width-1u),float(height-1u))));
+                UInt2 z=cast<uint2>(clamp(ceil(hi)+1.f,make_float2(0.f),
+                    make_float2(float(width-1u),float(height-1u))));
+                UInt extent=max(z.x-a.x,z.y-a.y)+1u;
+                UInt level=0u;
+                for(auto j:dynamic_range(1u,mip_count)) {
+                    if_(mip_info->read(level).w<extent,[&]{level=j;});
+                }
+                UInt4 mip=mip_info->read(level);
+                UInt2 first=a/mip.w,last=z/mip.w;
+                UInt farthest=0u;
+                for(auto y:dynamic_range(first.y,last.y+1u))
+                    for(auto x:dynamic_range(first.x,last.x+1u))
+                        farthest=max(farthest,hzb->read(mip.x+y*mip.y+x));
+                hidden=nearz>as<float>(farthest)+max(nearz*1.e-4f,eye.w*1.e-3f);
+            });
+        });
+        return hidden;
+    };
+    auto reset_draws=gpu.compile<1>([&] {
+        UInt i=dispatch_id().x;
+        if_(i>=draw_count,[&]{return_();});
+        draw_args->write(i*4u+1u,0u);
+    });
+    auto cull_blocks=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+        UInt i=dispatch_id().x;
+        if_(i>=block_count,[&]{return_();});
+        coarse_visible->write(i,cast<uint>(in_frustum(coarse_bounds->read(i),eye,fwd,right,up)));
+    });
+    auto emit_instance=[&](UInt draw,UInt id) {
+        UInt slot=draw_args->atomic(draw*4u+1u).fetch_add(1u);
+        instance_ids->write(draw_base->read(draw)+slot,id);
+    };
+    auto cull_first=gpu.compile<1>([&](Bool history,Float4 eye,Float4 fwd,Float4 right,Float4 up,
+        Float4 prev_eye,Float4 prev_fwd,Float4 prev_right,Float4 prev_up) {
+        UInt i=dispatch_id().x;
+        if_(i>=triangle_offset,[&]{return_();});
+        deferred->write(i,0u);
+        UInt2 meta=instance_metadata->read(i);
+        if_(coarse_visible->read(meta.y)==0u,[&]{return_();});
+        UInt id=source_instances->read(i);
+        Float4 b=instance_bounds->read(id);
+        if_(!in_frustum(b,eye,fwd,right,up),[&]{return_();});
+        Bool hidden=false;
+        if_(history,[&]{hidden=hidden_by_hzb(b,prev_eye,prev_fwd,prev_right,prev_up);});
+        if_(hidden,[&]{deferred->write(i,1u);}).else_([&]{emit_instance(meta.x,id);});
+    });
+    auto recover=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+        UInt i=dispatch_id().x;
+        if_(i>=triangle_offset,[&]{return_();});
+        if_(deferred->read(i)==0u,[&]{return_();});
+        UInt id=source_instances->read(i);
+        if_(!hidden_by_hzb(instance_bounds->read(id),eye,fwd,right,up),[&]{
+            emit_instance(instance_metadata->read(i).x,id);
+        });
+    });
+    auto profile_counts=gpu.create_buffer<uint>(draw_count);
+    auto snapshot_counts=gpu.compile<1>([&](Bool add) {
+        UInt i=dispatch_id().x;
+        if_(i>=draw_count,[&]{return_();});
+        UInt n=draw_args->read(i*4u+1u);
+        if_(add,[&]{n+=profile_counts->read(i);});
+        profile_counts->write(i,n);
+    });
+    std::vector<uint64_t> triangle_cost;
+    for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
+    const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
+        coarse_bounds,draw_base,coarse_visible,deferred,mip_info,hzb,profile_counts};
+    const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
+    const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");

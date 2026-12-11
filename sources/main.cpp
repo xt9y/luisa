@@ -99,6 +99,7 @@ namespace init
     bool WORLD_LOADED = false;
     bool ARCHIVE_MODE = false;
     bool BASIC_REGION_READY = false;
+    bool BASIC_COMPLETE_ARCHIVE = false;
     std::optional<std::array<float,3>> BASIC_PENDING_POSITION;
     std::string ARCHIVE_PATH;
     float CHUNK_SIZE = 8.f;
@@ -296,6 +297,21 @@ namespace init
                 std::shared_ptr<model::Scene> scene;
                 if (!archive_path.empty()) {
                     const regional_chunks::Cell center{window.cell.x,window.cell.y,window.cell.z};
+                    // A prepared whole-world archive is a sparse directory
+                    // of occupied cells. Never enumerate millions of empty
+                    // cells at large radii, and never open USD in this path.
+                    auto complete=previous?previous->archive_source():nullptr;
+                    if(!complete&&world_archive::current(archive_path,path,size))
+                        complete=world_archive::open_basic(archive_path);
+                    if(complete) {
+                        progress->report("Querying sparse cooked world");
+                        std::vector<world_archive::BasicSelection> selection{{complete,{},true}};
+                        auto snapshot=world_archive::extract_basic(selection,center,window.radius,size,config,checkpoint);
+                        scene=std::make_shared<model::Scene>(complete,
+                            std::move(snapshot.scene),snapshot.placements,snapshot.cells);
+                    } else {
+                    if(window.radius>16u)
+                        throw std::runtime_error("Large radii require the explicitly prepared sparse world archive");
                     const auto dir=regional_chunks::directory(archive_path,size);
                     const auto wanted=regional_chunks::sphere(center,window.radius);
                     const auto missing=regional_chunks::missing(dir,wanted,path,size);
@@ -327,6 +343,7 @@ namespace init
                     auto snapshot=regional_chunks::load(path,archive_path,size,center,window.radius,config,checkpoint);
                     scene=std::make_shared<model::Scene>(nullptr,
                         std::move(snapshot.scene),snapshot.placements,snapshot.cells);
+                    }
                 } else if (chunk_mode) {
                     if (!reader) {
                         progress->report("Opening USD stage");
@@ -623,7 +640,7 @@ namespace renderer
             const bool loading=init::REGION_JOB.valid();
             if(!ImGui::IsAnyItemActive())draft_radius=int(init::CHUNK_RADIUS);
             ImGui::BeginDisabled(loading);
-            ImGui::SliderInt("Render distance (chunks)",&draft_radius,1,16);
+            ImGui::SliderInt("Render distance (chunks)",&draft_radius,1,init::BASIC_COMPLETE_ARCHIVE?128:16);
             if(ImGui::IsItemDeactivatedAfterEdit())
                 init::CHUNK_RADIUS=uint32_t(draft_radius);
             ImGui::EndDisabled();
@@ -801,8 +818,9 @@ namespace init
             CHUNK_MODE = true;
             FULL_WORLD_MODE = FULL_WORLD_STARTUP = false;
             EXPLICIT_SPAWN = true; // never search another region or move the player
-            if (CHUNK_RADIUS>16u)
-                throw std::runtime_error("Full-detail render distance must be 1..16 chunks");
+            BASIC_COMPLETE_ARCHIVE=world_archive::current(ARCHIVE_PATH,MODEL_PATH,CHUNK_SIZE);
+            if(CHUNK_RADIUS>(BASIC_COMPLETE_ARCHIVE?128u:16u))
+                throw std::runtime_error("Radius above 16 requires a prepared sparse world archive (NANITE_BUILD_WORLD_ARCHIVE=1); maximum 128");
         }
         init::NANITE->config = nanite_default_config();
         init::NANITE->config.world_chunk_size = CHUNK_MODE ? CHUNK_SIZE : 0.f;

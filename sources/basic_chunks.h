@@ -234,17 +234,22 @@ public:
         // shared and index the same placement in each intersected cell.
         // The basic rasterizer clips fragments to the active cell sphere.
         // Large terrain/lakes still take the exact per-cell clipping path.
-        if(wanted && double(hi.x)-lo.x<=2.*size &&
-                     double(hi.y)-lo.y<=2.*size &&
-                     double(hi.z)-lo.z<=2.*size) {
+        if(double(hi.x)-lo.x<=2.*size &&
+           double(hi.y)-lo.y<=2.*size &&
+           double(hi.z)-lo.z<=2.*size) {
             uint id=INVALID;
-            for(const auto &c:*wanted) {
-                if(c[0]<first[0]||c[0]>last[0]||
-                   c[1]<first[1]||c[1]>last[1]||
-                   c[2]<first[2]||c[2]>last[2])continue;
+            auto place=[&](const Cell &c) {
                 if(id==INVALID)id=compile_raw(mesh_id);
                 insert_chunk_instance(s,cell_id(c),id,matrix);
-            }
+            };
+            // Same rule for a sparse whole-world cook or a local cache
+            // miss. Never expand small crossing meshes into triangle soup.
+            for(int64_t x=first[0];x<=last[0];++x)
+                for(int64_t y=first[1];y<=last[1];++y)
+                    for(int64_t z=first[2];z<=last[2];++z) {
+                        Cell c{x,y,z};
+                        if(accepts(c))place(c);
+                    }
             return;
         }
         // Copy metadata only. Reacquire the source asset before each triangle

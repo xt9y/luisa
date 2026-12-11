@@ -12181,6 +12181,7 @@ struct Scene {
         std::vector<uint> instances;
     };
     std::vector<BasicDraw> basic_draws;
+    std::vector<float4> basic_instance_bounds;
     // The cooker owns these callbacks only until the placement and page
     // streams are finalized. Bounds and capacity accounting stay unchanged.
     std::function<void(uint, const ChunkInstance &)> spool_instance;
@@ -16040,11 +16041,7 @@ static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
 }
 
 
-/* Full-detail snapshot renderer. The chunk loader has already selected all
- * geometry. Build a static raster list exactly once, with no camera inputs.
- * The only per-frame camera operation is the vertex projection in the
- * native graphics shader. No HZB, frustum/cone selection, LOD, requests,
- * capacity fallbacks, or geometry residency changes occur here. */
+/* Exact source geometry, with conservative visibility independent of chunk membership. */
 static std::function<void(const nanite_camera &, float, float, uint32_t, float)>
 setup_basic(const Scene &scene, lcompute::Device &gpu,
             lcompute::Stream &upload_stream, lcompute::Stream &runtime_stream,
@@ -16066,7 +16063,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         require(info.x>0u&&info.x<=LANES,"Invalid source cluster size");
         records.push_back(u4((pages.offsets[c.x]+c.y)*WORDS_PER_CLUSTER,0u,info.x,id*LANES));
     }
-    std::vector<uint> instances,args,triangles;
+    std::vector<uint> instances,args,triangles,draw_base_cpu;
+    std::vector<uint2> instance_meta;
+    std::vector<float4> block_bounds;
+    require(scene.basic_instance_bounds.size()==scene.colors.size(),"Missing instance bounds");
     instances.reserve(scene.colors.size());
     triangles.reserve(scene.stored_triangles);
     uint64_t submitted_triangles=0u,padded_triangles=0u;
@@ -16083,17 +16083,49 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         args.push_back(narrow(triangles.size()*3u-first_vertex));
         args.push_back(narrow(d.instances.size()));
         args.push_back(first_vertex);args.push_back(0u);
-        instances.insert(instances.end(),d.instances.begin(),d.instances.end());
+        const uint draw=narrow(args.size()/4u-1u);
+        draw_base_cpu.push_back(instance_offset);
+        auto ordered=d.instances;
+        auto key=[&](uint id) {
+            const auto &b=scene.basic_instance_bounds[id];
+            return std::array<double,3>{std::floor(double(b.x)/scene.spatial_chunk_size),
+                std::floor(double(b.y)/scene.spatial_chunk_size),std::floor(double(b.z)/scene.spatial_chunk_size)};
+        };
+        std::sort(ordered.begin(),ordered.end(),[&](uint a,uint b){
+            const auto ka=key(a),kb=key(b);return ka==kb?a<b:ka<kb;
+        });
+        for(size_t begin=0;begin<ordered.size();begin+=64u) {
+            const size_t end=std::min(ordered.size(),begin+64u);
+            const uint block=narrow(block_bounds.size());
+            std::array<double,3> lo,hi;
+            lo.fill(std::numeric_limits<double>::infinity());
+            hi.fill(-std::numeric_limits<double>::infinity());
+            for(size_t j=begin;j<end;++j) {
+                const uint id=ordered[j];const auto b=scene.basic_instance_bounds[id];
+                const float c[3]={b.x,b.y,b.z};
+                for(unsigned k=0;k<3;++k) {
+                    lo[k]=std::min(lo[k],double(c[k])-b.w);
+                    hi[k]=std::max(hi[k],double(c[k])+b.w);
+                }
+                instances.push_back(id);
+                instance_meta.push_back(u2(draw,block));
+            }
+            const double x=(lo[0]+hi[0])*.5,y=(lo[1]+hi[1])*.5,z=(lo[2]+hi[2])*.5;
+            const double dx=hi[0]-x,dy=hi[1]-y,dz=hi[2]-z;
+            const double pad=1.e-4+1.e-6*std::max({std::abs(x),std::abs(y),std::abs(z)});
+            block_bounds.push_back(f4(float(x),float(y),float(z),float(std::sqrt(dx*dx+dy*dy+dz*dz)+pad)));
+        }
         submitted_triangles+=d.triangles*d.instances.size();
         padded_triangles+=uint64_t(d.cluster_count)*LANES*d.instances.size();
     }
     const uint triangle_offset=narrow(instances.size());
+    auto source_instances=upload(gpu,upload_stream,instances);
     instances.insert(instances.end(),triangles.begin(),triangles.end());
     const uint draw_count=narrow(args.size()/4u);
     auto raster_list=upload(gpu,upload_stream,records);
     auto instance_ids=upload(gpu,upload_stream,instances);
     auto draw_args=upload(gpu,upload_stream,args);
-    std::fprintf(stderr,"[basic] %u draws in one render pass; %llu source triangles/frame; %llu padded triangles eliminated; %zu unique triangle IDs\\n",
+    std::fprintf(stderr,"[basic] %u draws in one render pass; %llu source triangles/frame; %llu padded triangles eliminated; %zu unique triangle IDs\n",
         draw_count,(unsigned long long)submitted_triangles,
         (unsigned long long)(padded_triangles-submitted_triangles),triangles.size());
     std::array<uint,4> count_values{narrow(records.size()),narrow(records.size()),0u,0u};
@@ -16117,9 +16149,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         vis.id->write(i, value.x);
         vis.depth->write(i, value.y);
     });
+    #include "nanite-basic-visibility.inl"
     const bool profile=env_enabled("NANITE_BASIC_PROFILE");
-    return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.]
+    return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
+            history_valid=false,previous=nanite_camera{}]
            (const nanite_camera &camera, float, float, uint32_t, float) mutable {
+        (void)visibility_resources;
         if(profile)stream << synchronize();
         const auto started=std::chrono::steady_clock::now();
         CommandList commands;
@@ -16128,7 +16163,15 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         RasterState state{.cull_mode = CullMode::None,
                           .depth_state = DepthState{true, Comparison::Less, true}};
         MeshFormat format;
-        {
+        auto eye=f4(camera.position[0],camera.position[1],camera.position[2],camera.near_plane);
+        auto fwd=f4(camera.forward[0],camera.forward[1],camera.forward[2]);
+        auto right=f4(camera.right[0],camera.right[1],camera.right[2],camera.tan_half_fov_y*float(width)/float(height));
+        auto up=f4(camera.up[0],camera.up[1],camera.up[2],camera.tan_half_fov_y);
+        auto prev_eye=f4(previous.position[0],previous.position[1],previous.position[2],previous.near_plane);
+        auto prev_fwd=f4(previous.forward[0],previous.forward[1],previous.forward[2]);
+        auto prev_right=f4(previous.right[0],previous.right[1],previous.right[2],previous.tan_half_fov_y*float(width)/float(height));
+        auto prev_up=f4(previous.up[0],previous.up[1],previous.up[2],previous.tan_half_fov_y);
+        auto draw=[&] {
             BasicRasterCameraConstants uniform{};
             auto &constants=uniform.camera;
             std::copy(cell_center_radius.begin(),cell_center_radius.end(),uniform.cell_center_radius);
@@ -16165,6 +16208,31 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             commands << std::move(launcher).draw_indirect_batch(std::move(meshes),
                 draw_args.view(), draw_count, 4u*sizeof(uint32_t), format,
                 Viewport{0u, 0u, width, height}, state, &depth, target.view());
+        };
+        auto pyramid=[&]{
+            commands << hzb_base().dispatch(pixels);
+            for(uint i=1u;i<mip_count;++i)
+                commands << hzb_reduce(i).dispatch(mip_cpu[i].y,mip_cpu[i].z);
+        };
+        const bool measure=profile&&sample_count==119u;
+        if(culling) {
+            commands << reset_draws().dispatch(draw_count);
+            commands << cull_blocks(eye,fwd,right,up).dispatch(block_count);
+            commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
+                prev_eye,prev_fwd,prev_right,prev_up).dispatch(triangle_offset);
+        }
+        draw();
+        if(measure)commands << snapshot_counts(false).dispatch(draw_count);
+        if(occlusion) {
+            if(history_valid) {
+                pyramid();
+                commands << reset_draws().dispatch(draw_count);
+                commands << recover(eye,fwd,right,up).dispatch(triangle_offset);
+                draw();
+                if(measure)commands << snapshot_counts(true).dispatch(draw_count);
+            }
+            pyramid();
+            history_valid=true;previous=camera;
         }
         commands << copy().dispatch(pixels);
         stream << std::move(commands.commit());
@@ -16174,8 +16242,15 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 std::chrono::steady_clock::now()-started).count();
             sum_ms+=ms;max_ms=std::max(max_ms,ms);
             if(++sample_count==120u) {
-                std::fprintf(stderr,"[basic-profile] synchronized clear+raster+copy: mean %.3f ms, max %.3f ms, %llu triangles/frame, %u draws\n",
-                    sum_ms/sample_count,max_ms,(unsigned long long)submitted_triangles,draw_count);
+                std::vector<uint> counts(draw_count);
+                stream << profile_counts.copy_to(counts.data()) << synchronize();
+                uint64_t drawn=0u,visible_instances=0u;
+                for(uint i=0u;i<draw_count;++i) {
+                    drawn+=triangle_cost[i]*counts[i];visible_instances+=counts[i];
+                }
+                std::fprintf(stderr,"[basic-profile] mean %.3f ms, max %.3f ms, submitted %llu / %llu resident triangles; %llu / %u instances\n",
+                    sum_ms/sample_count,max_ms,(unsigned long long)drawn,(unsigned long long)submitted_triangles,
+                    (unsigned long long)visible_instances,triangle_offset);
                 sample_count=0u;sum_ms=max_ms=0.;
             }
         }

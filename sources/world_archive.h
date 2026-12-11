@@ -426,6 +426,7 @@ namespace world_archive {
     struct BasicSelection {
         std::shared_ptr<const BasicArchive> archive;
         std::set<BasicCell> cells; // authoritative cache entries for this batch
+        bool complete_world=false; // sparse directory: absent cells are empty
     };
     inline BasicSnapshot extract_basic(const std::vector<BasicSelection> &selections,
             std::array<int64_t,3> center,uint32_t radius,float chunk_size,
@@ -445,6 +446,7 @@ namespace world_archive {
             std::span<const Cluster> clusters;
             uint material{};
             std::array<float,4> color{};
+            std::array<double,3> lo{},hi{};
         };
         uint64_t page_bytes=0u;
         const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
@@ -475,6 +477,16 @@ namespace world_archive {
             Mesh mesh{narrow(s.pages.size()),
                 archive->span<Cluster>(a.cluster_offset,a.cluster_count),a.material,a.color};
             check(!mesh.clusters.empty()&&a.page_count,"Missing basic mesh data");
+            mesh.lo.fill(std::numeric_limits<double>::infinity());
+            mesh.hi.fill(-std::numeric_limits<double>::infinity());
+            for(const auto &c:mesh.clusters) {
+                check(std::isfinite(c.bounds.radius)&&c.bounds.radius>=0.f,"Invalid prototype bounds");
+                for(unsigned k=0;k<3;++k) {
+                    check(std::isfinite(c.bounds.center[k]),"Invalid prototype center");
+                    mesh.lo[k]=std::min(mesh.lo[k],double(c.bounds.center[k])-c.bounds.radius);
+                    mesh.hi[k]=std::max(mesh.hi[k],double(c.bounds.center[k])+c.bounds.radius);
+                }
+            }
             const auto records=archive->span<BasicPageRecord>(a.page_offset,a.page_count);
             uint64_t hash=14695981039346656037ull;
             auto mix=[&](uint64_t v){hash=(hash^v)*1099511628211ull;};
@@ -520,7 +532,7 @@ namespace world_archive {
             [](const BasicCellRecord &a,const auto &b){return a.cell<b;});
         for(;it!=archive->cells.end()&&it->cell[0]<=center[0]+r;++it) {
             const auto &cell=it->cell;
-            if(!selection.cells.count(cell))continue;
+            if(!selection.complete_world&&!selection.cells.count(cell))continue;
             const int64_t dx=cell[0]-center[0],dy=cell[1]-center[1],dz=cell[2]-center[2];
             if(std::abs(dy)>r||std::abs(dz)>r||dx*dx+dy*dy+dz*dz>r*r)continue;
             if(checkpoint)checkpoint();
@@ -538,6 +550,24 @@ namespace world_archive {
                     const auto *v=p.transform.data()+row*4u;
                     s.transforms.push_back(f4(v[0],v[1],v[2],v[3]));
                 }
+                // Conservative affine-transformed AABB (including shear and
+                // nonuniform scale); the containing sphere is valid for any mesh.
+                std::array<double,3> mid{},extent{};
+                for(unsigned k=0;k<3;++k) {
+                    mid[k]=(mesh.lo[k]+mesh.hi[k])*.5;
+                    extent[k]=(mesh.hi[k]-mesh.lo[k])*.5;
+                }
+                std::array<double,3> world{},half{};
+                for(unsigned row=0;row<3;++row) {
+                    world[row]=p.transform[row*4+3];
+                    for(unsigned k=0;k<3;++k) {
+                        world[row]+=double(p.transform[row*4+k])*mid[k];
+                        half[row]+=std::abs(double(p.transform[row*4+k]))*extent[k];
+                    }
+                }
+                const double pad=1.e-4+1.e-6*std::max({std::abs(world[0]),std::abs(world[1]),std::abs(world[2])});
+                const float reach=float(std::sqrt(half[0]*half[0]+half[1]*half[1]+half[2]*half[2])+pad);
+                s.basic_instance_bounds.push_back(f4(float(world[0]),float(world[1]),float(world[2]),reach));
                 auto [draw_it,inserted]=draw_by_page.try_emplace(mesh.page_base,narrow(s.basic_draws.size()));
                 if(inserted) {
                     const uint first=narrow(s.clusters.size());
