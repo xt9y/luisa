@@ -936,7 +936,7 @@ public:
     // Compact C1 radial kernel in tangent space. Nonnegative normalized
     // reconstruction cannot overshoot the accepted radiance values.
     Sample sample_field(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,lcompute::Float3 sun,
-                        bool outgoing=false,bool native_only=false,bool wide=false) const {
+                        bool outgoing=false,bool native_only=false,bool wide=false,bool realtime=false) const {
         using namespace lcompute;
         Float4 origin=lo_;
         Float3 local=p-origin.xyz(),g=local*origin.w;
@@ -945,8 +945,8 @@ public:
         Float total=0.f,missing=0.f,seed_weight=0.f;
         // Include all cells touched by the compact kernel, even at grid
         // boundaries. Prune cells by their lower distance bound.
-        const uint32_t side=wide?7u:5u;
-        const float radius=wide?2.75f:1.55f;
+        const uint32_t side=realtime?(wide?5u:3u):(wide?7u:5u);
+        const float radius=realtime?(wide?2.35f:1.25f):(wide?2.75f:1.55f);
         const float plane_limit=wide?.17f:.12f;
         for(auto j:lcompute::dynamic_range(side*side*side)){
             Float3 c=base+lcompute::make_float3(cast<float>(j%side)-float(side/2u),
@@ -976,7 +976,12 @@ public:
                             Float w=radial*radial*normal_weight*normal_weight*plane_weight*plane_weight;
                             if(!native_only)if_(patch>=native_,[&]{w*=.7f*(1.f-quality);});
                             if_(w>1.e-7f,[&]{
-                                if_(support_visible(local,n,patch),[&]{
+                                // Real-time reconstruction uses the pre-solved surface
+                                // field. Exact segment tests remain in construction
+                                // and the optional expensive reference path.
+                                Bool visible=true;
+                                if(!realtime)visible=support_visible(local,n,patch);
+                                if_(visible,[&]{
                                     auto r=radiance(patch,material,outgoing);
                                     solar+=r.solar*w;emissive+=r.emissive*w;
                                     total+=w;missing+=quality*w;
@@ -1067,6 +1072,26 @@ public:
         }
         return out;
     }
+    // Bounded real-time path: no per-pixel BVH traversal or nested final
+    // gathering. Coverage seeds already contain precomputed repair radiance.
+    // Keep missing/partial support visible in the diagnostic views.
+    Sample sample_realtime(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,
+                           lcompute::Float3 sun) const {
+        using namespace lcompute;
+        auto out=sample_field(p,n,material,sun,false,false,false,true);
+        if_(out.weight<.2f,[&]{
+            auto wide=sample_field(p,n,material,sun,false,false,true,true);
+            if_(wide.weight>1.e-7f,[&]{
+                Float t=clamp(out.weight/.2f,0.f,1.f);
+                t=t*t*(3.f-2.f*t);
+                out.indirect=out.indirect*t+wide.indirect*(1.f-t);
+                out.unresolved=out.unresolved*t+wide.unresolved*(1.f-t);
+                out.weight=max(out.weight,wide.weight);
+                out.repaired=true;
+            });
+        });
+        return out;
+    }
     // Independent diffuse path tracer. No GST coefficients, interpolation,
     // receiver mapping, or Nanite visibility are consulted.
     static lcompute::UInt random_bits(lcompute::UInt x) {
@@ -1126,10 +1151,10 @@ public:
     }
     lcompute::Float3 material_rho(lcompute::UInt m) const{return source_rho_->read(lcompute::min(m,materials_-1u)).xyz();}
     lcompute::Float3 material_emission(lcompute::UInt m) const{return source_emission_->read(lcompute::min(m,materials_-1u)).xyz();}
-    lcompute::Float solar_visibility(lcompute::Float3 p,lcompute::Float3 normal,lcompute::Float3 shading,bool cosine_weighted) const {
+    lcompute::Float solar_visibility(lcompute::Float3 p,lcompute::Float3 normal,lcompute::Float3 shading,bool cosine_weighted,bool realtime=false) const {
         using namespace lcompute;
         Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
-        if(exact_visibility_){
+        if(exact_visibility_&&!realtime){
             Float vis=0.f;Float4 origin=lo_;
             // Four deterministic directions across the physical solar disk
             // (angular radius ~0.266 degrees), not a receiver-position blur.
@@ -1180,9 +1205,9 @@ public:
         return solar_visibility(p,normal,normal,false);
     }
     lcompute::Float3 direct(lcompute::Float3 p,lcompute::Float3 geometric_normal,lcompute::Float3 shading_normal,
-                      lcompute::UInt material,lcompute::Float3 sun) const {
+                      lcompute::UInt material,lcompute::Float3 sun,bool realtime=false) const {
         using namespace lcompute;
-        Float irradiance_factor=solar_visibility(p,geometric_normal,shading_normal,true);
+        Float irradiance_factor=solar_visibility(p,geometric_normal,shading_normal,true,realtime);
         Float3 irradiance=sun*(irradiance_factor*float(1./pi));
         return material_rho(material)*irradiance;
     }
