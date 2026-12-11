@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 11u; // source geometry plus crack-free hierarchy cuts
+    inline constexpr uint32_t version = 12u; // source, hierarchy and coverage bricks
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -245,7 +245,8 @@ namespace world_archive {
         a.vec(v.nodes);
         a.values(v.levels, v.page_base, v.material, v.double_sided, v.voxel_proxy,
                  v.color, v.bounds_min, v.bounds_max, v.bounds_center, v.bounds_extent,
-                 v.root_has_normals, v.root_has_uvs, v.root_error);
+                 v.root_has_normals, v.root_has_uvs, v.root_error,v.basic_voxel_first,v.basic_voxel_error);
+        a.vec(v.basic_voxels);
         // Root triangle soup is build-only: proxies are already compiled.
 #if NANITE_DEBUG_TIMING
         a.vec(v.benchmark_positions);
@@ -285,9 +286,10 @@ namespace world_archive {
     struct BasicCutRecord {
         uint64_t offset{},count{};
         float error{};
+        uint32_t kind{};
     };
     struct BasicAssetRecord {
-        uint64_t cluster_offset{}, cluster_count{}, page_offset{}, page_count{},cut_offset{},cut_count{};
+        uint64_t cluster_offset{}, cluster_count{}, page_offset{}, page_count{},cut_offset{},cut_count{},voxel_offset{},voxel_count{};
         uint32_t material{};
         std::array<float,4> color{};
     };
@@ -343,7 +345,7 @@ namespace world_archive {
                     std::vector<uint> selected;
                     uint64_t triangles=0u;
                     float error=0.f;
-                    for(uint id=0u;id<a.clusters.size();++id) {
+                    for(uint id=0u;id<a.clusters.size()&&id<a.basic_voxel_first;++id) {
                         const auto &c=a.clusters[id];
                         if(!active(c.page)||(c.refined!=INVALID&&active(c.refined)))continue;
                         selected.push_back(id);triangles+=c.triangles;
@@ -358,6 +360,14 @@ namespace world_archive {
                     cuts.push_back({basic_write_span(w,std::span<const uint>{selected}),selected.size(),error});
                     previous_triangles=triangles;previous_error=error;
                 }
+                if(!a.basic_voxels.empty()){
+                    std::vector<uint> selected;uint64_t triangles=0u;
+                    for(uint id=a.basic_voxel_first;id<a.clusters.size();++id){selected.push_back(id);triangles+=a.clusters[id].triangles;}
+                    if(!selected.empty()&&triangles<previous_triangles)
+                        cuts.push_back({basic_write_span(w,std::span<const uint>{selected}),selected.size(),std::max(previous_error,a.basic_voxel_error),1u});
+                }
+                record.voxel_offset=basic_write_span(w,std::span<const BasicVoxelBrick>{a.basic_voxels});
+                record.voxel_count=a.basic_voxels.size();
                 record.cut_offset=basic_write_span(w,std::span<const BasicCutRecord>{cuts});
                 record.cut_count=cuts.size();
                 record.cluster_offset=basic_write_span(w,std::span<const Cluster>{a.clusters});
@@ -480,6 +490,7 @@ namespace world_archive {
             std::array<float,4> color{};
             std::array<double,3> lo{},hi{};
             std::span<const BasicCutRecord> cuts;
+            std::span<const BasicVoxelBrick> voxels;
         };
         uint64_t page_bytes=0u;
         const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
@@ -510,6 +521,7 @@ namespace world_archive {
             Mesh mesh{narrow(s.pages.size()),
                 archive->span<Cluster>(a.cluster_offset,a.cluster_count),a.material,a.color};
             mesh.cuts=archive->span<BasicCutRecord>(a.cut_offset,a.cut_count);
+            mesh.voxels=archive->span<BasicVoxelBrick>(a.voxel_offset,a.voxel_count);
             check(!mesh.clusters.empty()&&a.page_count&&!mesh.cuts.empty(),"Missing hierarchy data");
             mesh.lo.fill(std::numeric_limits<double>::infinity());
             mesh.hi.fill(-std::numeric_limits<double>::infinity());
@@ -609,6 +621,14 @@ namespace world_archive {
                 auto [draw_it,inserted]=draw_by_page.try_emplace(mesh.page_base,narrow(s.basic_draws.size()));
                 if(inserted) {
                     const uint source=narrow(s.basic_draws.size());
+                    uint voxel_base=INVALID;
+                    if(!mesh.voxels.empty()&&mesh.cuts.back().kind==1u){
+                        voxel_base=narrow(s.basic_voxel_words.size()/17u);
+                        for(const auto &b:mesh.voxels){
+                            s.basic_voxel_words.push_back(u4(bits(b.origin_size[0]),bits(b.origin_size[1]),bits(b.origin_size[2]),bits(b.origin_size[3])));
+                            for(unsigned i=0;i<64u;i+=4u)s.basic_voxel_words.push_back(u4(b.coverage[i],b.coverage[i+1],b.coverage[i+2],b.coverage[i+3]));
+                        }
+                    }
                     for(uint level=0u;level<mesh.cuts.size();++level) {
                         const auto &cut=mesh.cuts[level];
                         const auto selected=archive->span<uint>(cut.offset,cut.count);
@@ -624,6 +644,7 @@ namespace world_archive {
                             if(level==0u)check(c.refined==INVALID,"Source cut changed");
                             s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
                             s.cluster_info.push_back(u4(c.triangles,instance_id,level,mesh.material));
+                            s.basic_voxel_cluster_base.push_back(cut.kind==1u?voxel_base:INVALID);
                             draw.triangles+=c.triangles;
                         }
                         s.stored_triangles+=draw.triangles;

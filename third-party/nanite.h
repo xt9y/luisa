@@ -11802,6 +11802,7 @@ struct Cluster {
     uint triangles;
 };
 
+struct BasicVoxelBrick { std::array<float,4> origin_size{}; std::array<uint,64> coverage{}; };
 struct Asset {
     std::vector<nanite_clodGroup> groups;
     std::vector<std::vector<uint>> group_levels;
@@ -11831,6 +11832,9 @@ struct Asset {
     std::vector<float> root_uvs;
     std::vector<uint> root_indices;
     float root_error{};
+    uint basic_voxel_first=INVALID;
+    float basic_voxel_error{};
+    std::vector<BasicVoxelBrick> basic_voxels;
 #if NANITE_DEBUG_TIMING
     std::vector<float4> benchmark_positions;
     std::vector<uint> benchmark_indices;
@@ -12192,6 +12196,8 @@ struct Scene {
     std::vector<BasicDraw> basic_draws;
     std::vector<float4> basic_instance_bounds;
     std::vector<float> basic_instance_scales;
+    std::vector<uint> basic_voxel_cluster_base;
+    std::vector<uint4> basic_voxel_words;
     bool basic_hierarchy_cook=false;
     bool basic_virtual_pages=false;
     float basic_lock_cell=0.f;
@@ -12375,6 +12381,8 @@ static uint pack_normal(float x, float y, float z)
 
     return pack(x) | (pack(y) << 16);
 }
+
+#include "nanite-basic-voxels.inl"
 
 // Cluster DAG and compressed pages
 static Asset cluster(
@@ -12714,6 +12722,7 @@ static Asset cluster(
         )
     );
 
+    if(scene.basic_hierarchy_cook&&scene.basic_lock_cell<=0.f)build_basic_voxel_cut(a,scene,positions,p.vertex_count,indices,index_count);
     return a;
 }
 
