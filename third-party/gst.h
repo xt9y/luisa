@@ -19,7 +19,7 @@
 #include <vector>
 
 namespace gst {
-namespace lc = luisa::compute;
+namespace lcompute = luisa::compute;
 using luisa::float4;
 using luisa::float2;
 using luisa::uint4;
@@ -559,41 +559,41 @@ struct Transport {
 };
 
 class Gpu {
-    lc::Device &gpu_;lc::Stream &stream_;
+    lcompute::Device &gpu_;lcompute::Stream &stream_;
     uint32_t n_,native_,mask_,cells_,materials_,shadow_size_,max_probe_;
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
     float shadow_bias_,epsilon_,trace_distance_;
     uint32_t node_count_=0;
     bool exact_visibility_=false;
     size_t bytes_=0;
-    lc::Buffer<uint4> table_;
-    lc::Buffer<uint32_t> row_,col_,support_ids_,seed_domains_;
-    lc::Buffer<float> value_,shadow_;
-    lc::Buffer<float4> visibility_nodes_,visibility_vertices_,anchors_,anchor_normals_;
-    lc::Buffer<uint4> visibility_triangles_;
-    lc::Buffer<float> injection_,seed_quality_;
-    lc::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[2];
-    template<class T> lc::Buffer<T> upload(const std::vector<T> &src){
+    lcompute::Buffer<uint4> table_;
+    lcompute::Buffer<uint32_t> row_,col_,support_ids_,seed_domains_;
+    lcompute::Buffer<float> value_,shadow_;
+    lcompute::Buffer<float4> visibility_nodes_,visibility_vertices_,anchors_,anchor_normals_;
+    lcompute::Buffer<uint4> visibility_triangles_;
+    lcompute::Buffer<float> injection_,seed_quality_;
+    lcompute::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[2];
+    template<class T> lcompute::Buffer<T> upload(const std::vector<T> &src){
         auto b=gpu_.create_buffer<T>(std::max<size_t>(1,src.size()));
         bytes_+=std::max<size_t>(1,src.size())*sizeof(T);
-        if(!src.empty())stream_<<b.copy_from(src.data())<<lc::synchronize();
+        if(!src.empty())stream_<<b.copy_from(src.data())<<lcompute::synchronize();
         return b;
     }
-    template<class T> lc::Buffer<T> alloc(size_t n){
+    template<class T> lcompute::Buffer<T> alloc(size_t n){
         bytes_+=n*sizeof(T);return gpu_.create_buffer<T>(n);
     }
-    template<class T> void release(lc::Buffer<T> &b){
-        bytes_-=b.size()*sizeof(T);b=lc::Buffer<T>{};
+    template<class T> void release(lcompute::Buffer<T> &b){
+        bytes_-=b.size()*sizeof(T);b=lcompute::Buffer<T>{};
     }
-    lc::Float4 source(lc::UInt i,lc::UInt mode) const {
-        using namespace lc;
+    lcompute::Float4 source(lcompute::UInt i,lcompute::UInt mode) const {
+        using namespace lcompute;
         Float4 s=rho_->read(i)*injection_->read(i);
         if_(mode==1u,[&]{s=emission_->read(i);});
         return s;
     }
 public:
     Stats stats;
-    Gpu(lc::Device &gpu,lc::Stream &stream,const Transport &t)
+    Gpu(lcompute::Device &gpu,lcompute::Stream &stream,const Transport &t)
         :gpu_(gpu),stream_(stream),n_(t.stats.patches),native_(t.stats.native_patches),mask_(uint32_t(t.table.size()-1)),
          cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),max_probe_(t.stats.max_probe),
          lo_(vec4(t.lo,float(1./t.cell))),
@@ -606,7 +606,7 @@ public:
          trace_distance_(float(std::sqrt(dot(t.hi-t.lo,t.hi-t.lo))+t.cell*2.)),
          node_count_(uint32_t(t.visibility.nodes.size()/2)),
          exact_visibility_(t.stats.visibility_available),stats(t.stats) {
-        using namespace lc;
+        using namespace lcompute;
         table_=upload(t.table);support_ids_=upload(t.support_ids);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
@@ -629,8 +629,8 @@ public:
         for(uint32_t a=0;a<2;++a){
             uint32_t c=1-a;
             step[a]=gpu_.compile<1>([&,a,c](UInt mode){
-                UInt i=dispatch_id().x;Float4 sum=lc::make_float4(0.f);
-                for(auto j:lc::dynamic_range(row_->read(i),row_->read(i+1u)))
+                UInt i=dispatch_id().x;Float4 sum=lcompute::make_float4(0.f);
+                for(auto j:lcompute::dynamic_range(row_->read(i),row_->read(i+1u)))
                     sum+=b_[a]->read(col_->read(j))*value_->read(j);
                 b_[c]->write(i,source(i,mode)+rho_->read(i)*sum);
             });
@@ -638,7 +638,7 @@ public:
         auto finish=gpu_.compile<1>([&](UInt mode,UInt parity){
             UInt i=dispatch_id().x;Float4 b=b_[0]->read(i);
             if_(parity!=0u,[&]{b=b_[1]->read(i);});
-            Float4 r=max(b-source(i,mode),lc::make_float4(0.f));
+            Float4 r=max(b-source(i,mode),lcompute::make_float4(0.f));
             if_(mode==0u,[&]{response_[0]->write(i,r);});
             if_(mode==1u,[&]{response_[1]->write(i,r);});
 
@@ -649,7 +649,7 @@ public:
             for(uint32_t j=0;j<iterations;++j)stream_<<step[j%2](mode).dispatch(n_);
             stream_<<finish(mode,iterations%2).dispatch(n_);
         }
-        stream_<<lc::synchronize();
+        stream_<<lcompute::synchronize();
         // Validate the actual GPU responses against the same CPU operator.
         for(uint32_t mode=0;mode<2;++mode){
             std::vector<float4> d(n_),b(n_),next(n_),actual(n_);
@@ -665,7 +665,7 @@ public:
                 }
                 b.swap(next);
             }
-            stream_<<response_[mode].copy_to(actual.data())<<lc::synchronize();
+            stream_<<response_[mode].copy_to(actual.data())<<lcompute::synchronize();
             double e=0.,r=0.;
             for(uint32_t i=0;i<n_;++i)for(uint32_t c=0;c<3;++c){
                 double ref=std::max(0.f,b[i][c]-d[i][c]),out=actual[i][c];
@@ -695,17 +695,17 @@ public:
                     Float4 origin=lo_;
                     Float3 p=anchors_->read(i).xyz()+origin.xyz(),n=anchor_normals_->read(i).xyz();
                     UInt domain=seed_domains_->read(j);
-                    auto r=sample_field(p,n,domain,lc::make_float3(1.f),false,true);
+                    auto r=sample_field(p,n,domain,lcompute::make_float3(1.f),false,true);
                     if_(r.weight<=1.e-7f,[&]{
-                        auto wide=sample_field(p,n,domain,lc::make_float3(1.f),false,true,true);
+                        auto wide=sample_field(p,n,domain,lcompute::make_float3(1.f),false,true,true);
                         r.solar=wide.solar;r.emissive=wide.emissive;r.weight=wide.weight;
                     });
                     if_(r.weight<=1.e-7f,[&]{
-                        auto g=gather(p,n,domain,lc::make_float3(1.f));
+                        auto g=gather(p,n,domain,lcompute::make_float3(1.f));
                         r.solar=g.solar;r.emissive=g.emissive;r.weight=g.weight;r.unresolved=g.unresolved;
                     });
-                    response_[0]->write(i,lc::make_float4(max(r.solar,lc::make_float3(0.f)),0.f));
-                    response_[1]->write(i,lc::make_float4(max(r.emissive,lc::make_float3(0.f)),0.f));
+                    response_[0]->write(i,lcompute::make_float4(max(r.solar,lcompute::make_float3(0.f)),0.f));
+                    response_[1]->write(i,lcompute::make_float4(max(r.emissive,lcompute::make_float3(0.f)),0.f));
                     Float error=r.unresolved;
                     if_(r.weight<=1.e-7f,[&]{error=1.f;});
                     seed_quality_->write(j,error);
@@ -715,13 +715,13 @@ public:
                 // Keep dispatch batches bounded (avoids a single enormous command).
                 // Dispatch uses an offset parameter below rather than a global state.
                 for(uint32_t offset=0;offset<n_-native_;offset+=256u)
-                    stream_<<repair(offset).dispatch(std::min(256u,n_-native_-offset))<<lc::synchronize();
+                    stream_<<repair(offset).dispatch(std::min(256u,n_-native_-offset))<<lcompute::synchronize();
             }else{
                 auto mark=gpu_.compile<1>([&](){seed_quality_->write(dispatch_id().x,1.f);});
-                stream_<<mark().dispatch(n_-native_)<<lc::synchronize();
+                stream_<<mark().dispatch(n_-native_)<<lcompute::synchronize();
             }
             std::vector<float> quality(n_-native_);
-            stream_<<seed_quality_.copy_to(quality.data())<<lc::synchronize();
+            stream_<<seed_quality_.copy_to(quality.data())<<lcompute::synchronize();
             for(float q:quality)if(!std::isfinite(q)||q>.01f)++stats.unresolved_seeds;
         }
         release(seed_domains_);
@@ -731,14 +731,14 @@ public:
     }
     size_t device_bytes() const{return bytes_;}
     bool exact_visibility()const{return exact_visibility_;}
-    struct VisibilityHit { lc::Float t;lc::Float3 normal;lc::UInt material;lc::Bool hit; };
+    struct VisibilityHit { lcompute::Float t;lcompute::Float3 normal;lcompute::UInt material;lcompute::Bool hit; };
     // Trace an exact triangle visibility segment through the original model.
     // The returned normal faces the ray origin. All arithmetic is scene-local.
-    VisibilityHit trace(lc::Float3 origin,lc::Float3 direction,lc::Float limit,
-                        lc::UInt domain,lc::Float3 normal_filter,bool filter,bool any_hit=false) const {
-        using namespace lc;
+    VisibilityHit trace(lcompute::Float3 origin,lcompute::Float3 direction,lcompute::Float limit,
+                        lcompute::UInt domain,lcompute::Float3 normal_filter,bool filter,bool any_hit=false) const {
+        using namespace lcompute;
         Float nearest=limit;
-        Float3 hit_normal=lc::make_float3(0.f);
+        Float3 hit_normal=lcompute::make_float3(0.f);
         UInt hit_material=invalid;
         Bool found=false;
         if(exact_visibility_){
@@ -751,20 +751,20 @@ public:
             }
             Float3 inv=1.f/safe;
             UInt index=0u;
-            for(auto iteration:lc::dynamic_range(node_count_)){
+            for(auto iteration:lcompute::dynamic_range(node_count_)){
                 if_(index>=node_count_,[&]{break_();});
                 if(any_hit)if_(found,[&]{break_();});
                 Float4 low=visibility_nodes_->read(index*2u);
                 Float4 high=visibility_nodes_->read(index*2u+1u);
                 Float3 l=(low.xyz()-origin)*inv,h=(high.xyz()-origin)*inv;
                 Float3 mn=min(l,h),mx=max(l,h);
-                Float near=max(max(mn.x,mn.y),max(mn.z,epsilon_*.1f));
-                Float far=min(min(mx.x,mx.y),min(mx.z,nearest));
-                if_(near<=far,[&]{
+                Float t_near=max(max(mn.x,mn.y),max(mn.z,epsilon_*.1f));
+                Float t_far=min(min(mx.x,mx.y),min(mx.z,nearest));
+                if_(t_near<=t_far,[&]{
                     if_(low.w<0.f,[&]{
                         UInt first=cast<uint32_t>(-low.w)-1u;
                         UInt count=cast<uint32_t>(high.w);
-                        for(auto k:lc::dynamic_range(count)){
+                        for(auto k:lcompute::dynamic_range(count)){
                             UInt4 triangle=visibility_triangles_->read(first+k);
                             UInt material=triangle.w;
                             Bool accepted=true;
@@ -809,9 +809,9 @@ public:
         }
         return {nearest,hit_normal,hit_material,found};
     }
-    struct Receiver { lc::Float3 position,normal;lc::Bool mapped; };
-    Receiver receiver(lc::Float3 p,lc::Float3 n,lc::UInt domain) const {
-        using namespace lc;
+    struct Receiver { lcompute::Float3 position,normal;lcompute::Bool mapped; };
+    Receiver receiver(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt domain) const {
+        using namespace lcompute;
         Float3 position=p,normal=n;
         Bool mapped=false;
         if(exact_visibility_){
@@ -837,14 +837,14 @@ public:
             if_(!mapped,[&]{
                 Float best2=reach*reach*.25f;
                 UInt index=0u;
-                for(auto iteration:lc::dynamic_range(node_count_)){
+                for(auto iteration:lcompute::dynamic_range(node_count_)){
                     if_(index>=node_count_,[&]{break_();});
                     Float4 low=visibility_nodes_->read(index*2u),high=visibility_nodes_->read(index*2u+1u);
-                    Float3 delta=max(max(low.xyz()-local,local-high.xyz()),lc::make_float3(0.f));
+                    Float3 delta=max(max(low.xyz()-local,local-high.xyz()),lcompute::make_float3(0.f));
                     if_(dot(delta,delta)<best2,[&]{
                         if_(low.w<0.f,[&]{
                             UInt first=cast<uint32_t>(-low.w)-1u,count=cast<uint32_t>(high.w);
-                            for(auto k:lc::dynamic_range(count)){
+                            for(auto k:lcompute::dynamic_range(count)){
                                 UInt4 tri=visibility_triangles_->read(first+k);
                                 if_(tri.w==domain,[&]{
                                     Float3 a=visibility_vertices_->read(tri.x).xyz();
@@ -890,8 +890,8 @@ public:
         }
         return {position,normal,mapped};
     }
-    lc::Bool support_visible(lc::Float3 local,lc::Float3 normal,lc::UInt patch)const{
-        using namespace lc;
+    lcompute::Bool support_visible(lcompute::Float3 local,lcompute::Float3 normal,lcompute::UInt patch)const{
+        using namespace lcompute;
         Bool visible=true;
         if(exact_visibility_){
             Float3 pn=anchor_normals_->read(patch).xyz();
@@ -900,18 +900,18 @@ public:
             Float3 d=b-a;Float distance=sqrt(dot(d,d));
             if_(distance>epsilon_*8.f,[&]{
                 auto hit=trace(a,d/distance,distance-epsilon_*3.f,0u,
-                    lc::make_float3(0.f),false,true);
+                    lcompute::make_float3(0.f),false,true);
                 visible=!hit.hit;
             });
         }
         return visible;
     }
-    lc::UInt4 lookup_cell(lc::UInt key,lc::UInt material) const {
-        using namespace lc;
+    lcompute::UInt4 lookup_cell(lcompute::UInt key,lcompute::UInt material) const {
+        using namespace lcompute;
         UInt h=key^(material*0x9e3779b9u);h^=h>>16u;h*=0x7feb352du;
         h^=h>>15u;h*=0x846ca68bu;h^=h>>16u;
-        UInt4 result=lc::make_uint4(0u);
-        for(auto k:lc::dynamic_range(max_probe_)){
+        UInt4 result=lcompute::make_uint4(0u);
+        for(auto k:lcompute::dynamic_range(max_probe_)){
             UInt4 e=table_->read((h+k)&mask_);
             if_(e.z==0u,[&]{break_();});
             if_((e.x==key)&(e.y==material),[&]{result=e;break_();});
@@ -919,13 +919,13 @@ public:
         return result;
     }
     struct Sample {
-        lc::Float3 indirect,solar,emissive;
-        lc::Float weight,unresolved;
-        lc::Bool gathered,repaired;
+        lcompute::Float3 indirect,solar,emissive;
+        lcompute::Float weight,unresolved;
+        lcompute::Bool gathered,repaired;
     };
-    struct Responses { lc::Float3 solar,emissive; };
-    Responses radiance(lc::UInt patch,lc::UInt material,bool outgoing) const {
-        using namespace lc;
+    struct Responses { lcompute::Float3 solar,emissive; };
+    Responses radiance(lcompute::UInt patch,lcompute::UInt material,bool outgoing) const {
+        using namespace lcompute;
         Float3 solar=response_[0]->read(patch).xyz(),emissive=response_[1]->read(patch).xyz();
         if(outgoing){
             solar+=material_rho(material)*injection_->read(patch);
@@ -935,29 +935,29 @@ public:
     }
     // Compact C1 radial kernel in tangent space. Nonnegative normalized
     // reconstruction cannot overshoot the accepted radiance values.
-    Sample sample_field(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun,
+    Sample sample_field(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,lcompute::Float3 sun,
                         bool outgoing=false,bool native_only=false,bool wide=false) const {
-        using namespace lc;
+        using namespace lcompute;
         Float4 origin=lo_;
         Float3 local=p-origin.xyz(),g=local*origin.w;
-        Float3 base=floor(clamp(g,lc::make_float3(0.f),lc::make_float3(float(cells_-1))));
-        Float3 solar=lc::make_float3(0.f),emissive=lc::make_float3(0.f);
+        Float3 base=floor(clamp(g,lcompute::make_float3(0.f),lcompute::make_float3(float(cells_-1))));
+        Float3 solar=lcompute::make_float3(0.f),emissive=lcompute::make_float3(0.f);
         Float total=0.f,missing=0.f,seed_weight=0.f;
         // Include all cells touched by the compact kernel, even at grid
         // boundaries. Prune cells by their lower distance bound.
         const uint32_t side=wide?7u:5u;
         const float radius=wide?2.75f:1.55f;
         const float plane_limit=wide?.17f:.12f;
-        for(auto j:lc::dynamic_range(side*side*side)){
-            Float3 c=base+lc::make_float3(cast<float>(j%side)-float(side/2u),
+        for(auto j:lcompute::dynamic_range(side*side*side)){
+            Float3 c=base+lcompute::make_float3(cast<float>(j%side)-float(side/2u),
                 cast<float>((j/side)%side)-float(side/2u),cast<float>(j/(side*side))-float(side/2u));
-            Float3 nearest=max(max(c-g,g-(c+1.f)),lc::make_float3(0.f));
+            Float3 nearest=max(max(c-g,g-(c+1.f)),lcompute::make_float3(0.f));
             if_((c.x>=0.f)&(c.y>=0.f)&(c.z>=0.f)&
                 (c.x<float(cells_))&(c.y<float(cells_))&(c.z<float(cells_))&
                 (dot(nearest,nearest)<radius*radius+plane_limit*plane_limit),[&]{
                 UInt key=cast<uint32_t>(c.x)|(cast<uint32_t>(c.y)<<6u)|(cast<uint32_t>(c.z)<<12u);
                 UInt4 range=lookup_cell(key,material);
-                for(auto k:lc::dynamic_range(range.w)){
+                for(auto k:lcompute::dynamic_range(range.w)){
                     UInt patch=support_ids_->read(range.z-1u+k);
                     Bool eligible=patch<native_;
                     if(!native_only)eligible=true;
@@ -989,37 +989,37 @@ public:
             });
         }
         if_(total>1.e-7f,[&]{solar/=total;emissive/=total;missing/=total;});
-        return {solar*sun+emissive,solar,emissive,total,missing,lc::Bool(false),seed_weight>0.f};
+        return {solar*sun+emissive,solar,emissive,total,missing,lcompute::Bool(false),seed_weight>0.f};
     }
     // All ray misses are black. At a hit with missing source support, evaluate
     // its actual emission and sun visibility; the unknown higher-order part
     // remains explicitly counted as unresolved, never invented as ambient.
-    Sample gather(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun) const {
-        using namespace lc;
-        Float3 solar=lc::make_float3(0.f),emissive=lc::make_float3(0.f);
+    Sample gather(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,lcompute::Float3 sun) const {
+        using namespace lcompute;
+        Float3 solar=lcompute::make_float3(0.f),emissive=lcompute::make_float3(0.f);
         Float total=0.f,missing=0.f;
         if(exact_visibility_){
             Float4 origin=lo_;Float3 local=p-origin.xyz();
-            for(auto j:lc::dynamic_range(48u)){
+            for(auto j:lcompute::dynamic_range(48u)){
                 UInt chart=j/16u,ia=(j/4u)%4u,ib=j%4u;
                 auto node=[](UInt i){
                     Float x=-.8611363116f,w=.3478548451f;
                     if_(i==1u,[&]{x=-.3399810436f;w=.6521451549f;});
                     if_(i==2u,[&]{x=.3399810436f;w=.6521451549f;});
                     if_(i==3u,[&]{x=.8611363116f;});
-                    return lc::make_float2(x,w);
+                    return lcompute::make_float2(x,w);
                 };
                 Float2 a=node(ia),b=node(ib);
-                Float3 d=lc::make_float3(1.f,a.x,b.x);
-                if_(chart==1u,[&]{d=lc::make_float3(a.x,1.f,b.x);});
-                if_(chart==2u,[&]{d=lc::make_float3(a.x,b.x,1.f);});
+                Float3 d=lcompute::make_float3(1.f,a.x,b.x);
+                if_(chart==1u,[&]{d=lcompute::make_float3(a.x,1.f,b.x);});
+                if_(chart==2u,[&]{d=lcompute::make_float3(a.x,b.x,1.f);});
                 Float length2=dot(d,d);d/=sqrt(length2);
                 Float cosine=dot(d,n);
                 if_(cosine<0.f,[&]{d=-d;cosine=-cosine;});
                 Float w=a.y*b.y*cosine/(float(pi)*length2*sqrt(length2));
                 if_(w>1.e-7f,[&]{
                     total+=w;
-                    auto hit=trace(local+n*(epsilon_*3.f),d,trace_distance_,0u,lc::make_float3(0.f),false);
+                    auto hit=trace(local+n*(epsilon_*3.f),d,trace_distance_,0u,lcompute::make_float3(0.f),false);
                     if_(hit.hit,[&]{
                         Float3 point=p+n*(epsilon_*3.f)+d*hit.t;
                         auto source=sample_field(point,hit.normal,hit.material,sun,true,true);
@@ -1030,7 +1030,7 @@ public:
                         if_(source.weight>1.e-7f,[&]{
                             solar+=source.solar*w;emissive+=source.emissive*w;
                         }).else_([&]{
-                            solar+=direct(point,hit.normal,hit.normal,hit.material,lc::make_float3(1.f))*w;
+                            solar+=direct(point,hit.normal,hit.normal,hit.material,lcompute::make_float3(1.f))*w;
                             emissive+=material_emission(hit.material)*w;
                             missing+=w;
                         });
@@ -1042,10 +1042,10 @@ public:
                 solar=rho*solar/total;emissive=rho*emissive/total;missing/=total;
             });
         }
-        return {solar*sun+emissive,solar,emissive,total,missing,lc::Bool(true),lc::Bool(false)};
+        return {solar*sun+emissive,solar,emissive,total,missing,lcompute::Bool(true),lcompute::Bool(false)};
     }
-    Sample sample(lc::Float3 p,lc::Float3 n,lc::UInt material,lc::Float3 sun) const {
-        using namespace lc;
+    Sample sample(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,lcompute::Float3 sun) const {
+        using namespace lcompute;
         auto out=sample_field(p,n,material,sun);
         if_(out.weight<.2f,[&]{
             auto wide=sample_field(p,n,material,sun,false,false,true);
@@ -1069,25 +1069,25 @@ public:
     }
     // Independent diffuse path tracer. No GST coefficients, interpolation,
     // receiver mapping, or Nanite visibility are consulted.
-    static lc::UInt random_bits(lc::UInt x) {
+    static lcompute::UInt random_bits(lcompute::UInt x) {
         x^=x>>16u;x*=0x7feb352du;x^=x>>15u;x*=0x846ca68bu;x^=x>>16u;
         return x;
     }
-    static lc::Float random(lc::UInt &state) {
-        using namespace lc;
+    static lcompute::Float random(lcompute::UInt &state) {
+        using namespace lcompute;
         state=state*747796405u+2891336453u;
         return cast<float>(random_bits(state)>>8u)*(1.f/16777216.f);
     }
-    lc::Float3 reference_path(lc::Float3 eye,lc::Float3 direction,lc::Float3 sun,
-                              lc::UInt seed,lc::UInt max_bounces) const {
-        using namespace lc;
-        Float3 radiance=lc::make_float3(0.f);
+    lcompute::Float3 reference_path(lcompute::Float3 eye,lcompute::Float3 direction,lcompute::Float3 sun,
+                              lcompute::UInt seed,lcompute::UInt max_bounces) const {
+        using namespace lcompute;
+        Float3 radiance=lcompute::make_float3(0.f);
         if(exact_visibility_){
             Float4 origin=lo_,sd=shadow_d_,su=shadow_u_,sv=shadow_v_;
             Float3 o=eye-origin.xyz(),d=normalize(direction);
-            Float3 throughput=lc::make_float3(1.f);
-            for(auto bounce:lc::dynamic_range(max_bounces)){
-                auto hit=trace(o,d,1.e30f,0u,lc::make_float3(0.f),false);
+            Float3 throughput=lcompute::make_float3(1.f);
+            for(auto bounce:lcompute::dynamic_range(max_bounces)){
+                auto hit=trace(o,d,1.e30f,0u,lcompute::make_float3(0.f),false);
                 if_(!hit.hit,[&]{break_();});
                 Float3 n=hit.normal,p=o+d*hit.t;
                 Float3 rho=material_rho(hit.material);
@@ -1102,7 +1102,7 @@ public:
                 Float cosine=dot(n,wi);
                 if_(cosine>0.f,[&]{
                     auto blocker=trace(p+n*(epsilon_*3.f),wi,trace_distance_,
-                        0u,lc::make_float3(0.f),false,true);
+                        0u,lcompute::make_float3(0.f),false,true);
                     if_(!blocker.hit,[&]{radiance+=throughput*rho*sun*(cosine*float(1./pi));});
                 });
                 throughput*=rho;
@@ -1114,8 +1114,8 @@ public:
                 });
                 // Cosine-weighted Lambertian sampling cancels BRDF*cos/pdf.
                 Float r2=random(seed),phi=2.f*float(pi)*random(seed);
-                Float3 axis=lc::make_float3(0.f,1.f,0.f);
-                if_(abs(n.y)>.9f,[&]{axis=lc::make_float3(1.f,0.f,0.f);});
+                Float3 axis=lcompute::make_float3(0.f,1.f,0.f);
+                if_(abs(n.y)>.9f,[&]{axis=lcompute::make_float3(1.f,0.f,0.f);});
                 Float3 tangent=normalize(cross(axis,n)),bitangent=cross(n,tangent);
                 Float r=sqrt(r2);
                 d=normalize(tangent*(r*cos(phi))+bitangent*(r*sin(phi))+n*sqrt(max(0.f,1.f-r2)));
@@ -1124,22 +1124,22 @@ public:
         }
         return radiance;
     }
-    lc::Float3 material_rho(lc::UInt m) const{return source_rho_->read(lc::min(m,materials_-1u)).xyz();}
-    lc::Float3 material_emission(lc::UInt m) const{return source_emission_->read(lc::min(m,materials_-1u)).xyz();}
-    lc::Float solar_visibility(lc::Float3 p,lc::Float3 normal,lc::Float3 shading,bool cosine_weighted) const {
-        using namespace lc;
+    lcompute::Float3 material_rho(lcompute::UInt m) const{return source_rho_->read(lcompute::min(m,materials_-1u)).xyz();}
+    lcompute::Float3 material_emission(lcompute::UInt m) const{return source_emission_->read(lcompute::min(m,materials_-1u)).xyz();}
+    lcompute::Float solar_visibility(lcompute::Float3 p,lcompute::Float3 normal,lcompute::Float3 shading,bool cosine_weighted) const {
+        using namespace lcompute;
         Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
         if(exact_visibility_){
             Float vis=0.f;Float4 origin=lo_;
             // Four deterministic directions across the physical solar disk
             // (angular radius ~0.266 degrees), not a receiver-position blur.
-            for(auto j:lc::dynamic_range(4u)){
+            for(auto j:lcompute::dynamic_range(4u)){
                 Float sx=-1.f,sy=-1.f;
                 if_((j&1u)!=0u,[&]{sx=1.f;});if_((j&2u)!=0u,[&]{sy=1.f;});
                 Float3 direction=normalize(d.xyz()+(u.xyz()*sx+v.xyz()*sy)*.0023213f);
                 if_(dot(normal,direction)>1.e-4f,[&]{
                     auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),direction,
-                        trace_distance_,0u,lc::make_float3(0.f),false,true);
+                        trace_distance_,0u,lcompute::make_float3(0.f),false,true);
                     if_(!h.hit,[&]{
                         if(cosine_weighted)vis+=.25f*max(0.f,dot(shading,direction));
                         else vis+=.25f;
@@ -1160,7 +1160,7 @@ public:
             Float fx=x-.5f,fy=y-.5f;
             Float lx=floor(fx),ly=floor(fy);
             Float tx=fx-lx,ty=fy-ly;
-            for(auto j:lc::dynamic_range(4u)){
+            for(auto j:lcompute::dynamic_range(4u)){
                 UInt bx=j&1u,by=(j>>1u)&1u;
                 Float xx=lx+cast<float>(bx),yy=ly+cast<float>(by);
                 UInt ix=cast<uint32_t>(clamp(xx,0.f,float(shadow_size_-1)));
@@ -1176,12 +1176,12 @@ public:
         if(cosine_weighted)vis*=max(0.f,dot(shading,d.xyz()));
         return vis;
     }
-    lc::Float shadow_visibility(lc::Float3 p,lc::Float3 normal) const {
+    lcompute::Float shadow_visibility(lcompute::Float3 p,lcompute::Float3 normal) const {
         return solar_visibility(p,normal,normal,false);
     }
-    lc::Float3 direct(lc::Float3 p,lc::Float3 geometric_normal,lc::Float3 shading_normal,
-                      lc::UInt material,lc::Float3 sun) const {
-        using namespace lc;
+    lcompute::Float3 direct(lcompute::Float3 p,lcompute::Float3 geometric_normal,lcompute::Float3 shading_normal,
+                      lcompute::UInt material,lcompute::Float3 sun) const {
+        using namespace lcompute;
         Float irradiance_factor=solar_visibility(p,geometric_normal,shading_normal,true);
         Float3 irradiance=sun*(irradiance_factor*float(1./pi));
         return material_rho(material)*irradiance;
