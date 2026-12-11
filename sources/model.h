@@ -386,7 +386,24 @@ namespace model
                     _reused_meshes);
         }
         void release_import_reader() {
-            // A complete immutable world needs no live USD stage/index.
+            // A complete immutable world needs no live USD stage/index or
+            // redundant root triangle soup used only to construct proxies.
+            // Compressed render pages, DAGs, cluster bounds and all instance
+            // transforms remain intact; no renderable geometry is removed.
+            if (_nanite && _nanite->prepared) {
+                size_t bytes = 0u;
+                for (auto &asset : _nanite->data->assets) {
+                    bytes += asset.root_positions.capacity() * sizeof(float)
+                        + asset.root_normals.capacity() * sizeof(float)
+                        + asset.root_uvs.capacity() * sizeof(float)
+                        + asset.root_indices.capacity() * sizeof(uint32_t);
+                    std::vector<float>().swap(asset.root_positions);
+                    std::vector<float>().swap(asset.root_normals);
+                    std::vector<float>().swap(asset.root_uvs);
+                    std::vector<uint32_t>().swap(asset.root_indices);
+                }
+                std::fprintf(stderr, "[world] released %.1f MiB of proxy build-only geometry\n", double(bytes) / 1048576.0);
+            }
             _reader.reset();
         }
         bool empty() const noexcept { return _retained + _added == 0; }
