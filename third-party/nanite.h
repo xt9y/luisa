@@ -12132,6 +12132,7 @@ struct DebugMeshInstance {
 
 struct Scene {
     std::shared_ptr<void> archive_backing;
+    bool archive_cook = false;
     std::function<void(const char *, uint64_t, uint64_t)> load_progress;
     // Runtime aggregates are optional; source instancing remains authoritative.
     size_t spatial_proxy_bytes = 0u;
@@ -14868,8 +14869,9 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     if(env_enabled("NANITE_DISABLE_VOXEL_LOD"))return false;
     const auto &chunk=scene.chunks[chunk_id];
     constexpr int n=16;
-    constexpr size_t max_work=2000000u;
-    if(chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
+    const size_t max_work = scene.archive_cook ? 16000000u : 2000000u;
+    if(!scene.archive_cook &&
+       chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
     const double extent=std::max({double(chunk.hi.x)-chunk.lo.x,
         double(chunk.hi.y)-chunk.lo.y,double(chunk.hi.z)-chunk.lo.z});
     const double cell=extent/(n-2);
@@ -14971,11 +14973,12 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
 }
 
 static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBuild &result, VoxelPrototypeCache &cache) {
-    constexpr size_t minimum_placements = 64u;
     const auto &chunk = scene.chunks[chunk_id];
     const size_t placement_count = chunk.instances_view().size() + chunk.assemblies_view().size();
-    if (chunk.aggregate_assembly != INVALID ||
-        placement_count < minimum_placements || !chunk.has_bounds) return;
+    const size_t minimum_placements = scene.archive_cook ? 2u : 64u;
+    if (chunk.aggregate_assembly != INVALID || !chunk.has_bounds ||
+        (placement_count < minimum_placements &&
+         (!scene.archive_cook || chunk.output_part_bound < 8u))) return;
 
     // Dense foliage uses the occupancy union above rather than expanded
     // triangle soup. If bounded voxel work fails, keep source instancing.
@@ -15010,7 +15013,10 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
                 assembly.proxy_source_error * transform_scale(matrix));
         }
     }
-    if (part_count < minimum_placements) return;
+    if (part_count < minimum_placements) {
+        if (scene.archive_cook) dense_fallback();
+        return;
+    }
 
     auto &aggregate = result.aggregate;
     aggregate.bounds_center = (chunk.lo + chunk.hi) * .5f;
@@ -15089,7 +15095,10 @@ static void publish_chunk_proxy(Scene &scene, uint chunk_id, ChunkProxyBuild &re
         for (const auto &v : a.group_levels) bytes += sizeof(v)+v.capacity()*sizeof(uint);
         for (const auto &v : a.root_group_levels) bytes += sizeof(v)+v.capacity()*sizeof(uint);
     }
-    constexpr size_t budget = 32u*1024u*1024u;
+    // Offline archives can store every useful proxy on disk. A small
+    // interactive import still retains its original memory guard.
+    const size_t budget = scene.archive_cook ? std::numeric_limits<size_t>::max() :
+        32u*1024u*1024u;
     if (bytes > budget - std::min(budget, scene.spatial_proxy_bytes)) return;
     scene.spatial_proxy_bytes += bytes;
     chunk.aggregate_proxy_bytes = bytes;
@@ -15145,8 +15154,10 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     std::vector<uint> candidates;
     for (uint id = 0; id < scene.chunks.size(); ++id) {
         const auto &chunk = scene.chunks[id];
+        const size_t placements = chunk.instances_view().size() + chunk.assemblies_view().size();
         if (chunk.aggregate_assembly == INVALID && chunk.has_bounds &&
-            chunk.instances_view().size() + chunk.assemblies_view().size() >= 64u)
+            (scene.archive_cook ? (placements >= 2u || chunk.output_part_bound >= 8u) :
+                placements >= 64u))
             candidates.push_back(id);
     }
     workers = std::min(workers, std::max(1u, narrow(candidates.size())));
@@ -15159,11 +15170,13 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     std::stable_sort(candidates.begin(),candidates.end(),[&](uint a,uint b) {
         return scene.chunks[a].output_part_bound > scene.chunks[b].output_part_bound;
     });
-    const size_t candidate_limit = std::min(candidates.size(), max_proxy_candidates);
+    const size_t candidate_limit = scene.archive_cook ? candidates.size() :
+        std::min(candidates.size(), max_proxy_candidates);
     VoxelPrototypeCache cache(scene);
     if (scene.load_progress) scene.load_progress("Compiling bounded spatial proxies", 0u, candidate_limit);
     for (size_t first = 0; first < candidate_limit; first += batch_size) {
-        if (scene.spatial_proxy_bytes >= 32u*1024u*1024u - 64u*1024u) break;
+        if (!scene.archive_cook &&
+            scene.spatial_proxy_bytes >= 32u*1024u*1024u - 64u*1024u) break;
         const size_t count = std::min(batch_size, candidate_limit - first);
         std::vector<ChunkProxyBuild> results(count);
         if (workers == 1u || count == 1u) {
@@ -15196,9 +15209,14 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         processed = first + count;
         if (scene.load_progress) scene.load_progress("Compiling bounded spatial proxies", processed, candidate_limit);
     }
-    if (!candidates.empty())
-        std::fprintf(stderr, "[nanite] bounded spatial proxies: %zu/%zu candidates, %.2f MiB accounted, %u workers\n",
-            processed, candidates.size(), double(scene.spatial_proxy_bytes)/1048576.0, workers);
+    if (!candidates.empty()) {
+        size_t published = 0u;
+        for (const auto &chunk : scene.chunks)
+            published += chunk.aggregate_assembly != INVALID;
+        std::fprintf(stderr, "[nanite] spatial proxies: %zu/%zu candidates processed, %zu/%zu chunks covered, %.2f MiB accounted, %u workers\n",
+            processed, candidates.size(), published, scene.chunks.size(),
+            double(scene.spatial_proxy_bytes)/1048576.0, workers);
+    }
 }
 
 #if NANITE_DEBUG_TIMING
@@ -17732,8 +17750,10 @@ static auto setup(
                     aggregate_error_pixels = projected_error_cpu(
                         bounds, chunk.aggregate_error, camera, height);
                     const float base_threshold = lod_pixels * (world_chunk_size > 0.f ? std::clamp(.5f + ring * .125f, .5f, 8.f) : 1.f);
-                    const float threshold = chunk_proxy_state[chunk_id]
-                        ? base_threshold : base_threshold * .9f;
+                    // An archive uses deterministic screen-error cuts. A
+                    // failed preflight must not alter the next frame's cut.
+                    const float threshold = scene.archive_backing ? base_threshold :
+                        (chunk_proxy_state[chunk_id] ? base_threshold : base_threshold * .9f);
                     use_aggregate = ring >= 1.f && aggregate_error_pixels <= threshold;
                     ++aggregate_proxy_candidates;
                     const uint error_bin = aggregate_error_pixels < 0.5f ? 0u :
@@ -17815,7 +17835,8 @@ static auto setup(
             }
             std::sort(visible_chunks.begin(), visible_chunks.end(),
                 [](const VisibleChunk &a, const VisibleChunk &b) {
-                    return a.distance_squared < b.distance_squared;
+                    return a.distance_squared == b.distance_squared ? a.id < b.id :
+                        a.distance_squared < b.distance_squared;
                 });
 #if NANITE_DEBUG_TIMING
             if (timings)
@@ -18441,6 +18462,10 @@ struct nanite_renderer {
     bool rendered = false;
     float effective_streaming_radius{};
     uint32_t radius_recovery_frames{};
+    bool capacity_view_valid = false;
+    nanite_camera capacity_camera{};
+    float capacity_lod{};
+    uint32_t capacity_chunk_radius{};
     bool capacity_radius_fallback = true;
     bool near_cell_valid = false;
     double near_x{}, near_y{}, near_z{};
@@ -19060,6 +19085,7 @@ void nanite_set_streaming_radius(nanite_renderer *renderer, float radius)
         renderer->config.streaming_radius = radius;
         renderer->effective_streaming_radius = radius;
         renderer->radius_recovery_frames = 0u;
+        renderer->capacity_view_valid = false;
     }
 }
 
@@ -19074,6 +19100,7 @@ void nanite_set_capacity_radius_fallback(nanite_renderer *renderer, int enabled)
     renderer->capacity_radius_fallback = enabled != 0;
     renderer->effective_streaming_radius = renderer->config.streaming_radius;
     renderer->radius_recovery_frames = 0u;
+    renderer->capacity_view_valid = false;
 }
 
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
@@ -19165,14 +19192,22 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             !env_enabled("NANITE_BENCHMARK_FRAMES");
         const float requested_radius = renderer->config.streaming_radius;
         const float previous_radius = renderer->effective_streaming_radius;
-        float radius = allow_fallback ? previous_radius : requested_radius;
-        if (allow_fallback && radius != requested_radius &&
-            ++renderer->radius_recovery_frames >= 120u) {
-            radius = requested_radius > 0.f
-                ? std::min(requested_radius, radius * 1.25f)
-                : (radius >= 128.f ? 0.f : radius * 1.25f);
-            renderer->radius_recovery_frames = 0u;
-        }
+        // Capacity depends on the view and LOD settings, not elapsed frames.
+        // Never oscillate between failed probes while standing still.
+        auto same3 = [](const float *a, const float *b) {
+            return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+        };
+        const auto &last = renderer->capacity_camera;
+        const bool changed = !renderer->capacity_view_valid ||
+            !same3(camera->position, last.position) ||
+            !same3(camera->forward, last.forward) ||
+            !same3(camera->right, last.right) ||
+            !same3(camera->up, last.up) ||
+            camera->near_plane != last.near_plane ||
+            camera->tan_half_fov_y != last.tan_half_fov_y ||
+            renderer->config.lod_pixels != renderer->capacity_lod ||
+            renderer->config.world_chunk_radius != renderer->capacity_chunk_radius;
+        float radius = allow_fallback && !changed ? previous_radius : requested_radius;
         for (;;) {
             try {
                 renderer->dispatch(*camera, renderer->config.lod_pixels, radius,
@@ -19185,6 +19220,10 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
                     ? 64.f : std::max(.5f, radius * .65f);
             }
         }
+        renderer->capacity_camera = *camera;
+        renderer->capacity_lod = renderer->config.lod_pixels;
+        renderer->capacity_chunk_radius = renderer->config.world_chunk_radius;
+        renderer->capacity_view_valid = true;
         renderer->effective_streaming_radius = radius;
         if (radius != previous_radius)
             std::fprintf(stderr,
