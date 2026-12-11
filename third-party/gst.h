@@ -1029,7 +1029,7 @@ struct Transport {
                     double compression_phase=double(hash(i+1u,0x76bd35c1u))/4294967296.;
                     auto fract=[](double x){return x-std::floor(x);};
                     for(uint32_t j=0;j<count;++j){
-                        uint32_t sample=j%spatial_samples,angular=j/spatial_samples;
+                        uint32_t sample=j%(spatial_samples/2u),angular=j/(spatial_samples/2u);
                         V normal=unit(Visibility::point(p.point_normals[sample]));
                         V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
                         V tangent=unit(cross(std::abs(normal.y)>.9?V{1,0,0}:V{0,1,0},normal));
@@ -1391,6 +1391,178 @@ public:
             double rel=std::sqrt(e/std::max(r,1.e-20));
             std::fprintf(stderr,"GST: GPU response %u relative L2 %.8g\n",mode,rel);
             if(rel>1.e-3&&e>1.e-12)throw std::runtime_error("GST GPU response validation failed");
+        }
+        // Independent, GPU-accelerated defect correction. The base CSR
+        // solve is unchanged. Reserve disjoint spatial reservoirs and new
+        // angular samples; use the existing matrix as a preconditioner.
+        if(t.cfg.physical_correction&&t.cfg.max_iterations&&t.cfg.correction_iterations){
+            const uint64_t budget=t.cfg.refinement_ray_budget>stats.refinement_rays?
+                t.cfg.refinement_ray_budget-stats.refinement_rays:0u;
+            constexpr uint32_t samples=48u,batch=2048u,sites=spatial_samples/2u;
+            uint32_t selected=uint32_t(std::min<uint64_t>(n_,budget/samples));
+            if(selected){
+                std::vector<uint32_t> candidates(n_);
+                for(uint32_t i=0;i<n_;++i)candidates[i]=i;
+                auto score=[&](uint32_t i){
+                    const auto &p=t.patches[i];
+                    // Prefer high uncertainty, large visible supports and
+                    // small sample counts; include a floor for dark receivers.
+                    double source=std::max({double(t.first_solar[i].x),double(t.first_solar[i].y),
+                        double(t.first_solar[i].z),double(t.first_emission[i].x),
+                        double(t.first_emission[i].y),double(t.first_emission[i].z)});
+                    return std::sqrt(p.area)*(0.02+double(t.quality[i])+std::sqrt(source))/
+                        std::sqrt(double(std::max(1u,t.integration_count[i])));
+                };
+                if(selected<n_)std::nth_element(candidates.begin(),candidates.begin()+selected,candidates.end(),
+                    [&](uint32_t a,uint32_t b){double x=score(a),y=score(b);return x==y?a<b:x>y;});
+                candidates.resize(selected);
+                std::sort(candidates.begin(),candidates.end());
+                auto positions=alloc<float4>(size_t(batch)*sites);
+                auto normals=alloc<float4>(size_t(batch)*sites);
+                auto guides=alloc<float4>(batch);
+                auto indices=alloc<uint32_t>(batch);
+                auto out_s=alloc<float4>(batch),out_e=alloc<float4>(batch);
+                auto counts=alloc<uint32_t>(batch);
+                auto gather=gpu_.compile<1>([&](){
+                    UInt k=dispatch_id().x,id=indices->read(k);
+                    Float3 solar=lcompute::make_float3(0.f),emit=lcompute::make_float3(0.f);
+                    Float square_s=0.f,square_e=0.f;UInt shadow_rays=0u;
+                    Float4 guide=guides->read(k);
+                    UInt seed=random_bits(id^0xb8a7f291u);
+                    Float4 origin=lo_;
+                    for(auto j:lcompute::dynamic_range(samples)){
+                        UInt site=k*sites+j%sites;
+                        Float3 p=positions->read(site).xyz(),n=normals->read(site).xyz();
+                        Float3 axis=lcompute::make_float3(0.f,1.f,0.f);
+                        if_(abs(n.y)>.9f,[&]{axis=lcompute::make_float3(1.f,0.f,0.f);});
+                        Float3 tangent=normalize(cross(axis,n)),bitangent=cross(n,tangent);
+                        Float u=random(seed),phi=2.f*float(pi)*random(seed);
+                        Float3 d=normalize(tangent*(sqrt(u)*cos(phi))+bitangent*(sqrt(u)*sin(phi))+n*sqrt(1.f-u));
+                        // Mixture of cosine hemisphere and a cone aimed at a
+                        // high-value cached target. Balance PDF preserves the
+                        // original cosine integral, including cone misses.
+                        Float3 g=guide.xyz()-p;
+                        Float g2=dot(g,g);
+                        Float mix=0.f;
+                        if_((guide.w>0.f)&(g2>epsilon_*epsilon_),[&]{mix=.25f;});
+                        g=g/sqrt(max(g2,1.e-20f));
+                        constexpr float cone_cos=.8660254037844386f;
+                        if_(random(seed)<mix,[&]{
+                            Float3 a=lcompute::make_float3(0.f,1.f,0.f);
+                            if_(abs(g.y)>.9f,[&]{a=lcompute::make_float3(1.f,0.f,0.f);});
+                            Float3 t=normalize(cross(a,g)),b=cross(g,t);
+                            Float z=1.f-u*(1.f-cone_cos),r=sqrt(max(0.f,1.f-z*z));
+                            d=normalize(g*z+t*(r*cos(phi))+b*(r*sin(phi)));
+                        });
+                        Float cosine=max(0.f,dot(n,d));
+                        Float pdf=(1.f-mix)*cosine*float(1./pi);
+                        if_(dot(g,d)>=cone_cos,[&]{pdf+=mix*float(1./(2.*pi*(1.-cone_cos)));});
+                        Float weight=cosine*float(1./pi)/max(pdf,1.e-20f);
+                        Float3 a=lcompute::make_float3(0.f),b=lcompute::make_float3(0.f);
+                        if_(cosine>0.f,[&]{
+                            Float3 o=p+n*(epsilon_*3.f);
+                            auto h=trace(o,d,trace_distance_,0u,lcompute::make_float3(0.f),false);
+                            if_(h.hit,[&]{
+                                Float3 q=o+d*h.t+origin.xyz();
+                                auto cached=sample_nodal(q,h.normal,h.material,lcompute::make_float3(1.f));
+                                Float direct_factor=0.f;
+                                for(auto light:lcompute::dynamic_range(4u)){
+                                    Float3 wi=solar_params_->read(light*4u+2u).xyz();
+                                    Float c=dot(h.normal,wi);
+                                    if_(c>1.e-4f,[&]{
+                                        ++shadow_rays;
+                                        auto block=trace(q-origin.xyz()+h.normal*(epsilon_*3.f),wi,
+                                            trace_distance_,0u,lcompute::make_float3(0.f),false,true);
+                                        if_(!block.hit,[&]{direct_factor+=c*float(.25/pi);});
+                                    });
+                                }
+                                a=(cached.solar+material_rho(h.material)*direct_factor)*weight;
+                                b=(cached.emissive+material_emission(h.material))*weight;
+                            });
+                        });
+                        Float3 rho=rho_->read(id).xyz();a*=rho;b*=rho;
+                        solar+=a;emit+=b;square_s+=dot(a,a);square_e+=dot(b,b);
+                    }
+                    solar/=float(samples);emit/=float(samples);
+                    Float se_s=max(0.f,square_s/float(samples)-dot(solar,solar))/float(samples-1u);
+                    Float se_e=max(0.f,square_e/float(samples)-dot(emit,emit))/float(samples-1u);
+                    out_s->write(k,lcompute::make_float4(solar-response_[0]->read(id).xyz(),se_s));
+                    out_e->write(k,lcompute::make_float4(emit-response_[1]->read(id).xyz(),se_e));
+                    counts->write(k,shadow_rays);
+                });
+                std::vector<float4> pos(size_t(batch)*sites),nor(size_t(batch)*sites),guide(batch),solar(batch),emit(batch);
+                std::vector<uint32_t> id(batch),shadow_count(batch);
+                std::array<std::vector<float4>,2> defect{std::vector<float4>(n_,make_float4(0.f)),
+                    std::vector<float4>(n_,make_float4(0.f))};
+                double error=0.,variance=0.,correction=0.,area=0.;
+                for(uint32_t start=0;start<selected;start+=batch){
+                    uint32_t size=std::min(batch,selected-start);
+                    for(uint32_t k=0;k<size;++k){
+                        uint32_t i=candidates[start+k];id[k]=i;
+                        const auto &p=t.patches[i];
+                        for(uint32_t j=0;j<sites;++j){pos[k*sites+j]=p.points[j+sites];nor[k*sites+j]=p.point_normals[j+sites];}
+                        double best=0.;guide[k]=make_float4(0.f);
+                        for(uint32_t j=t.row[i];j<t.row[i+1u];++j){
+                            uint32_t target=t.col[j];
+                            if(target&group_bit){
+                                uint32_t g=target&~group_bit;
+                                if(t.block_row[g]==t.block_row[g+1u])continue;
+                                target=t.block_nodes[t.block_row[g]];
+                            }
+                            auto &q=t.patches[target];
+                            auto h=t.first_solar[target]+t.first_emission[target];
+                            double value=t.value[j]*std::max({double(h.x),double(h.y),double(h.z)});
+                            if(value>best){best=value;guide[k]=vec4(q.position_sum*(1./q.area),1.f);}
+                        }
+                    }
+                    stream_<<positions.copy_from(pos.data())<<normals.copy_from(nor.data())<<guides.copy_from(guide.data())
+                        <<indices.copy_from(id.data())<<gather().dispatch(size)
+                        <<out_s.copy_to(solar.data())<<out_e.copy_to(emit.data())<<counts.copy_to(shadow_count.data())<<lcompute::synchronize();
+                    for(uint32_t k=0;k<size;++k){
+                        uint32_t i=id[k];double a=t.patches[i].area;area+=a;
+                        stats.correction_solar_rays+=shadow_count[k];
+                        for(uint32_t mode=0;mode<2u;++mode){
+                            auto v=mode?emit[k]:solar[k];
+                            double e=double(v.x)*v.x+double(v.y)*v.y+double(v.z)*v.z;
+                            double se=std::max(0.,double(v.w));
+                            if(!std::isfinite(e)||!std::isfinite(se))throw std::runtime_error("GST nonfinite physical residual");
+                            // A damped, noise-aware correction, not an
+                            // assertion that the measured residual is exact.
+                            double trust=.65*e/std::max(e+se,1.e-20);
+                            defect[mode][i]=make_float4(float(v.x*trust),float(v.y*trust),float(v.z*trust),0.f);
+                            error+=a*e;variance+=a*se;correction+=a*e*trust*trust;
+                            local_residual[i]=std::max(local_residual[i],float(std::sqrt(std::max(0.,e-se)/3.)));
+                        }
+                    }
+                }
+                stats.correction_nodes=selected;stats.correction_rays=uint64_t(selected)*samples;
+                stats.physical_residual_rms=std::sqrt(error/std::max(6.*area,1.e-30));
+                stats.physical_residual_se=std::sqrt(variance/std::max(6.*area,1.e-30));
+                stats.correction_rms=std::sqrt(correction/std::max(6.*area,1.e-30));
+                gather=decltype(gather){};
+                release(positions);release(normals);release(guides);release(indices);release(out_s);release(out_e);release(counts);
+                // Solve signed delta = defect + R F delta with the existing
+                // matrix. Do not clamp negative corrections during iteration.
+                auto add_correction=gpu_.compile<1>([&](UInt mode,UInt parity){
+                    UInt i=dispatch_id().x;Float4 delta=b_[0]->read(i);
+                    if_(parity!=0u,[&]{delta=b_[1]->read(i);});
+                    if_(mode==0u,[&]{response_[0]->write(i,max(response_[0]->read(i)+delta,lcompute::make_float4(0.f)));});
+                    if_(mode==1u,[&]{response_[1]->write(i,max(response_[1]->read(i)+delta,lcompute::make_float4(0.f)));});
+                });
+                stream_<<first_solar_.copy_from(defect[0].data())<<first_emission_.copy_from(defect[1].data());
+                for(uint32_t mode=0;mode<2u;++mode){
+                    stream_<<prepare(mode).dispatch(n_);
+                    for(uint32_t j=0;j<t.cfg.correction_iterations;++j){
+                        if(sides)stream_<<reduce[j%2u]().dispatch(sides);
+                        stream_<<step[j%2u](mode).dispatch(n_);
+                    }
+                    stream_<<add_correction(mode,t.cfg.correction_iterations%2u).dispatch(n_);
+                }
+                stream_<<lcompute::synchronize();
+                std::fprintf(stderr,"GST: independent correction %u nodes / %llu hemisphere rays / %llu shadow rays; pre-correction RMS %.6g, SE %.6g, applied defect RMS %.6g\n",
+                    selected,(unsigned long long)stats.correction_rays,(unsigned long long)stats.correction_solar_rays,
+                    stats.physical_residual_rms,stats.physical_residual_se,stats.correction_rms);
+            }
         }
         for(uint32_t i=native_;i<n_;++i)local_residual[i]=1.f;
         residual_=upload(local_residual);
