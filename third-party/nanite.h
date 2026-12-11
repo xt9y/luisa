@@ -16584,7 +16584,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 Viewport{0u, 0u, width, height}, state, &depth, target.view());
         };
         auto pyramid=[&]{
-            commands << hzb_base().dispatch(pixels);
+            commands << hzb_base().dispatch(mip_cpu[0].y,mip_cpu[0].z);
             for(uint i=1u;i<mip_count;++i)
                 commands << hzb_reduce(i).dispatch(mip_cpu[i].y,mip_cpu[i].z);
         };
