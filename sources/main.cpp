@@ -212,7 +212,7 @@ namespace init
         if (checkpoint) checkpoint();
         auto reader = std::make_shared<openusd::RegionalReader>(source.c_str());
         model::Scene scene(reader, openusd::Region{}, nullptr, checkpoint, archive_cell_size(size));
-        scene.set_archive_cook();
+        scene.set_archive_cook(destination);
         openusd::ImportObserver observer;
         observer.progress = [progress](const char *phase, uint64_t done, uint64_t total,
                                        uint64_t detail, uint64_t detail_total) {
