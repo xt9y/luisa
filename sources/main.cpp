@@ -923,7 +923,7 @@ namespace init
             else init::NANITE->renderer = nanite_create(
                 prepared.scene->get(), &init::GPU, &init::STREAM, &init::NANITE->config);
             model::check(bool(init::NANITE->renderer));
-            nanite_set_capacity_radius_fallback(init::NANITE->renderer, !CHUNK_MODE);
+            nanite_set_capacity_radius_fallback(init::NANITE->renderer, true);
         }
 #if NANITE_DEBUG_TIMING
         if (debug_lod_pixels > 0.f) {
@@ -1108,7 +1108,9 @@ static void service_world_region()
                         model::check(bool(next));
                         nanite_set_lod_pixels(next.get(), NANITE->config.lod_pixels);
                         nanite_set_world_chunk_radius(next.get(), FULL_WORLD_MODE ? 0u : CHUNK_RADIUS);
-                        nanite_set_capacity_radius_fallback(next.get(), ARCHIVE_MODE);
+                        // Preserve regional publication even when the requested view exceeds
+                        // bounded transient queues. Strict benchmark modes still disable fallback.
+                        nanite_set_capacity_radius_fallback(next.get(), true);
                         const auto &remap = prepared.scene->previous_mesh_remap();
                         if (NANITE->renderer && !remap.empty())
                             model::check(nanite_migrate_residency(next.get(), NANITE->renderer,
