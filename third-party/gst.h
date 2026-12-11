@@ -551,8 +551,28 @@ struct Transport {
             t.raster(p,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
                 depth[px]=std::max(depth[px],z);
             });
+            // Sub-texel silhouettes can be entirely absent from the coarse
+            // depth map. Score tiny potentially visible casters from original
+            // geometry as well, instead of relying only on coarse gradients.
+            std::vector<float> detail(tn,0.f);
+            visit([&](const Triangle &tri){
+                V a=p.project(tri.a),b=p.project(tri.b),c=p.project(tri.c);
+                double x0=(std::min({a.x,b.x,c.x})-p.x0)/p.dx;
+                double x1=(std::max({a.x,b.x,c.x})-p.x0)/p.dx;
+                double y0=(std::min({a.y,b.y,c.y})-p.y0)/p.dy;
+                double y1=(std::max({a.y,b.y,c.y})-p.y0)/p.dy;
+                double width=x1-x0,height=y1-y0;
+                if(!std::isfinite(width)||!std::isfinite(height)||width<1.e-7||height<1.e-7||
+                   (width>4.&&height>4.)||x1<0.||y1<0.||x0>=coarse||y0>=coarse)return;
+                uint32_t x=uint32_t(std::clamp(std::floor((x0+x1)*.5),0.,double(coarse-1u)));
+                uint32_t y=uint32_t(std::clamp(std::floor((y0+y1)*.5),0.,double(coarse-1u)));
+                const float front=depth[size_t(y)*coarse+x];
+                if(std::max({a.z,b.z,c.z})<double(front)-t.cell*.10)return;
+                auto &score=detail[size_t(y/8u)*tiles+x/8u];
+                score=std::min(128.f,score+float(std::min(4.,1.+width*height)));
+            });
             for(uint32_t ty=0;ty<tiles;++ty)for(uint32_t tx=0;tx<tiles;++tx){
-                double score=0.;
+                double score=detail[size_t(ty)*tiles+tx];
                 for(uint32_t y=ty*8u;y<(ty+1u)*8u;++y)
                 for(uint32_t x=tx*8u;x<(tx+1u)*8u;++x){
                     const float z=depth[size_t(y)*coarse+x];
@@ -735,7 +755,7 @@ struct Transport {
         if(!t.stats.native_patches)throw std::runtime_error("GST: no sampled transport supports");
         std::unordered_map<uint64_t,uint32_t>().swap(ids);
         // Keep pairs in old indexing until the sorted CSR build below.
-        std::fprintf(stderr,"GST: geometry-first %llu supports, %u sampled, %llu unsampled; geometric/projected area %.6g / %.6g\n",
+        std::fprintf(stderr,"GST: geometry-first %llu supports, %u sampled, %llu unsampled; geometric/integrated mass %.6g / %.6g\n",
             (unsigned long long)t.stats.geometry_supports,t.stats.native_patches,
             (unsigned long long)t.stats.coverage_seeds,t.stats.geometry_area,t.stats.projected_area);
         const uint32_t n=uint32_t(t.patches.size());
@@ -1214,10 +1234,26 @@ public:
         Float3 base=floor(clamp(g,lcompute::make_float3(0.f),lcompute::make_float3(float(cells_-1))));
         Float3 solar=lcompute::make_float3(0.f),emissive=lcompute::make_float3(0.f);
         Float total=0.f,missing=0.f,seed_weight=0.f;
+        // Local affine moving least squares on the tangent plane. Unlike
+        // a higher-order Galerkin transport basis, this is a reconstruction
+        // upgrade only; keep it monotone and fall back on degenerate fits.
+        Float sx=0.f,sy=0.f,sxx=0.f,sxy=0.f,syy=0.f;
+        Float3 solx=lcompute::make_float3(0.f),soly=lcompute::make_float3(0.f);
+        Float3 emx=lcompute::make_float3(0.f),emy=lcompute::make_float3(0.f);
+        Float3 slo=lcompute::make_float3(1.e30f),shi=lcompute::make_float3(0.f);
+        Float3 elo=lcompute::make_float3(1.e30f),ehi=lcompute::make_float3(0.f);
+        Float3 tangent=lcompute::make_float3(0.f),bitangent=lcompute::make_float3(0.f);
+        if(realtime){
+            Float3 axis=lcompute::make_float3(0.f,1.f,0.f);
+            if_(abs(n.y)>.9f,[&]{axis=lcompute::make_float3(1.f,0.f,0.f);});
+            tangent=normalize(cross(axis,n));bitangent=cross(n,tangent);
+        }
         // Include all cells touched by the compact kernel, even at grid
         // boundaries. Prune cells by their lower distance bound.
+        // A 3x3x3 neighborhood cannot cover a radius >1 cell at its
+        // boundary. Use compact radii fully contained by the visited cells.
         const uint32_t side=realtime?(wide?5u:3u):(wide?7u:5u);
-        const float radius=realtime?(wide?2.35f:1.25f):(wide?2.75f:1.55f);
+        const float radius=realtime?(wide?1.95f:.95f):(wide?2.75f:1.55f);
         const float plane_limit=wide?.14f:.10f;
         for(auto j:lcompute::dynamic_range(side*side*side)){
             Float3 c=base+lcompute::make_float3(cast<float>(j%side)-float(side/2u),
@@ -1255,6 +1291,14 @@ public:
                                 if_(visible,[&]{
                                     auto r=radiance(patch,material,outgoing);
                                     solar+=r.solar*w;emissive+=r.emissive*w;
+                                    if(realtime){
+                                        Float x=-dot(delta,tangent),y=-dot(delta,bitangent);
+                                        sx+=w*x;sy+=w*y;sxx+=w*x*x;sxy+=w*x*y;syy+=w*y*y;
+                                        solx+=r.solar*(w*x);soly+=r.solar*(w*y);
+                                        emx+=r.emissive*(w*x);emy+=r.emissive*(w*y);
+                                        slo=min(slo,r.solar);shi=max(shi,r.solar);
+                                        elo=min(elo,r.emissive);ehi=max(ehi,r.emissive);
+                                    }
                                     total+=w;missing+=quality*w;
                                     if_(patch>=native_,[&]{seed_weight+=w;});
                                 });
@@ -1264,7 +1308,28 @@ public:
                 }
             });
         }
-        if_(total>1.e-7f,[&]{solar/=total;emissive/=total;missing/=total;});
+        if_(total>1.e-7f,[&]{
+            solar/=total;emissive/=total;missing/=total;
+            if(realtime){
+                Float mx=sx/total,my=sy/total;
+                Float a=max(0.f,sxx/total-mx*mx),b=sxy/total-mx*my,c=max(0.f,syy/total-my*my);
+                Float determinant=a*c-b*b,trace=a+c;
+                // Rank-deficient neighborhoods remain constant. Tikhonov
+                // regularization and a smooth confidence gate bound slopes.
+                Float confidence=clamp(determinant/max(trace*trace,1.e-8f)*16.f,0.f,1.f);
+                if_((determinant>1.e-6f)&(trace>1.e-4f),[&]{
+                    Float reg=trace*.025f+1.e-5f;
+                    Float aa=a+reg,cc=c+reg,inv=1.f/max(aa*cc-b*b,1.e-8f);
+                    auto fit=[&](Float3 mean,Float3 ax,Float3 ay,Float3 lo,Float3 hi){
+                        Float3 x=ax/total-mean*mx,y=ay/total-mean*my;
+                        Float3 gx=(x*cc-y*b)*inv,gy=(y*aa-x*b)*inv;
+                        return clamp(mean-(gx*mx+gy*my)*confidence,lo,hi);
+                    };
+                    solar=fit(solar,solx,soly,slo,shi);
+                    emissive=fit(emissive,emx,emy,elo,ehi);
+                });
+            }
+        });
         return {solar*sun+emissive,solar,emissive,total,missing,lcompute::Bool(false),seed_weight>0.f};
     }
     // All ray misses are black. At a hit with missing source support, evaluate
