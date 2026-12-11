@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -106,6 +107,8 @@ namespace init
     std::shared_ptr<std::atomic_bool> REGION_CANCEL;
     std::string REGION_STATUS;
     std::shared_ptr<loading::Progress> LOAD_PROGRESS;
+    std::string USD_EXECUTABLE;
+    std::once_flag USD_PLUGINS;
     static void draw_loading_progress(double x, double z) {
         if (!LOAD_PROGRESS) return;
         // Refresh the potentially large occupancy map at 5 Hz, not every frame.
@@ -214,6 +217,11 @@ namespace init
                         throw world_chunks::Cancelled{};
                 };
                 const auto begin = std::chrono::steady_clock::now();
+                progress->report("Registering USD plugins");
+                std::call_once(USD_PLUGINS, [] {
+                    model::register_usd_plugins(USD_EXECUTABLE.c_str());
+                });
+                checkpoint();
                 auto attach_progress = [&](const std::shared_ptr<model::Scene> &scene) {
                     openusd::ImportObserver observer;
                     observer.progress = [progress, full_world](const char *phase, uint64_t done, uint64_t total, uint64_t detail, uint64_t detail_total) {
@@ -247,7 +255,10 @@ namespace init
                 attach_progress(scene);
                 scene->prepare();
                 if (infer_spawn && scene->empty()) {
+                    checkpoint();
+                    progress->report("Finding spawn in authored scene");
                     spawn = reader->suggest_start();
+                    checkpoint();
                     window.cell = world_chunks::cell_at(spawn[0], spawn[2], size);
                     scene = std::make_shared<model::Scene>(reader, region_for(window, size),
                         nullptr, checkpoint, size);
@@ -1146,7 +1157,7 @@ int main(int, char **argv)
 #endif
         init::luisa(argv);
         init::imgui();
-        model::register_usd_plugins(argv[0]);
+        init::USD_EXECUTABLE = argv[0];
         if (!init::renderer(benchmark_frame_limit != 0u)) return 0;
 
 #if NANITE_DEBUG_TIMING
