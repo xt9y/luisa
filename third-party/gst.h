@@ -74,6 +74,8 @@ struct Stats {
     uint64_t geometry_supports=0,integrated_seeds=0,refinement_rays=0,refinement_unmapped=0,refinement_skipped=0;
     uint64_t scaled_rows=0,charts=0,mass_pieces=0,solar_quadrature_rays=0;
     double mass_error=0.;
+    uint64_t basis_node_bound=0,constant_charts=0,coarsened_charts=0;
+    double basis_scale=1.;
     uint64_t compressed_pairs=0,far_blocks=0;
     double max_block_error=0.;
     double geometry_area=0.,projected_area=0.;
@@ -290,7 +292,8 @@ struct Transport {
                 if(new_group)groups.emplace_back();
                 uint32_t id=it->second;group[i]=id;slot[i]=(y&mask)*width+(x&mask);
                 auto &g=groups[id];++g.count;
-                double pad=2./std::max(1.e-20,double(material(p.material).grid.w));
+                double grid_scale=double(material(p.material).grid.w);
+                double pad=grid_scale>0.?2./grid_scale:cell;
                 V q=p.anchor;
                 g.lo=Visibility::low(g.lo,q-V{pad,pad,pad});
                 g.hi=Visibility::high(g.hi,q+V{pad,pad,pad});
@@ -692,12 +695,11 @@ struct Transport {
         t.materials=std::move(mats);t.materials.emplace_back();
         std::unordered_map<uint64_t,uint32_t> ids;
         std::unordered_map<uint64_t,double> edges;
-        ids.reserve(config.max_patches);
         edges.reserve(std::min(config.max_pairs,100000u));
         auto get_patch=[&](uint32_t key,uint32_t m) {
             const uint64_t k=(uint64_t(m)<<32)|key;
             auto it=ids.find(k);if(it!=ids.end())return it->second;
-            if(t.patches.size()>=config.max_patches){++t.stats.dropped_patches;return invalid;}
+            if(t.patches.size()>=config.max_patches)throw std::runtime_error("GST internal error: preflight P1 node bound violated");
             uint32_t i=uint32_t(t.patches.size());
             ids.emplace(k,i);t.patches.push_back({key,m});return i;
         };
@@ -726,26 +728,114 @@ struct Transport {
             m.low=Visibility::low(m.low,Visibility::low(tri.a,Visibility::low(tri.b,tri.c)));
             m.high=Visibility::high(m.high,Visibility::high(tri.a,Visibility::high(tri.b,tri.c)));
         });
+        // Allocate resolution before constructing any nodal mass. The old
+        // per-chart step had no global bound and could exhaust the node table
+        // on a highly segmented model even when most charts were tiny.
+        struct ChartPlan {uint32_t id,axis;double base,coarse,area;bool linear=true;};
+        std::vector<ChartPlan> plans;plans.reserve(t.materials.size());
         double input_area=0.;
-        for(auto &m:t.materials){
+        for(uint32_t id=0;id<t.materials.size();++id){
+            auto &m=t.materials[id];
             if(m.area<=0.){
-                m.grid=make_float4(0.f,0.f,0.f,1.f);
+                m.grid=make_float4(0.f,0.f,0.f,0.f);
                 m.orientation=make_float4(0.f,1.f,0.f,1.f);
-            }else{
-                ++t.stats.charts;input_area+=m.area*2.;
-                V span=m.high-m.low;
-                uint32_t a=axis(m.normal)/2u;
-                double size=std::max(component(span,(a+1u)%3u),component(span,(a+2u)%3u));
-                // Small detailed charts get at least a few nodal triangles;
-                // broad planar charts use the global scale.
-                double step=std::max(t.cell*.125,std::min(t.cell*.5,std::max(size*.25,t.cell*.125)));
-                step=std::max(step,size/16000.);
-                V origin=m.low-t.lo-V{step*1.e-3,step*1.e-3,step*1.e-3};
-                m.grid=vec4(origin,float(1./step));
-                m.orientation=vec4(m.normal,float(a));
+                continue;
             }
+            ++t.stats.charts;input_area+=m.area*2.;
+            V span=m.high-m.low;
+            uint32_t a=axis(m.normal)/2u;
+            double size=std::max(component(span,(a+1u)%3u),component(span,(a+2u)%3u));
+            double base=std::max(t.cell*.125,std::min(t.cell*.5,std::max(size*.25,t.cell*.125)));
+            base=std::max(base,size/16000.);
+            // With a step >= twice the chart span, the chart fits in a
+            // single lattice cell, at most eight nodes for both sides.
+            plans.push_back({id,a,base,std::max(base,2.*size),m.area,true});
+            m.orientation=vec4(m.normal,float(a));
+        }
+        // A constant chart is the degenerate grid (scale zero). Both CPU
+        // and shader basis functions then evaluate exactly node (0,0)
+        // on the selected side. No chart is merged, dropped or borrowed.
+        auto grid_for=[&](const ChartPlan &p,double multiplier){
+            const auto &m=t.materials[p.id];
+            if(!p.linear)return make_float4(0.f,0.f,0.f,0.f);
+            double step=std::min(p.coarse,p.base*multiplier);
+            V q=m.low-t.lo;
+            auto origin=[&](double v){
+                return std::nextafter(float(v-step*1.e-3),-std::numeric_limits<float>::infinity());
+            };
+            return make_float4(origin(q.x),origin(q.y),origin(q.z),float(1./step));
+        };
+        auto node_bound=[&](const ChartPlan &p,double multiplier)->uint64_t{
+            if(!p.linear)return 2u;
+            const auto &m=t.materials[p.id];
+            auto g=grid_for(p,multiplier);
+            V upper=m.high-t.lo-V{g.x,g.y,g.z};
+            double x=std::clamp(component(upper,(p.axis+1u)%3u)*double(g.w),0.,16382.999999);
+            double y=std::clamp(component(upper,(p.axis+2u)%3u)*double(g.w),0.,16382.999999);
+            // Every nonzero basis function is on the containing cell's
+            // corners. Bounding the whole chart rectangle is conservative;
+            // it may reserve more nodes than the actual occupied triangles.
+            return 2ull*(uint64_t(std::floor(x))+2u)*(uint64_t(std::floor(y))+2u);
+        };
+        auto total_bound=[&](double multiplier){
+            uint64_t total=0;
+            for(const auto &p:plans)total+=node_bound(p,multiplier);
+            return total;
+        };
+        const uint64_t budget=config.max_patches;
+        const double coarsest=1.e12;
+        uint64_t minimum=2ull*plans.size();
+        if(minimum>budget){
+            std::fprintf(stderr,"GST: %zu distinct surface charts require at least %llu two-sided constant nodes; budget %llu\n",
+                plans.size(),(unsigned long long)minimum,(unsigned long long)budget);
+            throw std::runtime_error("GST chart count exceeds even the minimum two-sided basis budget");
+        }
+        // Preserve P1 on all charts whenever possible. If even one cell
+        // per chart exceeds the cap, give larger charts priority and retain
+        // a separate constant basis for the remaining small charts.
+        if(total_bound(coarsest)>budget){
+            std::sort(plans.begin(),plans.end(),[](const auto &a,const auto &b){
+                return a.area==b.area?a.id<b.id:a.area>b.area;
+            });
+            uint64_t used=minimum;
+            for(auto &p:plans){
+                uint64_t extra=node_bound(p,coarsest)-2u;
+                if(extra<=budget-used)used+=extra;
+                else p.linear=false;
+            }
+        }
+        // Find the finest globally affordable scale. Doubling/bisection
+        // chooses a common coarsening factor, with small charts clamped
+        // to their one-cell resolution rather than vanishing.
+        double multiplier=1.;
+        if(total_bound(multiplier)>budget){
+            double low_scale=1.,high_scale=2.;
+            while(high_scale<coarsest&&total_bound(high_scale)>budget)
+                high_scale=std::min(coarsest,high_scale*2.);
+            for(uint32_t i=0;i<32u;++i){
+                double mid=(low_scale+high_scale)*.5;
+                if(total_bound(mid)<=budget)high_scale=mid;else low_scale=mid;
+            }
+            multiplier=high_scale;
+        }
+        t.stats.basis_scale=multiplier;
+        t.stats.basis_node_bound=total_bound(multiplier);
+        if(t.stats.basis_node_bound>budget)throw std::runtime_error("GST basis allocation could not satisfy node budget");
+        for(const auto &p:plans){
+            t.materials[p.id].grid=grid_for(p,multiplier);
+            if(!p.linear)++t.stats.constant_charts;
+            else if(multiplier>1.&&std::min(p.coarse,p.base*multiplier)>p.base*(1.+1.e-6))
+                ++t.stats.coarsened_charts;
+        }
+        for(const auto &m:t.materials){
             t.basis_meta.push_back(m.grid);t.basis_meta.push_back(m.orientation);
         }
+        std::fprintf(stderr,"GST: basis preflight %zu charts, %llu/%u maximum nodes, scale %.4g, %llu coarsened P1 charts, %llu constant charts\n",
+            plans.size(),(unsigned long long)t.stats.basis_node_bound,config.max_patches,multiplier,
+            (unsigned long long)t.stats.coarsened_charts,(unsigned long long)t.stats.constant_charts);
+        ids.reserve(size_t(t.stats.basis_node_bound));
+        t.patches.reserve(size_t(t.stats.basis_node_bound));
+        std::vector<ChartPlan>().swap(plans);
         // Geometry-first exact lumped P1 mass. All nonzero supports are
         // participants in the same reciprocal transport solve.
         visit([&](const Triangle &tri){
@@ -778,7 +868,7 @@ struct Transport {
                 }
             });
         });
-        if(t.stats.dropped_patches)throw std::runtime_error("GST P1 node budget exceeded");
+        if(t.patches.size()>t.stats.basis_node_bound)throw std::runtime_error("GST basis preflight count mismatch");
         if(t.patches.empty())throw std::runtime_error("GST empty P1 basis");
         double mass=0.;
         for(auto &p:t.patches){p.area=p.geometry_area;mass+=p.area;}
@@ -786,7 +876,7 @@ struct Transport {
         t.stats.native_patches=uint32_t(t.patches.size());
         t.stats.mass_error=std::abs(mass-input_area)/std::max(input_area,1.e-30);
         if(t.stats.mass_error>1.e-5)throw std::runtime_error("GST P1 mass conservation failure");
-        std::fprintf(stderr,"GST: %llu surface charts, %zu continuous P1 nodes, %llu mass pieces, relative mass error %.8g\n",
+        std::fprintf(stderr,"GST: %llu surface charts, %zu budgeted basis nodes, %llu mass pieces, relative mass error %.8g\n",
             (unsigned long long)t.stats.charts,t.patches.size(),(unsigned long long)t.stats.mass_pieces,t.stats.mass_error);
         t.quality.assign(t.patches.size(),0.f);
         std::vector<double> projected_mass(t.patches.size(),0.);
@@ -1369,7 +1459,7 @@ public:
         for(auto &b:b_)release(b);
         // Every basis node participated in the same transport solve. No
         // post-solve neighbor gather or repaired radiance buffer is used.
-        std::fprintf(stderr,"GST: %u native P1 nodes, %llu nodes with quadrature deficit\n",
+        std::fprintf(stderr,"GST: %u native basis nodes, %llu nodes with quadrature deficit\n",
             native_,(unsigned long long)stats.unresolved_seeds);
     }
     size_t device_bytes() const{return bytes_;}
