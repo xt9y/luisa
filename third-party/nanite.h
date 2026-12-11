@@ -16237,6 +16237,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     std::vector<float> cut_error_cpu;
     std::vector<uint2> instance_meta;
     std::vector<float4> block_bounds;
+    std::vector<uint2> block_ranges_cpu;
     require(scene.basic_instance_bounds.size()==scene.colors.size()&&
         scene.basic_instance_scales.size()==scene.colors.size(),"Missing instance bounds or scales");
     instances.reserve(scene.colors.size());
@@ -16279,6 +16280,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         for(size_t begin=0;begin<ordered.size();begin+=64u) {
             const size_t end=std::min(ordered.size(),begin+64u);
             const uint block=narrow(block_bounds.size());
+            block_ranges_cpu.push_back(u2(narrow(source_cpu.size()),narrow(end-begin)));
             std::array<double,3> lo,hi;
             lo.fill(std::numeric_limits<double>::infinity());
             hi.fill(-std::numeric_limits<double>::infinity());
@@ -16417,9 +16419,11 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         }
         if(culling) {
             commands << reset_draws().dispatch(draw_count);
+            commands << reset_blocks().dispatch(1u);
             commands << cull_blocks(eye,fwd,right,up).dispatch(block_count);
+            commands << prepare_visible_blocks(visible_dispatch).dispatch(1u);
             commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
-                prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(input_count);
+                prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
         }
         draw();
         if(measure)commands << snapshot_counts(false).dispatch(draw_count);
@@ -16427,7 +16431,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             if(history_valid) {
                 pyramid();
                 commands << reset_draws().dispatch(draw_count);
-                commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f).dispatch(input_count);
+                commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
                 draw();
                 if(measure)commands << snapshot_counts(true).dispatch(draw_count);
             }

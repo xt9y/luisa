@@ -66,7 +66,14 @@
         pages.compact_requests->write(i,make_uint2(page,pages.requests->read(page)));
         pages.requests->write(page,0u);
     });
-    auto coarse_visible=gpu.create_buffer<uint>(block_count);
+    auto block_ranges=upload(gpu,upload_stream,block_ranges_cpu);
+    auto active_blocks=gpu.create_buffer<uint>(block_count);
+    auto active_block_count=gpu.create_buffer<uint>(1u);
+    auto visible_dispatch=gpu.create_indirect_dispatch_buffer(1u);
+    auto reset_blocks=gpu.compile<1>([&] {active_block_count->write(0u,0u);});
+    auto prepare_visible_blocks=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
+        set_indirect_candidate_blocks64(args,active_block_count->read(0u));
+    });
     auto deferred=gpu.create_buffer<uint>(input_count);
     std::vector<uint4> mip_cpu;
     uint mip_words=0u,mw=width,mh=height,scale=1u;
@@ -137,7 +144,10 @@
     auto cull_blocks=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
         UInt i=dispatch_id().x;
         if_(i>=block_count,[&]{return_();});
-        coarse_visible->write(i,cast<uint>(in_frustum(coarse_bounds->read(i),eye,fwd,right,up)));
+        if_(in_frustum(coarse_bounds->read(i),eye,fwd,right,up),[&]{
+            UInt slot=active_block_count->atomic(0u).fetch_add(1u);
+            active_blocks->write(slot,i);
+        });
     });
     auto emit_instance=[&](UInt draw,UInt id) {
         UInt slot=draw_args->atomic(draw*4u+1u).fetch_add(1u);
@@ -178,13 +188,17 @@
         }
         return result;
     };
-    auto cull_first=gpu.compile<1>([&](Bool history,Float4 eye,Float4 fwd,Float4 right,Float4 up,
+    auto cull_first=gpu.compile<2>([&](Bool history,Float4 eye,Float4 fwd,Float4 right,Float4 up,
         Float4 prev_eye,Float4 prev_fwd,Float4 prev_right,Float4 prev_up,Float threshold) {
-        UInt i=dispatch_id().x;
-        if_(i>=input_count,[&]{return_();});
+        set_block_size(64u,1u,1u);
+        UInt block=dispatch_id().x/64u+dispatch_id().y*65535u;
+        if_(block>=active_block_count->read(0u),[&]{return_();});
+        UInt2 range=block_ranges->read(active_blocks->read(block));
+        UInt lane=dispatch_id().x%64u;
+        if_(lane>=range.y,[&]{return_();});
+        UInt i=range.x+lane;
         deferred->write(i,0u);
         UInt2 meta=instance_metadata->read(i);
-        if_(coarse_visible->read(meta.y)==0u,[&]{return_();});
         UInt id=source_instances->read(i);
         Float4 b=instance_bounds->read(id);
         if_(!in_frustum(b,eye,fwd,right,up),[&]{return_();});
@@ -194,9 +208,14 @@
             emit_instance(select_cut(meta.x,id,b,eye,fwd,up,threshold),id);
         });
     });
-    auto recover=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold) {
-        UInt i=dispatch_id().x;
-        if_(i>=input_count,[&]{return_();});
+    auto recover=gpu.compile<2>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold) {
+        set_block_size(64u,1u,1u);
+        UInt block=dispatch_id().x/64u+dispatch_id().y*65535u;
+        if_(block>=active_block_count->read(0u),[&]{return_();});
+        UInt2 range=block_ranges->read(active_blocks->read(block));
+        UInt lane=dispatch_id().x%64u;
+        if_(lane>=range.y,[&]{return_();});
+        UInt i=range.x+lane;
         if_(deferred->read(i)==0u,[&]{return_();});
         UInt id=source_instances->read(i);
         if_(!hidden_by_hzb(instance_bounds->read(id),eye,fwd,right,up),[&]{
@@ -214,7 +233,7 @@
     std::vector<uint64_t> triangle_cost;
     for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
-        coarse_bounds,draw_base,coarse_visible,deferred,mip_info,hzb,profile_counts,
+        coarse_bounds,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");

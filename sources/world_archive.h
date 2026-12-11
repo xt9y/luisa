@@ -349,7 +349,9 @@ namespace world_archive {
                         const auto &c=a.clusters[id];
                         if(!active(c.page)||(c.refined!=INVALID&&active(c.refined)))continue;
                         selected.push_back(id);triangles+=c.triangles;
-                        error=std::max(error,c.bounds.error);
+                        // The cluster's local error is not monotonic through the DAG.
+                        // The refined group's simplified error is the error of this replacement.
+                        if(c.refined!=INVALID)error=std::max(error,a.groups.at(c.refined).simplified.error);
                     }
                     check(!selected.empty(),"Empty hierarchy cut");
                     if(depth==0u) {
