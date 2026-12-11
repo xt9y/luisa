@@ -498,7 +498,10 @@ namespace world_archive {
         const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
         // A draw group references one prototype cluster range and many
         // transforms. The legacy visible-cluster limit does not apply.
-        std::map<uint,uint> draw_by_page;
+        // Geometry pages may be shared by different materials, but a
+        // prototype draw must keep its own material/colour identity.
+        std::map<std::tuple<uint,uint,std::array<float,4>>,uint> draw_by_page;
+        std::vector<std::pair<uint,Mesh>> dag_candidates;
         uint64_t expanded_clusters=0u;
         size_t placements=0u,cell_count=0u,duplicate_placements=0u;
         // Identical prototypes may appear in packs from different visits.
@@ -509,7 +512,7 @@ namespace world_archive {
             std::span<const Cluster> clusters;
         };
         std::map<uint64_t,std::vector<Geometry>> geometry_cache;
-        std::set<std::tuple<uint,std::array<float,12>,std::array<float,4>>> placed;
+        std::set<std::tuple<uint,std::array<float,12>,uint,std::array<float,4>>> placed;
         for(const auto &selection:selections) {
         const auto &archive=selection.archive;
         check(archive && archive->chunk_size==chunk_size,"Invalid chunk cache size");
@@ -589,7 +592,7 @@ namespace world_archive {
                 const auto &mesh=get_mesh(p.mesh);
                 // One source placement can be indexed by several cells.
                 // Submit it once; the immutable sphere clips its fragments.
-                if(!placed.emplace(mesh.page_base,p.transform,mesh.color).second) {
+                if(!placed.emplace(mesh.page_base,p.transform,mesh.material,mesh.color).second) {
                     ++duplicate_placements;continue;
                 }
                 const uint instance_id=narrow(s.colors.size());
@@ -626,7 +629,7 @@ namespace world_archive {
                 const double scale=std::sqrt(frobenius);
                 s.basic_instance_scales.push_back(std::abs(det)>1.e-10*scale*scale*scale?
                     float(scale*1.00001):std::numeric_limits<float>::infinity());
-                auto [draw_it,inserted]=draw_by_page.try_emplace(mesh.page_base,narrow(s.basic_draws.size()));
+                auto [draw_it,inserted]=draw_by_page.try_emplace(std::tuple{mesh.page_base,mesh.material,mesh.color},narrow(s.basic_draws.size()));
                 if(inserted) {
                     const uint source=narrow(s.basic_draws.size());
                     uint voxel_base=INVALID;
@@ -659,6 +662,8 @@ namespace world_archive {
                         }
                         s.stored_triangles+=draw.triangles;
                     }
+                    if(s.basic_draws[source].cluster_count>=32u)
+                        dag_candidates.emplace_back(source,mesh);
                 }
                 auto &draw=s.basic_draws.at(draw_it->second);
                 draw.instances.push_back(instance_id);
@@ -675,6 +680,119 @@ namespace world_archive {
         }
         std::fprintf(stderr,"[chunks] unique geometry %.2f MiB / %.2f MiB budget; %zu duplicate cell references removed\n",
             double(page_bytes)/1048576.,double(byte_budget)/1048576.,duplicate_placements);
+        // Reconstruct the triangle DAG from the existing archive records.
+        // A coarse cluster names the finer group it replaces, and retains
+        // that group's monotonic simplification error. No recook is needed.
+        // Very large instance products retain the existing complete-cut path:
+        // the additional draw lists and per-instance DAG state are bounded.
+        const bool adaptive=!env_enabled("NANITE_BASIC_REFERENCE")&&
+            !env_enabled("NANITE_BASIC_NO_LOD")&&!env_enabled("NANITE_BASIC_NO_ADAPTIVE_LOD");
+        if(adaptive) {
+            constexpr uint draw_limit=1024u,slot_limit=2u*1024u*1024u;
+            constexpr uint state_limit=2u*1024u*1024u,cluster_limit=250000u;
+            uint used_draws=0u,used_slots=0u,used_clusters=0u;
+            std::sort(dag_candidates.begin(),dag_candidates.end(),[&](const auto &a,const auto &b) {
+                const auto &x=s.basic_draws[a.first],&y=s.basic_draws[b.first];
+                return x.cluster_count==y.cluster_count?a.first<b.first:x.cluster_count>y.cluster_count;
+            });
+            for(const auto &[source,mesh]:dag_candidates) {
+                if(checkpoint)checkpoint();
+                const uint placements=narrow(s.basic_draws[source].instances.size());
+                check(mesh.voxels.size()<=mesh.clusters.size(),"Invalid voxel cluster suffix");
+                const uint triangle_clusters=narrow(mesh.clusters.size()-mesh.voxels.size());
+                if(!placements||triangle_clusters<=s.basic_draws[source].cluster_count||
+                    triangle_clusters>cluster_limit-used_clusters)continue;
+                uint group_count=0u;
+                for(uint j=0u;j<triangle_clusters;++j)
+                    group_count=std::max(group_count,mesh.clusters[j].page+1u);
+                if(!group_count||group_count>draw_limit-used_draws||
+                    uint64_t(group_count)*placements>state_limit-s.basic_dag_state_count)continue;
+                std::vector<std::map<uint,std::vector<uint>>> parts(group_count);
+                std::vector<std::vector<uint>> parents(group_count);
+                std::vector<std::vector<float4>> inputs(group_count);
+                std::vector<float4> bounds(group_count);
+                std::vector<float> errors(group_count,0.f);
+                std::vector<uint> depth(group_count,0u);
+                uint draw_count=0u;
+                bool valid=true;
+                for(uint j=0u;j<triangle_clusters;++j) {
+                    const auto &c=mesh.clusters[j];
+                    if(c.page>=group_count||uint64_t(mesh.page_base)+c.page>=s.pages.size()) {valid=false;break;}
+                    const auto sphere=f4(c.bounds.center[0],c.bounds.center[1],c.bounds.center[2],c.bounds.radius);
+                    auto [it,inserted]=parts[c.page].try_emplace(c.refined);
+                    draw_count+=uint(inserted);
+                    it->second.push_back(j);inputs[c.page].push_back(sphere);
+                    if(c.refined!=INVALID) {
+                        if(c.refined>=c.page||!std::isfinite(c.bounds.error)||c.bounds.error<0.f) {valid=false;break;}
+                        parents[c.refined].push_back(c.page);
+                        // Include both the replacement and its finer surface
+                        // in the bound used for visibility and projected error.
+                        inputs[c.refined].push_back(sphere);
+                        errors[c.refined]=std::max(errors[c.refined],c.bounds.error);
+                    }
+                }
+                if(!valid||draw_count>draw_limit-used_draws||
+                    uint64_t(draw_count)*placements>slot_limit-used_slots)continue;
+                for(uint g=0u;g<group_count;++g) {
+                    if(parts[g].empty()) {valid=false;break;}
+                    auto &p=parents[g];
+                    std::sort(p.begin(),p.end());p.erase(std::unique(p.begin(),p.end()),p.end());
+                    auto &v=inputs[g];
+                    for(const auto &[child,ids]:parts[g])if(child!=INVALID) {
+                        depth[g]=std::max(depth[g],depth[child]+1u);
+                        v.push_back(bounds[child]);
+                    }
+                    std::array<double,3> lo,hi;
+                    lo.fill(std::numeric_limits<double>::infinity());hi.fill(-std::numeric_limits<double>::infinity());
+                    for(const auto b:v) {
+                        const double c[3]={b.x,b.y,b.z};
+                        for(unsigned k=0;k<3;++k) {
+                            lo[k]=std::min(lo[k],c[k]-double(b.w));
+                            hi[k]=std::max(hi[k],c[k]+double(b.w));
+                        }
+                    }
+                    const float x=float((lo[0]+hi[0])*.5),y=float((lo[1]+hi[1])*.5),z=float((lo[2]+hi[2])*.5);
+                    double radius=0.;
+                    for(const auto b:v) {
+                        const double dx=double(b.x)-x,dy=double(b.y)-y,dz=double(b.z)-z;
+                        radius=std::max(radius,std::sqrt(dx*dx+dy*dy+dz*dz)+double(b.w));
+                    }
+                    const double pad=1.e-4+1.e-6*std::max({radius,std::abs(double(x)),std::abs(double(y)),std::abs(double(z))});
+                    bounds[g]=f4(x,y,z,float(radius+pad));
+                    if(!std::isfinite(bounds[g].w)) {valid=false;break;}
+                }
+                if(!valid||triangle_clusters>size_t(INVALID)/LANES-s.clusters.size())continue;
+                const uint group_base=narrow(s.basic_dag_groups.size());
+                const uint state_base=s.basic_dag_state_count;
+                for(uint g=0u;g<group_count;++g) {
+                    const uint parent_first=narrow(s.basic_dag_parents.size());
+                    for(uint p:parents[g])s.basic_dag_parents.push_back(group_base+p);
+                    s.basic_dag_groups.push_back({bounds[g],errors[g],mesh.page_base+g,source,depth[g],
+                        parent_first,narrow(parents[g].size()),state_base+g*placements});
+                }
+                s.basic_dag_state_count+=group_count*placements;
+                s.basic_draws[source].adaptive_source=true;
+                for(uint g=0u;g<group_count;++g)for(const auto &[child,ids]:parts[g]) {
+                    const uint first=narrow(s.clusters.size());
+                    s.basic_draws.push_back({first,narrow(ids.size()),0u,{},0.f,0u,source,0u,
+                        group_base+g,child==INVALID?INVALID:group_base+child,false});
+                    auto &draw=s.basic_draws.back();
+                    for(uint id:ids) {
+                        const auto &c=mesh.clusters[id];
+                        s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
+                        s.cluster_info.push_back(u4(c.triangles,s.basic_draws[source].instances.front(),depth[g],mesh.material));
+                        s.basic_local_cluster_bounds.push_back(f4(c.bounds.center[0],c.bounds.center[1],c.bounds.center[2],c.bounds.radius));
+                        s.basic_voxel_cluster_base.push_back(INVALID);
+                        draw.triangles+=c.triangles;
+                    }
+                    s.stored_triangles+=draw.triangles;
+                }
+                used_draws+=draw_count;used_slots+=draw_count*placements;used_clusters+=triangle_clusters;
+            }
+            std::fprintf(stderr,"[chunks] adaptive DAG: %zu groups, %u draw parts, %.2f MiB state, %.2f MiB instance lists\n",
+                s.basic_dag_groups.size(),used_draws,double(s.basic_dag_state_count)*sizeof(uint)/1048576.,
+                double(used_slots)*sizeof(uint)/1048576.);
+        }
         // All source and hierarchy pages stay mapped. When their decoded
         // footprint exceeds the budget, pin complete coarse cuts and
         // stream visible detail pages. Reference mode pins source cuts.
@@ -693,6 +811,8 @@ namespace world_archive {
                 for(uint j=cut.first_cluster;j<cut.first_cluster+cut.cluster_count;++j)
                     s.pages[s.clusters[j].x].pinned=true;
             }
+            for(const auto &g:s.basic_dag_groups)
+                if(!g.parent_count)s.pages[g.page].pinned=true;
             uint64_t root_bytes=0u;
             for(const auto &p:s.pages)if(p.pinned)root_bytes+=uint64_t(p.count)*WORDS_PER_CLUSTER*sizeof(uint4);
             std::fprintf(stderr,"[chunks] virtual geometry: %.2f MiB mapped decoded footprint, %.2f MiB pinned, %.2f MiB pool\n",
