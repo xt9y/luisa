@@ -12133,6 +12133,11 @@ struct DebugMeshInstance {
 struct Scene {
     std::shared_ptr<void> archive_backing;
     bool archive_cook = false;
+    // The cooker owns these callbacks only until the placement and page
+    // streams are finalized. Bounds and capacity accounting stay unchanged.
+    std::function<void(uint, const ChunkInstance &)> spool_instance;
+    std::function<void(uint, const AssemblyInstance &)> spool_assembly;
+    std::shared_ptr<void> cook_backing;
     std::function<void(const char *, uint64_t, uint64_t)> load_progress;
     // Runtime aggregates are optional; source instancing remains authoritative.
     size_t spatial_proxy_bytes = 0u;
@@ -15387,7 +15392,8 @@ static void insert_chunk_instance(
         instance.transform[row * 4 + 2] = transform[row + 8];
         instance.transform[row * 4 + 3] = transform[row + 12];
     }
-    chunk.instances.push_back(instance);
+    if (scene.spool_instance) scene.spool_instance(chunk_id, instance);
+    else chunk.instances.push_back(instance);
     require(chunk.output_part_bound !=
                 std::numeric_limits<uint64_t>::max(),
             "Chunk output part accounting overflow");
@@ -15478,7 +15484,8 @@ static void insert_chunk_assembly_instance(
     chunk.root_work_bound += root_work;
     for (const auto &part : assembly.parts)
         scene.shared_mesh_usage[part.mesh] = 1u;
-    chunk.assemblies.push_back(instance);
+    if (scene.spool_assembly) scene.spool_assembly(chunk_id, instance);
+    else chunk.assemblies.push_back(instance);
 
     float3 center, extent;
     transform_box(assembly.bounds_center, assembly.bounds_extent,
@@ -15576,7 +15583,7 @@ static void sort_chunk_assembly_instances_spatially(Scene &scene)
     std::vector<SortEntry> order;
     std::vector<AssemblyInstance> sorted;
     for (auto &chunk : scene.chunks) {
-        if (chunk.assemblies_view().size() < 2u) continue;
+        if (!chunk.mapped_assemblies.empty() || chunk.assemblies_view().size() < 2u) continue;
         require(chunk.assemblies_view().size() < INVALID,
                 "Chunk assembly count exceeds GPU indexing");
         order.clear();
