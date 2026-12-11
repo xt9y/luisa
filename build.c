@@ -40,7 +40,7 @@ void build(C_Build *b)
 
     const char *libs[] = {
         "luisa-dsl", "luisa-runtime", "luisa-ast", "luisa-xir",
-        "luisa-core", "luisa-tile", "luisa-osl", "luisa-coro", "luisa-gui"
+        "luisa-core", "luisa-tile", "luisa-osl", "luisa-coro", "luisa-gui", "luisa-ext-glfw"
     };
 
 #ifdef _WIN32
