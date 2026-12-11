@@ -398,6 +398,10 @@ namespace model
             _build_nanite();
             const auto imported = std::chrono::steady_clock::now();
             if (_checkpoint) _checkpoint();
+            if (_archive_cook && _reader && !(_region.radius > 0.0)) {
+                if (_load_progress) _load_progress("Releasing USD source before proxy compilation", 0u, 0u);
+                _reader->release_stage();
+            }
             if (_load_progress) _load_progress("Preparing spatial hierarchy", 0u, 0u);
             check(nanite_prepare_scene(_nanite.get()));
             if (_checkpoint) _checkpoint();
