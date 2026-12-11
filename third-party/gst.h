@@ -7,6 +7,9 @@
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <algorithm>
+#include <bit>
+#include <thread>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -51,7 +54,9 @@ struct Config {
     uint32_t cells=56, footprint=224, shadow=1024, layers=64;
     uint32_t max_patches=393216, max_pairs=3000000;
     uint32_t angular_order=4;
-    uint32_t shadow_page_budget_mib=32;
+    uint32_t shadow_page_budget_mib=16;
+    uint32_t solar_cache_mib=32;
+    uint32_t solar_tiles=256,solar_max_candidates=64;
     uint32_t max_iterations=32;
     uint32_t refinement_ray_budget=750000;
     double residual_tolerance=1.e-4;
@@ -69,6 +74,7 @@ struct Stats {
     bool visibility_available=false;
     double max_row=0.;
     uint32_t shadow_pages=0,shadow_candidates=0;
+    uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0;
     std::array<uint32_t,2> iterations{};
     std::array<double,2> residual{};
 };
@@ -241,10 +247,107 @@ struct Transport {
     Visibility visibility;
     std::vector<float> injection;
     std::vector<float> shadow_depth,shadow_fine;
-    std::vector<uint32_t> shadow_pages;
+    std::vector<uint32_t> shadow_pages,solar_indices;
+    std::vector<uint4> solar_beams;
     std::array<Projection,4> solar_projections;
     Projection shadow_projection;
 
+    // Conservative light-space beam cache. A beam stores all potentially
+    // frontmost triangles, not a sampled depth. Uniformly covered beams have
+    // a guaranteed lower bound on the front depth; triangles below that bound
+    // cannot affect visibility of any receiver in the beam.
+    void build_solar_cache(){
+        const uint32_t tiles=cfg.solar_tiles,cap=cfg.solar_max_candidates;
+        const size_t count=size_t(tiles)*tiles,all=count*4u;
+        const float empty=-std::numeric_limits<float>::max();
+        const double pad=std::max(cell*4.e-5,1.e-7);
+        solar_beams.assign(all,make_uint4(std::bit_cast<uint32_t>(empty),
+            std::bit_cast<uint32_t>(empty),0u,invalid));
+        const size_t table_bytes=all*sizeof(uint4),budget=size_t(cfg.solar_cache_mib)*1048576u;
+        if(!stats.visibility_available||table_bytes>=budget)return;
+        size_t max_indices=(budget-table_bytes)/sizeof(uint32_t);
+        for(uint32_t k=0;k<4u;++k){
+            const auto &p=solar_projections[k];
+            const double dx=p.dx*p.size/tiles,dy=p.dy*p.size/tiles;
+            std::vector<float> lower(count,empty),upper(count,empty);
+            std::vector<uint32_t> lengths(count,0u),cursor(count,0u);
+            // Use the very same scene-local float vertex positions as BVH.
+            auto enumerate=[&](auto &&fn){
+                for(uint32_t id=0;id<visibility.triangles.size();++id){
+                    const auto &t=visibility.triangles[id];
+                    V a=p.project(Visibility::point(visibility.vertices[t.x])+lo);
+                    V b=p.project(Visibility::point(visibility.vertices[t.y])+lo);
+                    V c=p.project(Visibility::point(visibility.vertices[t.z])+lo);
+                    double lx=std::min({a.x,b.x,c.x}),hx=std::max({a.x,b.x,c.x});
+                    double ly=std::min({a.y,b.y,c.y}),hy=std::max({a.y,b.y,c.y});
+                    int x0=int(std::clamp(std::floor((lx-p.x0-pad)/dx),0.,double(tiles-1u)));
+                    int x1=int(std::clamp(std::floor((hx-p.x0+pad)/dx),0.,double(tiles-1u)));
+                    int y0=int(std::clamp(std::floor((ly-p.y0-pad)/dy),0.,double(tiles-1u)));
+                    int y1=int(std::clamp(std::floor((hy-p.y0+pad)/dy),0.,double(tiles-1u)));
+                    double zmax=std::max({a.z,b.z,c.z})+pad;
+                    double det=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+                    // Degenerate projected triangles cannot block a parallel ray.
+                    if(std::abs(det)<1.e-20)continue;
+                    for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x)
+                        fn(size_t(y)*tiles+x,id,x,y,a,b,c,det,zmax);
+                }
+            };
+            enumerate([&](size_t tile,uint32_t,int x,int y,V a,V b,V c,double det,double zmax){
+                upper[tile]=std::max(upper[tile],float(zmax));
+                // A lower bound is valid only when ONE opaque triangle covers
+                // the entire expanded tile. Corner agreement alone between
+                // different triangles is not sufficient.
+                double zmin=1.e300;
+                bool covers=true;
+                for(uint32_t j=0;j<4u;++j){
+                    double px=p.x0+(x+double(j&1u))*dx+((j&1u)?pad:-pad);
+                    double py=p.y0+(y+double(j>>1u))*dy+((j&2u)?pad:-pad);
+                    double u=((px-a.x)*(c.y-a.y)-(py-a.y)*(c.x-a.x))/det;
+                    double v=((b.x-a.x)*(py-a.y)-(b.y-a.y)*(px-a.x))/det;
+                    if(u<1.e-7||v<1.e-7||u+v>1.-1.e-7){covers=false;break;}
+                    zmin=std::min(zmin,a.z+u*(b.z-a.z)+v*(c.z-a.z));
+                }
+                if(covers)lower[tile]=std::max(lower[tile],float(zmin-pad));
+            });
+            enumerate([&](size_t tile,uint32_t,int,int,V,V,V,double,double zmax){
+                if(zmax>=lower[tile]&&lengths[tile]<=cap)++lengths[tile];
+            });
+            // Complete small lists first. Overflow is never silently truncated.
+            std::vector<uint32_t> order(count);
+            for(uint32_t i=0;i<count;++i)order[i]=i;
+            std::sort(order.begin(),order.end(),[&](uint32_t a,uint32_t b){
+                return lengths[a]==lengths[b]?a<b:lengths[a]<lengths[b];
+            });
+            // Divide the remaining budget fairly across solar directions.
+            const size_t limit=solar_indices.size()+(max_indices-solar_indices.size())/(4u-k);
+            for(uint32_t i:order){
+                auto &entry=solar_beams[k*count+i];
+                entry=make_uint4(std::bit_cast<uint32_t>(lower[i]),std::bit_cast<uint32_t>(upper[i]),0u,invalid);
+                if(lengths[i]>cap||solar_indices.size()+lengths[i]>limit){
+                    ++stats.solar_overflow_tiles;continue;
+                }
+                entry.z=uint32_t(solar_indices.size());entry.w=lengths[i];
+                solar_indices.resize(solar_indices.size()+lengths[i]);
+                ++stats.solar_complete_tiles;
+            }
+            enumerate([&](size_t tile,uint32_t id,int,int,V,V,V,double,double zmax){
+                auto entry=solar_beams[k*count+tile];
+                if(entry.w!=invalid&&zmax>=lower[tile]){
+                    uint32_t at=cursor[tile]++;
+                    if(at>=entry.w)throw std::runtime_error("GST solar beam count mismatch");
+                    solar_indices[entry.z+at]=id;
+                }
+            });
+            for(size_t i=0;i<count;++i){
+                auto entry=solar_beams[k*count+i];
+                if(entry.w!=invalid&&cursor[i]!=entry.w)throw std::runtime_error("GST incomplete solar beam");
+            }
+        }
+        stats.solar_candidate_indices=solar_indices.size();
+        std::fprintf(stderr,"GST: solar beams %llu complete / %llu overflow; %.2f MiB\n",
+            (unsigned long long)stats.solar_complete_tiles,(unsigned long long)stats.solar_overflow_tiles,
+            double(solar_beams.size()*sizeof(uint4)+solar_indices.size()*sizeof(uint32_t))/1048576.);
+    }
     const Material &material(uint32_t id) const {
         return materials[id<materials.size()-1?id:materials.size()-1];
     }
@@ -641,6 +744,7 @@ struct Transport {
             size_t(config.visibility_budget_mib)*1048576u);
         t.stats.visibility_triangles=t.visibility.triangles.size();
         t.stats.visibility_bytes=t.visibility.bytes();
+        t.build_solar_cache();
         if(t.stats.visibility_available){
             std::vector<uint32_t> candidates;
             for(uint32_t i=0;i<t.patches.size();++i)
@@ -833,7 +937,7 @@ struct Transport {
 
 class Gpu {
     lcompute::Device &gpu_;lcompute::Stream &stream_;
-    uint32_t n_,native_,mask_,cells_,materials_,shadow_size_,max_probe_;
+    uint32_t n_,native_,mask_,cells_,materials_,shadow_size_,max_probe_,solar_tiles_;
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
     float shadow_bias_,epsilon_,trace_distance_;
     uint32_t node_count_=0;
@@ -842,7 +946,8 @@ class Gpu {
     lcompute::Buffer<uint4> table_;
     lcompute::Buffer<uint32_t> row_,col_,support_ids_,seed_domains_;
     lcompute::Buffer<float> value_,shadow_,shadow_fine_;
-    lcompute::Buffer<uint32_t> shadow_pages_;
+    lcompute::Buffer<uint32_t> shadow_pages_,solar_indices_;
+    lcompute::Buffer<uint4> solar_beams_;
     lcompute::Buffer<float4> solar_params_;
     lcompute::Buffer<float4> visibility_nodes_,visibility_vertices_,anchors_,anchor_normals_;
     lcompute::Buffer<uint4> visibility_triangles_;
@@ -870,7 +975,7 @@ public:
     Stats stats;
     Gpu(lcompute::Device &gpu,lcompute::Stream &stream,const Transport &t)
         :gpu_(gpu),stream_(stream),n_(t.stats.patches),native_(t.stats.native_patches),mask_(uint32_t(t.table.size()-1)),
-         cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),max_probe_(t.stats.max_probe),
+         cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),max_probe_(t.stats.max_probe),solar_tiles_(t.cfg.solar_tiles),
          lo_(vec4(t.lo,float(1./t.cell))),
          shadow_center_(vec4(t.shadow_projection.center)),shadow_u_(vec4(t.shadow_projection.u)),
          shadow_v_(vec4(t.shadow_projection.v)),shadow_d_(vec4(t.shadow_projection.d)),
@@ -886,6 +991,7 @@ public:
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
         shadow_fine_=upload(t.shadow_fine);shadow_pages_=upload(t.shadow_pages);
+        solar_beams_=upload(t.solar_beams);solar_indices_=upload(t.solar_indices);
         std::vector<float4> solar_params;
         for(const auto &p:t.solar_projections){
             solar_params.push_back(vec4(p.u));solar_params.push_back(vec4(p.v));solar_params.push_back(vec4(p.d));
@@ -1464,7 +1570,7 @@ public:
         return {point,h.normal,h.t,h.material,h.hit};
     }
     ReferenceSample reference_components(lcompute::Float3 eye,lcompute::Float3 direction,lcompute::Float3 sun,
-                              lcompute::UInt seed,lcompute::UInt max_bounces) const {
+                              lcompute::UInt seed,lcompute::UInt max_bounces,lcompute::Bool compute_direct=true) const {
         using namespace lcompute;
         Float3 direct_radiance=lcompute::make_float3(0.f),indirect_radiance=lcompute::make_float3(0.f);
         if(exact_visibility_){
@@ -1477,6 +1583,11 @@ public:
                 Float3 n=hit.normal,p=o+d*hit.t;
                 Float3 rho=material_rho(hit.material);
                 Float3 contribution=throughput*material_emission(hit.material);
+                if_(bounce==0u,[&]{
+                    if_(compute_direct,[&]{
+                        direct_radiance=material_emission(hit.material)+direct(p+origin.xyz(),n,n,hit.material,sun,false);
+                    });
+                }).else_([&]{
                 // One uniformly chosen sample from the same four solar
                 // directions as GST; unbiased for that discrete light model.
                 UInt light=cast<uint32_t>(random(seed)*4.f);
@@ -1490,8 +1601,8 @@ public:
                         0u,lcompute::make_float3(0.f),false,true);
                     if_(!blocker.hit,[&]{contribution+=throughput*rho*sun*(cosine*float(1./pi));});
                 });
-                if_(bounce==0u,[&]{direct_radiance+=contribution;})
-                .else_([&]{indirect_radiance+=contribution;});
+                indirect_radiance+=contribution;
+                });
                 throughput*=rho;
                 if_(max(throughput.x,max(throughput.y,throughput.z))<=0.f,[&]{break_();});
                 if_(bounce>=3u,[&]{
@@ -1518,6 +1629,63 @@ public:
     }
     lcompute::Float3 material_rho(lcompute::UInt m) const{return source_rho_->read(lcompute::min(m,materials_-1u)).xyz();}
     lcompute::Float3 material_emission(lcompute::UInt m) const{return source_emission_->read(lcompute::min(m,materials_-1u)).xyz();}
+    struct SolarBeam { lcompute::Bool resolved,visible; };
+    SolarBeam beam_visibility(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt k)const{
+        using namespace lcompute;
+        Bool resolved=false,visible=false;
+        if(exact_visibility_){
+            Float4 origin=lo_,center=shadow_center_;
+            Float3 o=p-origin.xyz()+n*(epsilon_*3.f);
+            Float3 q=o-(center.xyz()-origin.xyz());
+            Float3 u=solar_params_->read(k*4u).xyz(),v=solar_params_->read(k*4u+1u).xyz();
+            Float3 d=solar_params_->read(k*4u+2u).xyz();
+            Float4 rect=solar_params_->read(k*4u+3u);
+            Float x=(dot(q,u)-rect.x)*rect.z*float(solar_tiles_)/float(shadow_size_);
+            Float y=(dot(q,v)-rect.y)*rect.w*float(solar_tiles_)/float(shadow_size_);
+            Float z=dot(q,d);
+            if_((x>=0.f)&(y>=0.f)&(x<float(solar_tiles_))&(y<float(solar_tiles_)),[&]{
+                UInt index=k*solar_tiles_*solar_tiles_+cast<uint32_t>(y)*solar_tiles_+cast<uint32_t>(x);
+                UInt4 e=solar_beams_->read(index);
+                if_(z>as<float>(e.y)+epsilon_,[&]{resolved=true;visible=true;})
+                .else_([&]{
+                    if_(z+epsilon_<as<float>(e.x),[&]{resolved=true;visible=false;})
+                    .else_([&]{
+                        if_(e.w!=invalid,[&]{
+                            resolved=true;visible=true;
+                            for(auto j:lcompute::dynamic_range(e.w)){
+                                UInt4 tri=visibility_triangles_->read(solar_indices_->read(e.z+j));
+                                Float3 a=visibility_vertices_->read(tri.x).xyz();
+                                Float3 b=visibility_vertices_->read(tri.y).xyz();
+                                Float3 c=visibility_vertices_->read(tri.z).xyz();
+                                Float3 e1=b-a,e2=c-a,h=cross(d,e2);
+                                Float determinant=dot(e1,h);
+                                if_((abs(determinant)>1.e-20f)&(dot(cross(e1,e2),cross(e1,e2))>1.e-30f),[&]{
+                                    Float inv=1.f/determinant;
+                                    Float3 delta=o-a,r=cross(delta,e1);
+                                    Float uu=dot(delta,h)*inv,vv=dot(d,r)*inv,distance=dot(e2,r)*inv;
+                                    if_((uu>=-1.e-6f)&(vv>=-1.e-6f)&(uu+vv<=1.000001f)&
+                                        (distance>epsilon_*.1f)&(distance<trace_distance_),[&]{visible=false;break_();});
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+        }
+        return {resolved,visible};
+    }
+    lcompute::Float solar_cache_coverage(lcompute::Float3 p,lcompute::Float3 n) const {
+        using namespace lcompute;
+        Float covered=0.f;
+        for(auto k:lcompute::dynamic_range(4u)){
+            Float3 d=solar_params_->read(k*4u+2u).xyz();
+            if_(dot(n,d)<=0.f,[&]{covered+=.25f;}).else_([&]{
+                auto b=beam_visibility(p,n,k);
+                if_(b.resolved,[&]{covered+=.25f;});
+            });
+        }
+        return covered;
+    }
     lcompute::Float solar_visibility(lcompute::Float3 p,lcompute::Float3 normal,lcompute::Float3 shading,bool cosine_weighted,bool realtime=false) const {
         using namespace lcompute;
         Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
@@ -1550,6 +1718,10 @@ public:
             Float x=(dot(q,u)-rect.x)*rect.z,y=(dot(q,v)-rect.y)*rect.w;
             Float depth=dot(q,d),cosine=dot(normal,d);
             if_((x>=0.f)&(y>=0.f)&(x<float(shadow_size_))&(y<float(shadow_size_))&(cosine>1.e-4f),[&]{
+                auto beam=beam_visibility(p,normal,k);
+                if_(beam.resolved,[&]{
+                    if_(beam.visible,[&]{vis+=.25f*(cosine_weighted?max(0.f,dot(shading,d)):Float(1.f));});
+                }).else_([&]{
                 UInt tx=cast<uint32_t>(x)/8u,ty=cast<uint32_t>(y)/8u;
                 UInt page=shadow_pages_->read(k*tiles*tiles+ty*tiles+tx);
                 Float scale=1.f;
@@ -1584,6 +1756,7 @@ public:
                 }
                 if(cosine_weighted)shadow*=max(0.f,dot(shading,d));
                 vis+=shadow*.25f;
+                });
             });
         }
         return vis;
