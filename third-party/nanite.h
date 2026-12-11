@@ -13967,9 +13967,11 @@ void main() {
 #if NANITE_BASIC_CELLS
     // A draw covers all clusters of a prototype, instanced once per
     // placement. No expanded per-instance cluster records are necessary.
-    uint raster_index = camera.padding.x + triangle / 128u;
-    triangle = triangle % 128u;
-    uint transform_index = bucket_offsets.values[camera.padding.y + uint(gl_InstanceIndex)];
+    // firstVertex in each indirect command selects an exact triangle
+    // range. No padded clusters, per-draw uniforms or baseInstance feature.
+    uint triangle_id = bucket_offsets.values[camera.padding.x + triangle];
+    uint raster_index = triangle_id / 128u;
+    triangle = triangle_id % 128u;
 #else
 #if NANITE_INDIRECT_BASE_INSTANCE
     uint raster_index = uint(gl_InstanceIndex);
@@ -13978,7 +13980,9 @@ void main() {
 #endif
 #endif
     uvec4 raster_cluster = raster_clusters.values[raster_index];
-#if !NANITE_BASIC_CELLS
+#if NANITE_BASIC_CELLS
+    uint transform_index = bucket_offsets.values[raster_cluster.y + uint(gl_InstanceIndex)];
+#else
     uint transform_index = raster_cluster.y;
 #endif
     if (raster_cluster.x == 0xffffffffu || triangle >= raster_cluster.z) {
@@ -16062,25 +16066,36 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         require(info.x>0u&&info.x<=LANES,"Invalid source cluster size");
         records.push_back(u4((pages.offsets[c.x]+c.y)*WORDS_PER_CLUSTER,0u,info.x,id*LANES));
     }
-    struct Draw {
-        uint first_cluster,instance_offset;
-    };
-    std::vector<Draw> draws;
-    std::vector<uint> instances,args;
+    std::vector<uint> instances,args,triangles;
     instances.reserve(scene.colors.size());
+    triangles.reserve(scene.stored_triangles);
+    uint64_t submitted_triangles=0u,padded_triangles=0u;
     for(const auto &d:scene.basic_draws) {
         require(d.cluster_count && !d.instances.empty(),"Empty basic draw");
         require(uint64_t(d.first_cluster)+d.cluster_count<=records.size(),"Invalid basic draw range");
-        require(uint64_t(d.cluster_count)*LANES*3u<=INVALID,"Basic draw vertex count exceeded");
-        draws.push_back({d.first_cluster,narrow(instances.size())});
-        args.push_back(d.cluster_count*LANES*3u);
+        require((uint64_t(triangles.size())+d.triangles)*3u<=INVALID,"Basic draw vertex range exceeded");
+        const uint first_vertex=narrow(triangles.size()*3u);
+        const uint instance_offset=narrow(instances.size());
+        for(uint i=d.first_cluster;i<d.first_cluster+d.cluster_count;++i) {
+            records[i].y=instance_offset;
+            for(uint t=0;t<records[i].z;++t)triangles.push_back(i*LANES+t);
+        }
+        args.push_back(narrow(triangles.size()*3u-first_vertex));
         args.push_back(narrow(d.instances.size()));
-        args.push_back(0u);args.push_back(0u);
+        args.push_back(first_vertex);args.push_back(0u);
         instances.insert(instances.end(),d.instances.begin(),d.instances.end());
+        submitted_triangles+=d.triangles*d.instances.size();
+        padded_triangles+=uint64_t(d.cluster_count)*LANES*d.instances.size();
     }
+    const uint triangle_offset=narrow(instances.size());
+    instances.insert(instances.end(),triangles.begin(),triangles.end());
+    const uint draw_count=narrow(args.size()/4u);
     auto raster_list=upload(gpu,upload_stream,records);
     auto instance_ids=upload(gpu,upload_stream,instances);
     auto draw_args=upload(gpu,upload_stream,args);
+    std::fprintf(stderr,"[basic] %u draws in one render pass; %llu source triangles/frame; %llu padded triangles eliminated; %zu unique triangle IDs\\n",
+        draw_count,(unsigned long long)submitted_triangles,
+        (unsigned long long)(padded_triangles-submitted_triangles),triangles.size());
     std::array<uint,4> count_values{narrow(records.size()),narrow(records.size()),0u,0u};
     std::array<uint,38> debug_values{};
     upload_stream << vis.counts.copy_from(count_values.data())
@@ -16102,14 +16117,18 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         vis.id->write(i, value.x);
         vis.depth->write(i, value.y);
     });
-    return [=, &stream = runtime_stream, &pages, &vis](const nanite_camera &camera, float, float, uint32_t, float) mutable {
+    const bool profile=env_enabled("NANITE_BASIC_PROFILE");
+    return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.]
+           (const nanite_camera &camera, float, float, uint32_t, float) mutable {
+        if(profile)stream << synchronize();
+        const auto started=std::chrono::steady_clock::now();
         CommandList commands;
         commands << depth.clear(1.f);
         commands << clear().dispatch(pixels);
         RasterState state{.cull_mode = CullMode::None,
                           .depth_state = DepthState{true, Comparison::Less, true}};
         MeshFormat format;
-        for (uint draw = 0u; draw < draws.size(); ++draw) {
+        {
             BasicRasterCameraConstants uniform{};
             auto &constants=uniform.camera;
             std::copy(cell_center_radius.begin(),cell_center_radius.end(),uniform.cell_center_radius);
@@ -16123,8 +16142,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             constants.up[3] = camera.tan_half_fov_y;
             constants.width = width;
             constants.height = height;
-            constants.padding[0] = draws[draw].first_cluster;
-            constants.padding[1] = draws[draw].instance_offset;
+            constants.padding[0] = triangle_offset;
             auto launcher = raster_shader->launcher();
             auto bindings = raster_shader->bindings();
             for (uint i = 0u; i < bindings.size(); ++i) {
@@ -16144,12 +16162,23 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             launcher.add_uniform(uniform);
             luisa::vector<RasterMesh> meshes;
             meshes.emplace_back(luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
-            commands << std::move(launcher).draw_indirect(std::move(meshes),
-                draw_args.view(size_t(draw) * 4u, 4u), format,
+            commands << std::move(launcher).draw_indirect_batch(std::move(meshes),
+                draw_args.view(), draw_count, 4u*sizeof(uint32_t), format,
                 Viewport{0u, 0u, width, height}, state, &depth, target.view());
         }
         commands << copy().dispatch(pixels);
         stream << std::move(commands.commit());
+        if(profile) {
+            stream << synchronize();
+            const double ms=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-started).count();
+            sum_ms+=ms;max_ms=std::max(max_ms,ms);
+            if(++sample_count==120u) {
+                std::fprintf(stderr,"[basic-profile] synchronized clear+raster+copy: mean %.3f ms, max %.3f ms, %llu triangles/frame, %u draws\n",
+                    sum_ms/sample_count,max_ms,(unsigned long long)submitted_triangles,draw_count);
+                sample_count=0u;sum_ms=max_ms=0.;
+            }
+        }
     };
 }
 

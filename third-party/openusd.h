@@ -1207,7 +1207,7 @@ namespace openusd
                     return true;
                 };
                 const world_chunks::PointIndex *point_index = nullptr;
-                if (bounded_region && broadPhase && stage_index && exclude && !capture_group_bounds) {
+                if (bounded_region && broadPhase && stage_index && !capture_group_bounds) {
                     auto found = index.points.find(instancer_key);
                     if (found != index.points.end()) point_index = found->second.get();
                     else if (protoIndices.size() <= StageIndex::point_budget - index.indexed_points) {

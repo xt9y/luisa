@@ -21,18 +21,23 @@ inline fs::path directory(const std::string &archive,float size) {
 inline fs::path entry(const fs::path &dir,const Cell &cell) {
     return dir/(std::to_string(cell[0])+"_"+std::to_string(cell[1])+"_"+std::to_string(cell[2])+".cell");
 }
-inline fs::path cached_pack(const fs::path &dir,const Cell &cell,const std::string &source,float size) {
+using PackValidation=std::map<fs::path,bool>;
+inline fs::path cached_pack(const fs::path &dir,const Cell &cell,const std::string &source,float size,
+                            PackValidation &validated) {
     std::ifstream in(entry(dir,cell));
     std::string name;
     if(!(in>>name)||name.empty()||fs::path(name).filename().string()!=name||
         name.rfind("pack-",0)!=0||fs::path(name).extension()!=".nanite")return {};
     const auto path=dir/name;
-    if(!world_archive::current(path.string(),source,size))return {};
+    auto [it,inserted]=validated.try_emplace(path,false);
+    if(inserted)it->second=world_archive::current(path.string(),source,size);
+    if(!it->second)return {};
     return path;
 }
 inline Cells missing(const fs::path &dir,const Cells &cells,const std::string &source,float size) {
     Cells result;
-    for(const auto &c:cells)if(cached_pack(dir,c,source,size).empty())result.insert(c);
+    PackValidation validated;
+    for(const auto &c:cells)if(cached_pack(dir,c,source,size,validated).empty())result.insert(c);
     return result;
 }
 inline void publish(const fs::path &dir,const Cell &cell,const std::string &name) {
@@ -64,7 +69,14 @@ inline openusd::Region query(const Cells &cells,float size) {
         result.radius=std::max(result.radius,(double(hi[k]-lo[k])+1.)*size*.5);
     }
     result.cell_filter=[&cells,size](const openusd::PlacementBounds &b) {
-        for(const auto &c:cells) {
+        // Restrict the search to the overlapping X slab instead of
+        // scanning every cell in a large sphere for each USD placement.
+        const int64_t first=basic_chunks::coordinate(b.min_x,size)-1;
+        const int64_t last=basic_chunks::coordinate(b.max_x,size);
+        auto it=cells.lower_bound(Cell{first,std::numeric_limits<int64_t>::min(),
+            std::numeric_limits<int64_t>::min()});
+        for(;it!=cells.end()&&(*it)[0]<=last;++it) {
+            const auto &c=*it;
             if(b.max_x<double(c[0])*size || b.min_x>double(c[0]+1)*size ||
                b.max_z<double(c[2])*size || b.min_z>double(c[2]+1)*size)continue;
             if(b.vertical && (b.max_y<double(c[1])*size ||
@@ -77,7 +89,8 @@ inline openusd::Region query(const Cells &cells,float size) {
 }
 inline void cook(const std::string &source,const std::string &archive,float size,
                  Cell center,uint32_t radius,const std::function<void()> &checkpoint,
-                 const openusd::ImportObserver &observer) {
+                 const openusd::ImportObserver &observer,
+                 openusd::RegionalReader *persistent_reader=nullptr) {
     using namespace nanite_detail;
     const auto dir=directory(archive,size);
     fs::create_directories(dir);
@@ -98,7 +111,9 @@ inline void cook(const std::string &source,const std::string &archive,float size
         std::vector<uint> mesh_ids;
         std::vector<std::vector<openusd::AssemblyPart>> assemblies;
         std::map<std::string,uint> materials;
-        openusd::RegionalReader reader(source.c_str());
+        std::unique_ptr<openusd::RegionalReader> local;
+        if(!persistent_reader)local=std::make_unique<openusd::RegionalReader>(source.c_str());
+        auto &reader=persistent_reader?*persistent_reader:*local;
         const auto region=query(requested,size);
         reader.prepare_region(region,checkpoint);
         reader.stream(region,
@@ -124,7 +139,7 @@ inline void cook(const std::string &source,const std::string &archive,float size
                     cooker.add(part.mesh_id,combined);
                 }
             },{},nullptr,checkpoint,&observer);
-        reader.release_stage();
+        if(!persistent_reader)reader.release_stage();
         cooker.flush();
     }
     spool.finish(s,checkpoint);
@@ -141,9 +156,10 @@ inline world_archive::BasicSnapshot load(const std::string &source,const std::st
         const std::function<void()> &checkpoint) {
     const auto dir=directory(archive,size);
     std::map<fs::path,Cells> packs;
+    PackValidation validated;
     for(const auto &c:sphere(center,radius)) {
         if(checkpoint)checkpoint();
-        auto path=cached_pack(dir,c,source,size);
+        auto path=cached_pack(dir,c,source,size,validated);
         world_archive::check(!path.empty(),"Requested cell has no completed cache entry");
         packs[path].insert(c);
     }
