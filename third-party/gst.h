@@ -1134,6 +1134,7 @@ struct Transport {
         t.first_solar.resize(n);t.first_emission.resize(n);t.integration_count.resize(n);
         for(auto &v:t.source_variance)v.resize(n);
         std::vector<float4> train_solar(config.statistical_fit?n:0u,make_float4(0.f));
+        std::vector<float> train_variance(config.statistical_fit?n:0u,0.f);
         t.col.resize(offsets.back());t.value.resize(offsets.back());
         std::vector<float> escape(n),missing(n),compression(n),compression_radiance(n);
         std::atomic<uint64_t> rays{0},unmapped{0},solar_rays{0};
@@ -1242,7 +1243,7 @@ struct Transport {
                     entries.clear();compact.clear();
                     double escaped=0.,lost=0.,half_sun[2]{},half_count[2]{};
                     float4 first_solar=make_float4(0.f),first_emission=make_float4(0.f);
-                    double square_s=0.,square_e=0.;
+                    double square_s=0.,square_e=0.,train_square=0.;
                     float4 train=make_float4(0.f);
                     const auto &receiver=t.material(p.material);
                     // Common random numbers on the same chart side reduce
@@ -1295,6 +1296,7 @@ struct Transport {
                         if(half==0u&&config.statistical_fit)train+=sample_s;
                         for(uint32_t c=0;c<3u;++c){
                             square_s+=double(sample_s[c])*sample_s[c];
+                            if(half==0u&&config.statistical_fit)train_square+=double(sample_s[c])*sample_s[c];
                             square_e+=double(sample_e[c])*sample_e[c];
                         }
                         half_sun[half]+=sunlight*pi*(double(source.rho.x)+source.rho.y+source.rho.z)/3.;
@@ -1310,7 +1312,13 @@ struct Transport {
                     }
                     t.first_solar[i]=first_solar;
                     t.first_emission[i]=first_emission;
-                    if(config.statistical_fit)train_solar[i]=train/float((count+1u)/2u);
+                    if(config.statistical_fit){
+                        uint32_t samples=(count+1u)/2u;
+                        train_solar[i]=train/float(samples);
+                        auto v=train_solar[i];
+                        double norm=double(v.x)*v.x+double(v.y)*v.y+double(v.z)*v.z;
+                        train_variance[i]=float(std::max(0.,train_square/samples-norm)/(3.*std::max(1u,samples-1u)));
+                    }
                     double norm_s=0.,norm_e=0.;
                     for(uint32_t c=0;c<3u;++c){
                         norm_s+=double(first_solar[c])*first_solar[c];
@@ -1460,8 +1468,6 @@ struct Transport {
             // angular half before fitting all samples. This is a paired
             // first-reflection check, not a path-traced error measurement.
             auto predicted=train_solar;
-            std::vector<float> train_variance=t.source_variance[0];
-            for(auto &v:train_variance)v*=2.f;
             t.fit_field(predicted,train_variance,false);
             struct Risk{double raw=0.,fit=0.,area=0.;uint32_t count=0;};
             std::vector<Risk> risk(t.materials.size());
