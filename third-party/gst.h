@@ -2,8 +2,8 @@
 // GST: bounded, deterministic projected-footprint diffuse transport.
 // Original model geometry, deterministic visibility queries and static surface
 // responses. No external transport files or temporal radiance history.
-// This P0 spatial/angular quadrature backend is an approximation to the exact
-// polygon-integrated GST research solver, not a port of its exact construction.
+// Chart-local continuous P1 mass-lumped surface basis; projected exchange
+// plus deterministic geometric refinement. Not a full exact Galerkin solver.
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <algorithm>
@@ -48,17 +48,20 @@ inline V sun_direction() { return unit({.55,.9,.35}); }
 struct Material {
     float4 rho=make_float4(.7f,.7f,.7f,0.f);
     float4 emission=make_float4(0.f);
+    V low{1.e300,1.e300,1.e300},high{-1.e300,-1.e300,-1.e300},normal{};
+    float4 grid{},orientation{};
+    double area=0.;
 };
 struct Triangle { V a,b,c; uint32_t material=invalid; };
 struct Config {
     uint32_t cells=56, footprint=224, shadow=1024, layers=64;
-    uint32_t max_patches=393216, max_pairs=3000000;
+    uint32_t max_patches=1048576, max_pairs=6000000;
     uint32_t angular_order=4;
     uint32_t shadow_page_budget_mib=16;
     uint32_t solar_cache_mib=32;
     uint32_t solar_tiles=256,solar_max_candidates=64;
     uint32_t max_iterations=32;
-    uint32_t refinement_ray_budget=750000;
+    uint32_t refinement_ray_budget=3000000;
     double residual_tolerance=1.e-4;
     uint32_t visibility_budget_mib=512;
 };
@@ -67,7 +70,8 @@ struct Stats {
     uint32_t directions=0, patches=0, native_patches=0, coefficients=0, max_probe=1;
     uint64_t coverage_seeds=0, seed_budget_misses=0, seed_subdivision_limits=0, unresolved_seeds=0;
     uint64_t geometry_supports=0,integrated_seeds=0,refinement_rays=0,refinement_unmapped=0,refinement_skipped=0;
-    uint64_t scaled_rows=0;
+    uint64_t scaled_rows=0,charts=0,mass_pieces=0,solar_quadrature_rays=0;
+    double mass_error=0.;
     double geometry_area=0.,projected_area=0.;
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
     uint64_t visibility_triangles=0,visibility_bytes=0;
@@ -100,6 +104,9 @@ struct Patch {
     uint32_t key,material;
     double area=0.,sun=0.,geometry_area=0.;
     V position_sum{},normal_sum{},anchor{},anchor_normal{};
+    double anchor_weight=0.;
+    std::array<V,3> points{},point_normals{};
+    uint32_t samples=0;
 };
 
 // Static model visibility, separate from GST's exchange construction. A compact
@@ -245,7 +252,8 @@ struct Transport {
     std::vector<float> value;
     std::vector<float4> rho,emission,source_rho,source_emission,centroids,normals,anchors,anchor_normals;
     Visibility visibility;
-    std::vector<float> injection;
+    std::vector<float> injection,quality;
+    std::vector<float4> basis_meta;
     std::vector<float> shadow_depth,shadow_fine;
     std::vector<uint32_t> shadow_pages,solar_indices;
     std::vector<uint4> solar_beams;
@@ -351,20 +359,80 @@ struct Transport {
     const Material &material(uint32_t id) const {
         return materials[id<materials.size()-1?id:materials.size()-1];
     }
-    uint32_t key(V p,uint32_t face,V normal) const {
-        V grid=(p-lo)*(1./cell);
-        auto q=[&](double v) {
-            return uint32_t(std::clamp(std::floor(v),0.,double(cfg.cells-1)));
+    static double component(V p,uint32_t i){return i==0?p.x:i==1?p.y:p.z;}
+    struct Basis {std::array<uint32_t,3> key;std::array<double,3> weight;};
+    static uint32_t node_key(uint32_t x,uint32_t y,uint32_t side){
+        return x|(y<<14u)|(side<<28u);
+    }
+    V chart_coordinate(V p,uint32_t domain)const{
+        const auto &m=material(domain);
+        V local=p-lo-V{m.grid.x,m.grid.y,m.grid.z};
+        uint32_t a=uint32_t(m.orientation.w);
+        return {component(local,(a+1u)%3u)*m.grid.w,component(local,(a+2u)%3u)*m.grid.w,0.};
+    }
+    Basis basis(V p,V n,uint32_t domain)const{
+        const auto &m=material(domain);
+        V g=chart_coordinate(p,domain);
+        g.x=std::clamp(g.x,0.,16382.999999);
+        g.y=std::clamp(g.y,0.,16382.999999);
+        uint32_t x=uint32_t(std::floor(g.x)),y=uint32_t(std::floor(g.y));
+        double u=g.x-x,v=g.y-y;
+        uint32_t side=dot(n,V{m.orientation.x,m.orientation.y,m.orientation.z})<0.?1u:0u;
+        if(u>=v)return {{node_key(x,y,side),node_key(x+1u,y,side),node_key(x+1u,y+1u,side)},{1.-u,u-v,v}};
+        return {{node_key(x,y,side),node_key(x,y+1u,side),node_key(x+1u,y+1u,side)},{1.-v,v-u,u}};
+    }
+    // Clip an original 3D triangle by the chart lattice cells and diagonals.
+    // On each clipped polygon every nodal hat is affine. Triangle-fan
+    // centroid integration is exact for its surface mass (degree one).
+    template<class Emit>void integrate_mass(const Triangle &tri,Emit &&emit){
+        V nn=cross(tri.b-tri.a,tri.c-tri.a);
+        double area2=dot(nn,nn);
+        if(!finite(tri.a)||!finite(tri.b)||!finite(tri.c)||area2<1.e-30)return;
+        V n=unit(nn);
+        V ga=chart_coordinate(tri.a,tri.material),gb=chart_coordinate(tri.b,tri.material),gc=chart_coordinate(tri.c,tri.material);
+        int x0=int(std::max(0.,std::floor(std::min({ga.x,gb.x,gc.x}))));
+        int y0=int(std::max(0.,std::floor(std::min({ga.y,gb.y,gc.y}))));
+        int x1=int(std::min(16382.,std::floor(std::max({ga.x,gb.x,gc.x}))));
+        int y1=int(std::min(16382.,std::floor(std::max({ga.y,gb.y,gc.y}))));
+        struct Poly {std::array<V,12> p{};uint32_t count=0;};
+        auto clip=[&](Poly poly,auto distance){
+            Poly out;
+            for(uint32_t i=0;i<poly.count;++i){
+                V a=poly.p[i],b=poly.p[(i+1u)%poly.count];
+                double da=distance(a),db=distance(b);
+                bool ina=da>=0.,inb=db>=0.;
+                if(ina)out.p[out.count++]=a;
+                if(ina!=inb)out.p[out.count++]=a+(b-a)*(da/(da-db));
+            }
+            return out;
         };
-        uint32_t x=q(grid.x),y=q(grid.y),z=q(grid.z);
-        V center{double(x)+.5,double(y)+.5,double(z)+.5};
-        // Oriented plane offset at the cell center. Dividing by the signed
-        // dominant component makes the two sides share the plane bin, without
-        // combining nearby parallel walls into one radiance unknown.
-        double component=face<2u?normal.x:face<4u?normal.y:normal.z;
-        double plane=dot(normal,grid-center)/component;
-        uint32_t bin=uint32_t(std::clamp(std::floor((plane+1.5)*(16./3.)),0.,15.));
-        return x|(y<<6u)|(z<<12u)|(face<<18u)|(bin<<21u);
+        auto integrate=[&](Poly p){
+            if(p.count<3u)return;
+            for(uint32_t j=1u;j+1u<p.count;++j){
+                V a=p.p[0],b=p.p[j],c=p.p[j+1u],v=cross(b-a,c-a);
+                double area=.5*std::sqrt(dot(v,v));
+                if(area<=1.e-30)continue;
+                V q=(a+b+c)*(1./3.);
+                emit(q,n,area);++stats.mass_pieces;
+            }
+        };
+        // Most original detailed triangles are entirely inside one nodal
+        // triangle. Avoid polygon clipping for those.
+        auto ba=basis(tri.a,n,tri.material),bb=basis(tri.b,n,tri.material),bc=basis(tri.c,n,tri.material);
+        if(ba.key==bb.key&&ba.key==bc.key){
+            emit((tri.a+tri.b+tri.c)*(1./3.),n,.5*std::sqrt(area2));++stats.mass_pieces;return;
+        }
+        Poly input;input.p[0]=tri.a;input.p[1]=tri.b;input.p[2]=tri.c;input.count=3;
+        for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
+            auto p=clip(input,[&](V a){return chart_coordinate(a,tri.material).x-x;});
+            p=clip(p,[&](V a){return x+1.-chart_coordinate(a,tri.material).x;});
+            p=clip(p,[&](V a){return chart_coordinate(a,tri.material).y-y;});
+            p=clip(p,[&](V a){return y+1.-chart_coordinate(a,tri.material).y;});
+            if(p.count<3u)continue;
+            auto diagonal=[&](V a){V g=chart_coordinate(a,tri.material);return (g.x-x)-(g.y-y);};
+            integrate(clip(p,diagonal));
+            integrate(clip(p,[&](V a){return -diagonal(a);}));
+        }
     }
     Projection projection(V d,uint32_t size) const {
         Projection p; p.center=center;p.d=unit(d);p.size=size;
@@ -423,7 +491,7 @@ struct Transport {
                 if(u<-1.e-9||v<-1.e-9||u+v>1.+1.e-9)continue;
                 double z=a.z+u*(b.z-a.z)+v*(c.z-a.z);
                 V world=p.center+p.u*px+p.v*py+p.d*z;
-                hit(uint32_t(y)*p.size+uint32_t(x),float(z),key(world,f,n),t.material,facing>0.,n,world);
+                hit(uint32_t(y)*p.size+uint32_t(x),float(z),0u,t.material,facing>0.,n,world);
             }
             }
         });
@@ -436,8 +504,8 @@ struct Transport {
             throw std::runtime_error("GST invalid scene bounds");
         if(config.cells<2||config.cells>64||config.footprint<8||config.footprint>256||
            config.shadow<8||config.shadow>2048||config.shadow%8u!=0u||config.layers<2||config.layers>64||
-           config.max_patches<1||config.max_patches>524288||config.max_pairs<1||
-           config.max_pairs>3000000||(config.angular_order<2||config.angular_order>4))
+           config.max_patches<1||config.max_patches>1048576||config.max_pairs<1||
+           config.max_pairs>6000000||(config.angular_order<2||config.angular_order>4))
             throw std::runtime_error("GST invalid transport limits");
         t.cell=std::max({high.x-low.x,high.y-low.y,high.z-low.z,1.e-4})/config.cells;
         t.materials=std::move(mats);t.materials.emplace_back();
@@ -463,51 +531,89 @@ struct Transport {
             }
             it->second+=a==b?2.*w:w;
         };
-        visit([&](const Triangle &){++t.stats.triangles;});
-        // Allocate geometry-first supports before angular transport integration.
-        // Every leaf contributes a centroid, vertices and both oriented sides.
+        // Chart bounds and orientation are measured from actual transformed
+        // original triangles, independently for each instance.
         visit([&](const Triangle &tri){
+            ++t.stats.triangles;
+            if(tri.material>=t.materials.size()-1u)throw std::runtime_error("GST bad chart domain");
+            auto &m=t.materials[tri.material];
             V n=cross(tri.b-tri.a,tri.c-tri.a);
-            const double n2=dot(n,n);
-            if(!finite(tri.a)||!finite(tri.b)||!finite(tri.c)||!std::isfinite(n2)||n2<1.e-30)return;
-            n=unit(n);
-            auto add=[&](V p,double area){
-                for(uint32_t side=0;side<2;++side){
-                    V nn=side?n*(-1.):n;
-                    uint32_t k=t.key(p,axis(nn),nn);
-                    uint64_t id=(uint64_t(tri.material)<<32)|k;
-                    auto found=ids.find(id);
-                    if(found!=ids.end()){
-                        auto &existing=t.patches[found->second];
-                        if(existing.geometry_area==0.&&area>0.){existing.anchor=p-t.lo;existing.anchor_normal=nn;}
-                        existing.geometry_area+=area;continue;
-                    }
-                    if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;continue;}
-                    uint32_t i=uint32_t(t.patches.size());
-                    ids.emplace(id,i);t.patches.push_back({k,tri.material});
-                    t.patches.back().anchor=p-t.lo;
-                    t.patches.back().anchor_normal=nn;
-                    t.patches.back().geometry_area=area;
-                    ++t.stats.geometry_supports;
-                }
-            };
-            auto subdivide=[&](auto &&self,V a,V b,V c,uint32_t depth)->void{
-                if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;return;}
-                V ab=b-a,bc=c-b,ca=a-c;
-                double x=dot(ab,ab),y=dot(bc,bc),z=dot(ca,ca);
-                if(std::max({x,y,z})<=t.cell*t.cell*.25||depth>=20u){
-                    if(depth>=20u)++t.stats.seed_subdivision_limits;
-                    V cross_n=cross(b-a,c-a);
-                    double area=.5*std::sqrt(dot(cross_n,cross_n));
-                    add((a+b+c)*(1./3.),area);add(a,0.);add(b,0.);add(c,0.);return;
-                }
-                if(x>=y&&x>=z){V m=(a+b)*.5;self(self,a,m,c,depth+1);self(self,m,b,c,depth+1);}
-                else if(y>=z){V m=(b+c)*.5;self(self,a,b,m,depth+1);self(self,a,m,c,depth+1);}
-                else {V m=(c+a)*.5;self(self,a,b,m,depth+1);self(self,m,b,c,depth+1);}
-            };
-            subdivide(subdivide,tri.a,tri.b,tri.c,0u);
+            double area=.5*std::sqrt(dot(n,n));
+            if(!std::isfinite(area)||area<=1.e-30)return;
+            if(m.area==0.)m.normal=unit(n);
+            m.area+=area;
+            m.low=Visibility::low(m.low,Visibility::low(tri.a,Visibility::low(tri.b,tri.c)));
+            m.high=Visibility::high(m.high,Visibility::high(tri.a,Visibility::high(tri.b,tri.c)));
         });
-        struct Hit {float z,nx,ny,nz;uint32_t key,material;bool front;};
+        double input_area=0.;
+        for(auto &m:t.materials){
+            if(m.area<=0.){
+                m.grid=make_float4(0.f,0.f,0.f,1.f);
+                m.orientation=make_float4(0.f,1.f,0.f,1.f);
+            }else{
+                ++t.stats.charts;input_area+=m.area*2.;
+                V span=m.high-m.low;
+                uint32_t a=axis(m.normal)/2u;
+                double size=std::max(component(span,(a+1u)%3u),component(span,(a+2u)%3u));
+                // Small detailed charts get at least a few nodal triangles;
+                // broad planar charts use the global scale.
+                double step=std::max(t.cell*.125,std::min(t.cell*.5,std::max(size*.25,t.cell*.125)));
+                step=std::max(step,size/16000.);
+                V origin=m.low-t.lo-V{step*1.e-3,step*1.e-3,step*1.e-3};
+                m.grid=vec4(origin,float(1./step));
+                m.orientation=vec4(m.normal,float(a));
+            }
+            t.basis_meta.push_back(m.grid);t.basis_meta.push_back(m.orientation);
+        }
+        // Geometry-first exact lumped P1 mass. All nonzero supports are
+        // participants in the same reciprocal transport solve.
+        visit([&](const Triangle &tri){
+            t.integrate_mass(tri,[&](V p,V n,double area){
+                for(uint32_t side=0;side<2u;++side){
+                    V nn=side?n*(-1.):n;
+                    auto b=t.basis(p,nn,tri.material);
+                    for(uint32_t j=0;j<3u;++j){
+                        double w=b.weight[j]*area;
+                        if(w<=1.e-30)continue;
+                        uint32_t id=get_patch(b.key[j],tri.material);
+                        if(id==invalid)continue;
+                        auto &patch=t.patches[id];
+                        patch.geometry_area+=w;
+                        patch.position_sum=patch.position_sum+(p-t.lo)*w;
+                        patch.normal_sum=patch.normal_sum+nn*w;
+                        if(b.weight[j]>patch.anchor_weight){
+                            patch.anchor=p-t.lo;patch.anchor_normal=nn;patch.anchor_weight=b.weight[j];
+                        }
+                        // Deterministic weighted reservoir samples of the
+                        // actual nodal mass; no centroid may float off surface.
+                        uint32_t serial=++patch.samples;
+                        for(uint32_t k=0;k<3u;++k){
+                            uint32_t h=hash(serial+k*0x9e3779b9u,id+1u);
+                            if(serial==1u||double(h)/4294967296.<w/patch.geometry_area){
+                                patch.points[k]=p-t.lo;patch.point_normals[k]=nn;
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        if(t.stats.dropped_patches)throw std::runtime_error("GST P1 node budget exceeded");
+        if(t.patches.empty())throw std::runtime_error("GST empty P1 basis");
+        double mass=0.;
+        for(auto &p:t.patches){p.area=p.geometry_area;mass+=p.area;}
+        t.stats.geometry_area=mass;t.stats.geometry_supports=t.patches.size();
+        t.stats.native_patches=uint32_t(t.patches.size());
+        t.stats.mass_error=std::abs(mass-input_area)/std::max(input_area,1.e-30);
+        if(t.stats.mass_error>1.e-5)throw std::runtime_error("GST P1 mass conservation failure");
+        std::fprintf(stderr,"GST: %llu surface charts, %zu continuous P1 nodes, %llu mass pieces, relative mass error %.8g\n",
+            (unsigned long long)t.stats.charts,t.patches.size(),(unsigned long long)t.stats.mass_pieces,t.stats.mass_error);
+        t.quality.assign(t.patches.size(),0.f);
+        std::vector<double> projected_mass(t.patches.size(),0.);
+        auto existing=[&](uint32_t key,uint32_t domain){
+            auto it=ids.find((uint64_t(domain)<<32)|key);
+            return it==ids.end()?invalid:it->second;
+        };
+        struct Hit {float z,nx,ny,nz;uint32_t material;bool front;};
         size_t pixels=size_t(config.footprint)*config.footprint;
         std::vector<Hit> hits(pixels*config.layers);
         std::vector<uint8_t> counts(pixels),overflow(pixels);
@@ -532,96 +638,57 @@ struct Transport {
                 if(overflow[px])return;
                 auto &n=counts[px];
                 if(n==config.layers){overflow[px]=1;return;}
-                hits[size_t(px)*config.layers+n++]={z,float(normal.x),float(normal.y),float(normal.z),key,m,f};
+                hits[size_t(px)*config.layers+n++]={z,float(normal.x),float(normal.y),float(normal.z),m,f};
             });
             for(size_t px=0;px<pixels;++px){
                 if(overflow[px]){++t.stats.overflow_columns;continue;}
                 auto *h=hits.data()+px*config.layers;
                 uint32_t n=counts[px];if(!n)continue;
                 std::sort(h,h+n,[](const Hit &a,const Hit &b){
-                    if(a.z!=b.z)return a.z<b.z;
-                    if(a.material!=b.material)return a.material<b.material;
-                    return a.key<b.key;
+                    return a.z==b.z?a.material<b.material:a.z<b.z;
                 });
-                // Shared coplanar edges may be sampled twice; collapse identical
-                // oriented surface hits without merging separated depth layers.
-                uint32_t k=0;
-                for(uint32_t j=0;j<n;++j){
-                    if(k&&std::abs(double(h[j].z)-h[k-1].z)<t.cell*1.e-7&&
-                       (h[j].key&~(7u<<18u))==(h[k-1].key&~(7u<<18u))&&
-                       h[j].material==h[k-1].material&&
-                       std::abs(double(h[j].nx)*h[k-1].nx+double(h[j].ny)*h[k-1].ny+
-                                double(h[j].nz)*h[k-1].nz)>.99999)continue;
-                    h[k++]=h[j];
-                }
-                n=k;
-                // Merge equal-depth intersections into physical layers.
-                // Multiple source meshes can describe the same coplanar
-                // surface. Giving every hit full mass but only the first/last
-                // hit exchange produces arbitrary black radiance coefficients.
-                // Share the footprint measure among unique supports in each
-                // layer. Pair weights are reciprocal, and the total transfer
-                // through each free-space gap is exactly w.
-                struct Layer {
-                    uint32_t first{},last{};
-                    std::array<uint32_t,64> positive{},negative{};
-                    uint32_t np{},nn{};
-                };
-                // Store only two adjacent layers, never a 64x64 stack arena.
+                struct Endpoint{uint32_t node;double weight;};
+                struct Layer{std::array<Endpoint,192> positive{},negative{};uint32_t np=0,nn=0;};
                 Layer previous{},current{};
                 const double x=p.x0+(double(px%p.size)+.5)*p.dx;
                 const double y=p.y0+(double(px/p.size)+.5)*p.dy;
                 for(uint32_t first=0;first<n;){
                     uint32_t last=first+1;
-                    const double tolerance=std::max(t.cell*1.e-6,std::abs(double(h[first].z))*4.e-7);
-                    while(last<n&&double(h[last].z)-h[first].z<=tolerance)++last;
-                    if(last-first>1)++t.stats.coincident_layers;
-                    current.first=first;current.last=last;
+                    double tol=std::max(t.cell*1.e-6,std::abs(double(h[first].z))*4.e-7);
+                    while(last<n&&double(h[last].z)-h[first].z<=tol)++last;
                     current.np=current.nn=0;
-                    std::array<V,64> pos_world{},neg_world{},pos_normal{},neg_normal{};
-                    auto unique=[&](auto &list,uint32_t &count,auto &points,auto &normals,
-                                    uint32_t id,V world,V normal){
-                        // Invalid (budget-limited) supports still retain their
-                        // share of the measure, but never create light paths.
-                        if(id!=invalid){
-                            for(uint32_t i=0;i<count;++i)if(list[i]==id)return;
-                        }
-                        list[count]=id;points[count]=world;normals[count]=normal;++count;
-                    };
+                    uint32_t unique=0;
                     for(uint32_t j=first;j<last;++j){
+                        if(j>first&&h[j].material==h[j-1].material)continue;
+                        ++unique;++t.stats.samples;
                         V world=p.center+p.u*x+p.v*y+p.d*double(h[j].z);
-                        V normal{h[j].nx,h[j].ny,h[j].nz};
-                        if(!h[j].front)normal=normal*(-1.);
-                        const uint32_t key=h[j].front?h[j].key:(h[j].key^(1u<<18u));
-                        unique(current.positive,current.np,pos_world,pos_normal,
-                            get_patch(key,h[j].material),world,normal);
-                        unique(current.negative,current.nn,neg_world,neg_normal,
-                            get_patch(key^(1u<<18u),h[j].material),world,normal*(-1.));
-                        ++t.stats.samples;
-                    }
-                    auto mass=[&](const auto &list,uint32_t count,const auto &points,const auto &normals){
-                        const double share=w/double(count);
-                        for(uint32_t j=0;j<count;++j){
-                            if(list[j]==invalid)continue;
-                            auto &patch=t.patches[list[j]];
-                            if(patch.area==0.){
-                                patch.anchor=points[j]-t.lo;
-                                patch.anchor_normal=normals[j];
+                        V normal{h[j].nx,h[j].ny,h[j].nz};if(!h[j].front)normal=normal*(-1.);
+                        auto add=[&](auto &list,uint32_t &count,V nn){
+                            auto b=t.basis(world,nn,h[j].material);
+                            for(uint32_t k=0;k<3u;++k){
+                                if(b.weight[k]<=1.e-12)continue;
+                                uint32_t node=existing(b.key[k],h[j].material);
+                                if(node==invalid){++t.stats.refinement_unmapped;continue;}
+                                list[count++]={node,b.weight[k]};
                             }
-                            patch.area+=share;
-                            patch.position_sum=patch.position_sum+(points[j]-t.lo)*share;
-                            patch.normal_sum=patch.normal_sum+normals[j]*share;
-                        }
-                    };
-                    mass(current.positive,current.np,pos_world,pos_normal);
-                    mass(current.negative,current.nn,neg_world,neg_normal);
-                    // Open boundaries absorb energy. No environment source.
-                    if(first!=0){
-                        const double share=w/(double(previous.np)*double(current.nn));
-                        for(uint32_t i=0;i<previous.np;++i)
-                            for(uint32_t j=0;j<current.nn;++j)
-                                exchange(previous.positive[i],current.negative[j],share);
+                        };
+                        add(current.positive,current.np,normal);
+                        add(current.negative,current.nn,normal*(-1.));
                     }
+                    if(unique>1u)++t.stats.coincident_layers;
+                    double factor=1./std::max(1u,unique);
+                    for(uint32_t j=0;j<current.np;++j){
+                        current.positive[j].weight*=factor;
+                        projected_mass[current.positive[j].node]+=w*current.positive[j].weight;
+                    }
+                    for(uint32_t j=0;j<current.nn;++j){
+                        current.negative[j].weight*=factor;
+                        projected_mass[current.negative[j].node]+=w*current.negative[j].weight;
+                    }
+                    if(first!=0u)for(uint32_t i=0;i<previous.np;++i)
+                        for(uint32_t j=0;j<current.nn;++j)
+                            exchange(previous.positive[i].node,current.negative[j].node,
+                                w*previous.positive[i].weight*current.negative[j].weight);
                     previous=current;first=last;
                 }
             }
