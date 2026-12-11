@@ -21,7 +21,7 @@ namespace loading {
     using Cell = std::pair<int64_t, int64_t>;
     struct Counts {
         uint64_t discovered{}, compiled{};
-        bool published{};
+        bool published{}, hinted{};
     };
     struct Snapshot {
         std::string phase = "Opening USD stage";
@@ -29,7 +29,7 @@ namespace loading {
         uint64_t discovered{}, compiled{};
         std::map<Cell, Counts> cells;
         bool published{};
-        bool failed{};
+        bool failed{}, discovery_complete{};
     };
     inline double memory_mib() {
 #if defined(__APPLE__)
@@ -44,7 +44,7 @@ namespace loading {
     class Progress {
         mutable std::mutex mutex;
         Snapshot live;
-        Clock::time_point started = Clock::now(), last_log = started;
+        Clock::time_point started = Clock::now(), last_log = started, stopped{};
         float size;
     public:
         explicit Progress(float cell_size, const Snapshot *previous = nullptr) : size(cell_size) {
@@ -78,17 +78,35 @@ namespace loading {
             std::lock_guard lock(mutex);
             const Cell cell{int64_t(cx), int64_t(cz)};
             auto &n = live.cells[cell];
+            if (event == 3) { n.hinted = true; return; }
             if (event == 0) { ++n.discovered; ++live.discovered; }
             else if (event == 1) { ++n.compiled; ++live.compiled; }
             else if (n.discovered > n.compiled) {
                 --n.discovered; --live.discovered;
-                if (!n.discovered && !n.published) live.cells.erase(cell);
+                if (!n.discovered && !n.published && !n.hinted) live.cells.erase(cell);
             }
         }
-        void publish() {
+        void finish_discovery() {
             std::lock_guard lock(mutex);
-            for (auto &[cell, n] : live.cells)
-                if (n.compiled) n.published = true;
+            live.discovery_complete = true;
+            for (auto it = live.cells.begin(); it != live.cells.end();) {
+                it->second.hinted = false;
+                if (!it->second.discovered && !it->second.published) it = live.cells.erase(it);
+                else ++it;
+            }
+        }
+        void publish(const std::vector<Cell> &occupied) {
+            std::lock_guard lock(mutex);
+            // Use the committed Nanite registry as the final source of truth.
+            std::map<Cell, Counts> exact;
+            for (const auto &cell : occupied) {
+                auto found = live.cells.find(cell);
+                if (found != live.cells.end()) exact[cell] = found->second;
+                auto &n = exact[cell];
+                n.published = true; n.hinted = false;
+            }
+            live.cells.swap(exact);
+            stopped = Clock::now();
             live.published = true;
             live.phase = "Ready";
             live.done = live.total = 1;
@@ -97,6 +115,7 @@ namespace loading {
         void fail(const std::string &message) {
             std::lock_guard lock(mutex);
             live.failed = true;
+            stopped = Clock::now();
             live.phase = message;
         }
         Snapshot snapshot() const {
@@ -104,7 +123,8 @@ namespace loading {
             return live;
         }
         double elapsed() const {
-            return std::chrono::duration<double>(Clock::now() - started).count();
+            std::lock_guard lock(mutex);
+            return std::chrono::duration<double>((stopped == Clock::time_point{} ? Clock::now() : stopped) - started).count();
         }
     };
     inline void draw(const Snapshot &s, double elapsed, float size,
@@ -130,30 +150,34 @@ namespace loading {
             ImGui::TextDisabled("No occupied cells discovered yet");
             return;
         }
-        size_t active = 0, cpu = 0, pending = 0;
+        size_t active = 0, cpu = 0, pending = 0, estimated = 0;
         int64_t xmin = s.cells.begin()->first.first, xmax = xmin;
         int64_t zmin = s.cells.begin()->first.second, zmax = zmin;
         for (const auto &[cell, n] : s.cells) {
             xmin = std::min(xmin, cell.first); xmax = std::max(xmax, cell.first);
             zmin = std::min(zmin, cell.second); zmax = std::max(zmax, cell.second);
             active += n.published;
-            cpu += n.compiled && n.compiled == n.discovered;
+            cpu += !n.published && n.compiled && n.compiled == n.discovered;
             pending += n.discovered > n.compiled;
+            estimated += n.hinted && !n.discovered && !n.published;
         }
         ImGui::Text("Occupied columns: %zu | active: %zu", s.cells.size(), active);
-        ImGui::Text("CPU staged: %zu | importing: %zu", cpu, pending);
-        ImGui::TextDisabled("Green: CPU compiled | bright green: published");
-        ImGui::TextDisabled("Amber: importing | white: player");
-        ImGui::TextDisabled("Discovered placement-owner cells; bounds may grow");
+        ImGui::Text("CPU staged: %zu | importing: %zu | estimated: %zu", cpu, pending, estimated);
+        ImGui::TextDisabled("Dark green: CPU compiled | bright green: published");
+        ImGui::TextDisabled("Gray: estimated | amber: importing | white: player");
+        ImGui::TextDisabled("Placement-owner columns, not intersecting triangle bounds.");
+        if (!s.discovery_complete && !s.published)
+            ImGui::TextDisabled("CPU status covers placements discovered so far.");
         const int64_t stride = std::max<int64_t>(1, (std::max(xmax-xmin, zmax-zmin)+95)/96);
         const int w = int((xmax-xmin)/stride+1), h = int((zmax-zmin)/stride+1);
-        struct Bin { unsigned count{}, active{}, ready{}; };
+        struct Bin { unsigned count{}, active{}, ready{}, importing{}; };
         std::vector<Bin> bins(size_t(w)*size_t(h));
         for (const auto &[cell,n] : s.cells) {
             auto &b = bins[size_t((cell.second-zmin)/stride)*size_t(w)+size_t((cell.first-xmin)/stride)];
             ++b.count;
             b.active += n.published && n.discovered == n.compiled;
-            b.ready += n.compiled == n.discovered && n.compiled != 0;
+            b.ready += !n.published && n.compiled == n.discovered && n.compiled != 0;
+            b.importing += n.discovered > n.compiled;
         }
         const float width = std::max(80.f, ImGui::GetContentRegionAvail().x);
         const float height = std::min(300.f, std::max(110.f, width));
@@ -168,7 +192,8 @@ namespace loading {
             if (!b.count) continue;
             const ImU32 color = b.active==b.count ? IM_COL32(72,215,112,255)
                 : b.ready+b.active>=b.count ? IM_COL32(34,125,72,255)
-                : IM_COL32(213,157,57,255);
+                : b.importing || b.ready || b.active ? IM_COL32(213,157,57,255)
+                : IM_COL32(82,91,105,255);
             const float gap = pixel>=4.f ? .6f : 0.f;
             draw->AddRectFilled(ImVec2(ox+x*pixel,oy+z*pixel),
                 ImVec2(ox+(x+1)*pixel-gap,oy+(z+1)*pixel-gap),color);
@@ -180,6 +205,18 @@ namespace loading {
             draw->AddCircleFilled(ImVec2(x,z),std::max(2.f,pixel*.38f),IM_COL32_WHITE);
         }
         ImGui::Dummy(ImVec2(width,height));
+        if (ImGui::IsItemHovered()) {
+            const auto mouse = ImGui::GetMousePos();
+            const int x = int(std::floor((mouse.x-ox)/pixel)), z = int(std::floor((mouse.y-oy)/pixel));
+            if (x >= 0 && x < w && z >= 0 && z < h) {
+                const auto &b = bins[size_t(z)*size_t(w)+size_t(x)];
+                ImGui::BeginTooltip();
+                ImGui::Text("Chunk X %lld | Z %lld", (long long)(xmin+x*stride), (long long)(zmin+z*stride));
+                ImGui::Text("Columns: %u | active: %u | CPU staged: %u", b.count, b.active, b.ready);
+                ImGui::Text("Importing: %u", b.importing);
+                ImGui::EndTooltip();
+            }
+        }
         ImGui::TextDisabled("X %lld..%lld | Z %lld..%lld | %lld cell(s)/tile",
             (long long)xmin,(long long)xmax,(long long)zmin,(long long)zmax,(long long)stride);
     }
