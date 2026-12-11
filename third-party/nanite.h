@@ -12084,6 +12084,14 @@ static float4 transformed_instance_sphere(
                   extent.z * extent.z));
 }
 
+struct CandidateCost {
+    uint64_t parts{}, states{}, candidates{}, roots{};
+    void add(const CandidateCost &other) {
+        parts += other.parts; states += other.states;
+        candidates += other.candidates; roots += other.roots;
+    }
+};
+
 struct Chunk {
     std::vector<ChunkInstance> instances;
     std::vector<AssemblyInstance> assemblies;
@@ -12092,11 +12100,24 @@ struct Chunk {
     std::span<const ChunkInstance> mapped_instances;
     std::span<const AssemblyInstance> mapped_assemblies;
     std::vector<float4> archive_candidate_bounds;
+    std::vector<CandidateCost> archive_candidate_costs;
+    std::span<const float4> mapped_candidate_bounds;
+    std::span<const CandidateCost> mapped_candidate_costs;
+    std::span<const float4> candidate_bounds_view() const noexcept {
+        return mapped_candidate_bounds.empty() ? std::span<const float4>{archive_candidate_bounds} : mapped_candidate_bounds;
+    }
+    std::span<const CandidateCost> candidate_costs_view() const noexcept {
+        return mapped_candidate_costs.empty() ? std::span<const CandidateCost>{archive_candidate_costs} : mapped_candidate_costs;
+    }
     float4 archive_aggregate_bounds{};
     // Nonempty only for synthetic HLOD parents. Leaf chunks remain the
     // authoritative placement records; a parent is never drawn with its children.
     std::vector<uint> world_children;
     std::vector<uint> archive_root_meshes;
+    std::span<const uint> mapped_root_meshes;
+    std::span<const uint> root_meshes_view() const noexcept {
+        return mapped_root_meshes.empty() ? std::span<const uint>{archive_root_meshes} : mapped_root_meshes;
+    }
     std::span<const ChunkInstance> instances_view() const noexcept {
         return mapped_instances.empty() ? std::span<const ChunkInstance>{instances} : mapped_instances;
     }
@@ -15844,6 +15865,21 @@ static void validate_indirect_dispatch_contract(
     std::fprintf(stderr, "[nanite] indirect dispatch validation PASS (20 cases)\n");
 }
 
+static CandidateCost candidate_block_cost(const Scene &scene, const Chunk &chunk, size_t block) {
+    CandidateCost entry{};
+    const size_t first = block * SHARED_CANDIDATE_BLOCK_SIZE;
+    const size_t end = std::min(first + SHARED_CANDIDATE_BLOCK_SIZE, chunk.assemblies_view().size());
+    require(first < end, "Invalid candidate block");
+    for (size_t i = first; i < end; ++i) {
+        const auto &a = scene.assemblies[chunk.assemblies_view()[i].assembly];
+        entry.parts += std::max(a.parts.size(), a.proxy_parts.size());
+        entry.states += std::max(a.group_state_count, a.proxy_group_state_count);
+        entry.roots += assembly_root_work_bound(a);
+    }
+    entry.candidates = end - first;
+    return entry;
+}
+
 static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
                                         std::vector<float4> &blocks, float4 &aggregate)
 {
@@ -16017,7 +16053,7 @@ static auto setup(
     };
     std::vector<uint> chunk_cull_ids;
     std::vector<ChunkCullNode> chunk_cull_nodes;
-    if (shared && !env_enabled("NANITE_CHUNK_LINEAR")) {
+    if (shared && scene.world_roots.empty() && !env_enabled("NANITE_CHUNK_LINEAR")) {
         for (uint id = 0u; id < scene.chunks.size(); ++id)
             if (scene.chunks[id].has_bounds) chunk_cull_ids.push_back(id);
         auto build_chunk_node = [&](auto &self, uint begin, uint end) -> uint {
@@ -16072,21 +16108,20 @@ static auto setup(
     std::vector<std::vector<float4>> shared_chunk_candidate_block_bounds;
     std::vector<float4> shared_chunk_aggregate_bounds;
     if (shared) {
-        shared_chunk_candidate_block_bounds.resize(scene.chunks.size());
+        if (!scene.archive_backing) shared_chunk_candidate_block_bounds.resize(scene.chunks.size());
         shared_chunk_aggregate_bounds.resize(
             scene.chunks.size(), f4(0.f, 0.f, 0.f, 0.f));
         for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
             const auto &chunk = scene.chunks[chunk_id];
-            auto &blocks = shared_chunk_candidate_block_bounds[chunk_id];
             auto &aggregate = shared_chunk_aggregate_bounds[chunk_id];
             if (scene.archive_backing) {
-                blocks = chunk.archive_candidate_bounds;
                 aggregate = chunk.archive_aggregate_bounds;
-                require(blocks.size() == (chunk.assemblies_view().size() +
-                    SHARED_CANDIDATE_BLOCK_SIZE - 1u) / SHARED_CANDIDATE_BLOCK_SIZE,
-                    "Invalid archive candidate block bounds");
+                require(chunk.candidate_bounds_view().size() == (chunk.assemblies_view().size() +
+                    SHARED_CANDIDATE_BLOCK_SIZE - 1u) / SHARED_CANDIDATE_BLOCK_SIZE &&
+                    chunk.candidate_costs_view().size() == chunk.candidate_bounds_view().size(),
+                    "Invalid archive candidate blocks");
             } else {
-                build_candidate_block_bounds(scene, chunk, blocks, aggregate);
+                build_candidate_block_bounds(scene, chunk, shared_chunk_candidate_block_bounds[chunk_id], aggregate);
             }
         }
     }
@@ -17832,16 +17867,7 @@ static auto setup(
     std::vector<float> frame_shared_scales;
     std::vector<float4> frame_shared_colors;
     std::vector<uint8_t> chunk_proxy_state(scene.chunks.size(), 0u);
-    struct CandidateCost {
-        uint64_t parts{}, states{}, candidates{}, roots{};
-        void add(const CandidateCost &other) {
-            parts += other.parts; states += other.states;
-            candidates += other.candidates; roots += other.roots;
-        }
-    };
-    // Lazily calculate block costs: archived placement pages are touched
-    // only when a block intersects the camera, not at renderer construction.
-    std::vector<std::vector<CandidateCost>> block_costs(scene.chunks.size());
+    std::vector<std::vector<CandidateCost>> block_costs(scene.archive_backing ? 0u : scene.chunks.size());
 
     return [=, &stream = runtime_stream, &scene, &pages, &vis,
             frame_shared_instances = std::move(frame_shared_instances),
@@ -18049,7 +18075,7 @@ static auto setup(
                         if (!need_ready || visible_chunks.size() == before) return true;
                         if (visible_chunks.back().aggregate) return request_proxy(node);
                         bool ready = true;
-                        for (uint mesh : node.archive_root_meshes)
+                        for (uint mesh : node.root_meshes_view())
                             if (!request_mesh(mesh)) ready = false;
                         return ready;
                     }
@@ -18157,31 +18183,28 @@ static auto setup(
             // A chunk AABB is only a broad phase. Count each intersecting
             // assembly block, not all placements in every intersecting chunk.
             // Direct meshes use the same test as their eventual submission.
+            auto candidate_bounds = [&](uint id) -> std::span<const float4> {
+                return scene.archive_backing ? scene.chunks[id].candidate_bounds_view() :
+                    std::span<const float4>{shared_chunk_candidate_block_bounds[id]};
+            };
             for (auto &visible : visible_chunks) {
                 if (visible.aggregate) continue;
                 const auto &chunk = scene.chunks[visible.id];
                 auto &cost = visible.source_cost;
-                const auto &bounds = shared_chunk_candidate_block_bounds[visible.id];
-                auto &cached = block_costs[visible.id];
-                if (cached.empty()) cached.resize(bounds.size());
+                const auto bounds = candidate_bounds(visible.id);
+                if (!scene.archive_backing && block_costs[visible.id].empty())
+                    block_costs[visible.id].resize(bounds.size());
                 visible.block_begin = narrow(visible_blocks.size());
                 for (uint block = 0u; block < bounds.size(); ++block) {
                     if (!sphere_in_frustum_cpu(camera_frustum, bounds[block]))
                         continue;
-                    auto &entry = cached[block];
-                    if (!entry.candidates) {
-                        const size_t first = size_t(block) * SHARED_CANDIDATE_BLOCK_SIZE;
-                        const size_t end = std::min(first + SHARED_CANDIDATE_BLOCK_SIZE,
-                            chunk.assemblies_view().size());
-                        for (size_t i = first; i < end; ++i) {
-                            const auto &a = scene.assemblies[chunk.assemblies_view()[i].assembly];
-                            entry.parts += std::max(a.parts.size(), a.proxy_parts.size());
-                            entry.states += std::max(a.group_state_count, a.proxy_group_state_count);
-                            entry.roots += assembly_root_work_bound(a);
-                        }
-                        entry.candidates = end - first;
+                    if (scene.archive_backing) {
+                        cost.add(chunk.candidate_costs_view()[block]);
+                    } else {
+                        auto &entry = block_costs[visible.id][block];
+                        if (!entry.candidates) entry = candidate_block_cost(scene, chunk, block);
+                        cost.add(entry);
                     }
-                    cost.add(entry);
                     visible_blocks.push_back(block);
                 }
                 visible.block_end = narrow(visible_blocks.size());
@@ -18400,7 +18423,7 @@ static auto setup(
                             chunk.assemblies_view().size() - first));
                         plan.push_back({v.id, block, count, INVALID,
                             chunk.assemblies_view().data() + first,
-                            shared_chunk_candidate_block_bounds[v.id][block]});
+                            candidate_bounds(v.id)[block]});
                     }
                 }
             }
