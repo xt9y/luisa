@@ -304,13 +304,26 @@
         if_(i>=draw_count,[&]{return_();});
         draw_args->write(i*4u+1u,0u);
     });
+    // Two conservative lower bounds on the normalized distance from the
+    // ellipsoid to a bounding sphere. Never use (axes + radius) as an
+    // ellipsoid approximation: it can reject real intersections.
+    auto in_render_volume=[](Float4 b,Float4 center,Float4 inv) {
+        Float3 delta=abs(b.xyz()-center.xyz());
+        Float r=max(b.w,0.f);
+        Float3 nearest=max(delta-r,make_float3(0.f))*inv.xyz();
+        Float normalized=length(delta*inv.xyz());
+        Float reach=r*max(inv.x,max(inv.y,inv.z));
+        return !( (dot(nearest,nearest)>1.00001f) |
+                  (normalized>1.00001f+reach) );
+    };
     auto cull_blocks=gpu.compile<2>([&](UInt level,UInt first,UInt next_first,
-        Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+        Float4 eye,Float4 fwd,Float4 right,Float4 up,Float4 volume_center,Float4 volume_inv) {
         set_block_size(64u,1u,1u);
         UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
         if_(i>=hierarchy_counts->read(level),[&]{return_();});
         UInt node=hierarchy_queue->read(first+i);
-        if_(!in_frustum(coarse_bounds->read(node),eye,fwd,right,up),[&]{return_();});
+        Float4 bound=coarse_bounds->read(node);
+        if_(!in_render_volume(bound,volume_center,volume_inv)|!in_frustum(bound,eye,fwd,right,up),[&]{return_();});
         UInt2 meta=node_meta->read(node);
         if_(meta.x==INVALID,[&]{
             UInt slot=active_block_count->atomic(0u).fetch_add(1u);
@@ -379,7 +392,8 @@
         return result;
     };
     auto cull_first=gpu.compile<2>([&](Bool history,Float4 eye,Float4 fwd,Float4 right,Float4 up,
-        Float4 prev_eye,Float4 prev_fwd,Float4 prev_right,Float4 prev_up,Float threshold) {
+        Float4 prev_eye,Float4 prev_fwd,Float4 prev_right,Float4 prev_up,Float threshold,
+        Float4 volume_center,Float4 volume_inv) {
         set_block_size(64u,1u,1u);
         UInt block=dispatch_id().x/64u+dispatch_id().y*65535u;
         if_(block>=active_block_count->read(0u),[&]{return_();});
@@ -391,14 +405,15 @@
         UInt2 meta=instance_metadata->read(i);
         UInt id=source_instances->read(i);
         Float4 b=instance_bounds->read(id);
-        if_(!in_frustum(b,eye,fwd,right,up),[&]{return_();});
+        if_(!in_render_volume(b,volume_center,volume_inv)|!in_frustum(b,eye,fwd,right,up),[&]{return_();});
         Bool hidden=false;
         if_(history,[&]{hidden=hidden_by_hzb(b,prev_eye,prev_fwd,prev_right,prev_up);});
         if_(hidden,[&]{deferred->write(i,1u);}).else_([&]{
             emit_instance(select_cut(meta.x,id,b,eye,fwd,up,threshold),id);
         });
     });
-    auto recover=gpu.compile<2>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold) {
+    auto recover=gpu.compile<2>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold,
+        Float4 volume_center,Float4 volume_inv) {
         set_block_size(64u,1u,1u);
         UInt block=dispatch_id().x/64u+dispatch_id().y*65535u;
         if_(block>=active_block_count->read(0u),[&]{return_();});
@@ -408,7 +423,8 @@
         UInt i=range.x+lane;
         if_(deferred->read(i)==0u,[&]{return_();});
         UInt id=source_instances->read(i);
-        if_(!hidden_by_hzb(instance_bounds->read(id),eye,fwd,right,up),[&]{
+        if_(in_render_volume(instance_bounds->read(id),volume_center,volume_inv)&
+            !hidden_by_hzb(instance_bounds->read(id),eye,fwd,right,up),[&]{
             emit_instance(select_cut(instance_metadata->read(i).x,id,instance_bounds->read(id),eye,fwd,up,threshold),id);
         });
     });
@@ -433,7 +449,8 @@
         });
     };
     auto select_dag_groups=gpu.compile<1>([&](UInt first,UInt count,
-        Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold,UInt epoch) {
+        Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold,UInt epoch,
+        Float4 volume_center,Float4 volume_inv) {
         set_block_size(64u,1u,1u);
         UInt work=dispatch_id().x/64u;
         if_(work>=count,[&]{return_();});
@@ -457,7 +474,7 @@
                 Float error_px=1.e8f,priority=1.e8f;
                 Float nearz=dot(bound.xyz()-eye.xyz(),fwd.xyz())-bound.w;
                 if_((bound.w>=0.f)&(bound.w<FLT_MAX)&(scale>=0.f)&(scale<FLT_MAX),[&]{
-                    visible=in_frustum(bound,eye,fwd,right,up);
+                    visible=in_render_volume(bound,volume_center,volume_inv)&in_frustum(bound,eye,fwd,right,up);
                     if_(nearz>eye.w,[&]{
                         Float factor=float(height)*.5f/(nearz*up.w);
                         error_px=dag_group_errors->read(g)*scale*factor;
@@ -476,7 +493,8 @@
             });
         }
     });
-    auto select_dag_draws=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+    auto select_dag_draws=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
+        Float4 volume_center,Float4 volume_inv) {
         set_block_size(64u,1u,1u);
         UInt work=dispatch_id().x/64u;
         if_(work>=dag_draw_count,[&]{return_();});
@@ -495,7 +513,7 @@
                     UInt id=instance_ids->read(draw_base->read(meta.w)+j);
                     Float4 bound=dag_world_bound(local,id);
                     if_((bound.w>=0.f)&(bound.w<FLT_MAX),[&]{
-                        keep=in_frustum(bound,eye,fwd,right,up);
+                        keep=in_render_volume(bound,volume_center,volume_inv)&in_frustum(bound,eye,fwd,right,up);
                     });
                     if_(keep,[&]{emit_instance(meta.x,id);});
                 });
@@ -512,7 +530,8 @@
         UInt count=draw_args->read(meta.x*4u+1u);
         raster_args->write(batch*4u+1u,ite((meta.w==0u)&(dag_kind->read(meta.x)!=1u),count,0u));
     });
-    auto cull_raster_batches=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+    auto cull_raster_batches=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
+        Float4 volume_center,Float4 volume_inv) {
         set_block_size(64u,1u,1u);
         UInt work=dispatch_id().x/64u;
         if_(work>=split_batch_count,[&]{return_();});
@@ -537,7 +556,8 @@
                         dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
                     Float radius=bound.w+1.e-4f+1.e-5f*max(m,bound.w);
                     if_((m<FLT_MAX)&(radius<FLT_MAX),[&]{
-                        keep=in_frustum(make_float4(bound.x,bound.y,bound.z,radius),eye,fwd,right,up);
+                        Float4 padded=make_float4(bound.x,bound.y,bound.z,radius);
+                        keep=in_render_volume(padded,volume_center,volume_inv)&in_frustum(padded,eye,fwd,right,up);
                     });
                 });
                 if_(keep,[&]{
