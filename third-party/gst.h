@@ -978,7 +978,7 @@ struct Transport {
         std::vector<double>().swap(importance);
         t.first_solar.resize(n);t.first_emission.resize(n);t.integration_count.resize(n);
         t.col.resize(offsets.back());t.value.resize(offsets.back());
-        std::vector<float> escape(n),missing(n),compression(n);
+        std::vector<float> escape(n),missing(n),compression(n),compression_radiance(n);
         std::atomic<uint64_t> rays{0},unmapped{0},solar_rays{0};
         std::atomic<uint32_t> compressed{0};
         // Reserve 1/3 of the requested hemisphere budget for independent correction.
@@ -1067,7 +1067,10 @@ struct Transport {
         next_node.store(0);
         auto integrate_rows=[&]{
             uint64_t local_rays=0,local_unmapped=0,local_solar=0,local_grouped=0;uint32_t local_compressed=0;
-            std::vector<std::pair<uint32_t,double>> entries,compact;
+            struct Link{uint32_t first;double second,energy,near;};
+            struct Measure{double low=1.e300,high=0.;uint32_t count=0;};
+            std::vector<Link> entries,compact;
+            std::unordered_map<uint32_t,Measure> measured;
             entries.reserve(384);compact.reserve(128);
             for(;;){
                 uint32_t first=next_node.fetch_add(32u);
@@ -1129,35 +1132,45 @@ struct Transport {
                             double f=b.weight[k];if(f<=1.e-12)continue;
                             uint32_t target=existing(b.key[k],hit.material);
                             if(target==invalid){lost+=w*f;++local_unmapped;continue;}
-                            entries.emplace_back(target,w*f);
+                            double energy=sunlight*std::max({double(source.rho.x),double(source.rho.y),double(source.rho.z)})+
+                                std::max({double(source.emission.x),double(source.emission.y),double(source.emission.z)});
+                            entries.push_back({target,w*f,w*f*energy,w*f/(1.+hit.distance/std::max(t.cell*.02,std::sqrt(p.area)))});
                         }
                     }
                     t.first_solar[i]=receiver.rho*first_solar;
                     t.first_emission[i]=receiver.rho*first_emission;
                     std::sort(entries.begin(),entries.end(),[](auto a,auto b){return a.first<b.first;});
                     for(auto e:entries){
-                        if(!compact.empty()&&compact.back().first==e.first)compact.back().second+=e.second;
+                        if(!compact.empty()&&compact.back().first==e.first){compact.back().second+=e.second;compact.back().energy+=e.energy;compact.back().near+=e.near;}
                         else compact.push_back(e);
                     }
                     if(compact.size()>quota){
                         V c=p.position_sum*(1./p.area);
+                        measured.clear();
+                        for(const auto &e:compact){
+                            uint32_t g=parent[e.first];if(g==invalid)continue;
+                            auto &m=measured[g];double energy=e.energy/e.second;
+                            m.low=std::min(m.low,energy);m.high=std::max(m.high,energy);++m.count;
+                        }
                         for(auto &e:compact){
                             uint32_t g=parent[e.first];if(g==invalid)continue;
-                            V delta=groups[g].center-c;
-                            if(dot(delta,delta)>64.*groups[g].radius*groups[g].radius&&groups[g].radius>0.){
+                            V delta=groups[g].center-c;const auto &m=measured.at(g);
+                            // Preserve observed lighting discontinuities.
+                            if(m.count>=2u&&m.high-m.low<.05*std::max(.01,m.high)&&
+                               dot(delta,delta)>64.*groups[g].radius*groups[g].radius&&groups[g].radius>0.){
                                 e.first=g|group_bit;++local_grouped;
                             }
                         }
                         std::sort(compact.begin(),compact.end(),[](auto a,auto b){return a.first<b.first;});
                         size_t used=0;
                         for(auto e:compact){
-                            if(used&&compact[used-1u].first==e.first)compact[used-1u].second+=e.second;
+                            if(used&&compact[used-1u].first==e.first){compact[used-1u].second+=e.second;compact[used-1u].energy+=e.energy;compact[used-1u].near+=e.near;}
                             else compact[used++]=e;
                         }
                         compact.resize(used);
                     }
                     double retained=0.;for(auto e:compact)retained+=e.second;
-                    double error=0.;
+                    double error=0.,radiance_error=0.;
                     uint32_t at=offsets[i];
                     if(compact.size()<=quota){
                         for(auto e:compact){t.col[at]=e.first;t.value[at++]=float(e.second);}
@@ -1167,7 +1180,9 @@ struct Transport {
                         // Systematically resample the remaining coefficient
                         // mass, preserving total incoming measure (no darkening).
                         std::sort(compact.begin(),compact.end(),[](auto a,auto b){
-                            return a.second==b.second?a.first<b.first:a.second>b.second;
+                            double x=(a.energy+.01*a.second)*(1.+2.*a.near/a.second),
+                                y=(b.energy+.01*b.second)*(1.+2.*b.near/b.second);
+                            return x==y?a.first<b.first:x>y;
                         });
                         uint32_t keep=quota/2u,slots=quota-keep;
                         double tail=retained;
@@ -1188,11 +1203,12 @@ struct Transport {
                         for(uint32_t k=keep;k<compact.size();++k){
                             double actual=0.;
                             if(j<at&&t.col[j]==compact[k].first)actual=t.value[j++];
-                            error+=std::abs(actual-compact[k].second);
+                            double delta=std::abs(actual-compact[k].second);
+                            error+=delta;radiance_error+=delta*compact[k].energy/compact[k].second;
                         }
                     }
                     lengths[i]=at-offsets[i];
-                    escape[i]=float(escaped);missing[i]=float(lost);compression[i]=float(error);
+                    escape[i]=float(escaped);missing[i]=float(lost);compression[i]=float(error);compression_radiance[i]=float(radiance_error);
                     // The split estimate is a sampled first-bounce solar
                     // diagnostic, not a claim of exact transport convergence.
                     double split=std::abs(half_sun[0]/std::max(1.,half_count[0])-half_sun[1]/std::max(1.,half_count[1]));
@@ -1208,7 +1224,7 @@ struct Transport {
         // overwrite an unconsumed row since every length <= its reservation.
         t.row.resize(size_t(n)+1u);
         uint32_t cursor=0;
-        double escaped_mass=0.,missing_mass=0.,compression_mass=0.;
+        double escaped_mass=0.,missing_mass=0.,compression_mass=0.,radiance_mass=0.;
         for(uint32_t i=0;i<n;++i){
             t.row[i]=cursor;
             double row_sum=0.;
@@ -1222,7 +1238,7 @@ struct Transport {
             t.stats.max_row_closure=std::max(t.stats.max_row_closure,closure);
             if(!std::isfinite(closure)||closure>1.e-5)throw std::runtime_error("GST receiver row mass closure failed");
             escaped_mass+=t.patches[i].area*escape[i];missing_mass+=t.patches[i].area*missing[i];
-            compression_mass+=t.patches[i].area*compression[i];
+            compression_mass+=t.patches[i].area*compression[i];radiance_mass+=t.patches[i].area*compression_radiance[i];
             if(t.quality[i]>.01f)++t.stats.unresolved_seeds;
         }
         t.row[n]=cursor;t.col.resize(cursor);t.value.resize(cursor);
@@ -1230,6 +1246,7 @@ struct Transport {
         t.stats.far_blocks=groups.size();t.stats.compressed_pairs=grouped_links.load();
         t.stats.mean_escape=escaped_mass/mass;t.stats.mean_missing=missing_mass/mass;
         t.stats.mean_compression_l1=compression_mass/mass;
+        t.stats.mean_compression_radiance=radiance_mass/mass;
         t.stats.integrated_seeds=n;t.stats.refinement_rays=rays.load()+t.stats.pilot_rays;
         t.stats.solar_quadrature_rays=solar_rays.load();
         t.stats.refinement_unmapped=unmapped.load();t.stats.compressed_rows=compressed.load();
