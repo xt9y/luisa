@@ -91,11 +91,11 @@ namespace init
         PreparedRenderer renderer{nullptr, nanite_destroy};
     };
     bool CHUNK_MODE = true;
-    bool FULL_WORLD_MODE = true;
+    bool FULL_WORLD_MODE = false;
     bool FULL_WORLD_STARTUP = false;
     bool WORLD_LOADED = false;
     float CHUNK_SIZE = 8.f;
-    uint32_t CHUNK_RADIUS = 128u;
+    uint32_t CHUNK_RADIUS = 12u;
     bool SHOW_CHUNK_BORDERS = false;
     std::optional<openusd::PlacementBounds> WORLD_BOUNDS;
     ChunkWindow ACTIVE_WINDOW{}, REQUEST_WINDOW{};
@@ -161,8 +161,8 @@ namespace init
 
     static uint32_t ring_limit(world_chunks::Cell center)
     {
-        const auto needed = world_radius(center);
-        return needed ? uint32_t(std::min<uint64_t>(CHUNK_RADIUS, std::max<uint64_t>(2u, *needed))) : CHUNK_RADIUS;
+        (void)center;
+        return CHUNK_RADIUS;
     }
 
     static bool world_fully_covered(ChunkWindow window)
@@ -173,11 +173,8 @@ namespace init
 
     static ChunkWindow next_chunk_window(world_chunks::Cell player)
     {
-        // Once every authored placement is covered, no camera movement can
-        // reveal an unloaded object. Keep the final renderer immutable.
-        if (world_fully_covered(ACTIVE_WINDOW))
-            return ACTIVE_WINDOW;
-        return world_chunks::next_window(ACTIVE_WINDOW, player, ring_limit(ACTIVE_WINDOW.cell));
+        if (world_fully_covered(ACTIVE_WINDOW)) return ACTIVE_WINDOW;
+        return world_chunks::next_bounded_window(ACTIVE_WINDOW, player, CHUNK_RADIUS);
     }
 
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {},
@@ -241,10 +238,8 @@ namespace init
                 }
                 checkpoint();
                 // Do not block first presentation on a full-scene bound query.
-                if (chunk_mode && previous && !full_world && !world_bounds) {
-                    try { world_bounds = reader->world_bounds(); }
-                    catch (...) { world_bounds = openusd::PlacementBounds{}; }
-                }
+                // A regional request must not compute full-world bounds.
+                // The bounded working set is independent of total scene size.
                 checkpoint();
                 const double cpu_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - begin).count();
@@ -259,8 +254,9 @@ namespace init
                 // The bootstrap renderer remains active on STREAM. The final
                 // world has its own initialization stream and is not published
                 // until all resource uploads have completed.
-                if (chunk_mode && (full_world || !previous) && async_gpu && !result.scene->empty() &&
-                    result.scene->added() != 0u) {
+                if (chunk_mode && async_gpu && !result.scene->empty() &&
+                    (!previous || result.scene->added() != 0u ||
+                     result.scene->retained() != previous->retained() + previous->added())) {
                     std::fprintf(stderr, "[world] %s CPU import %.1f ms; %zu placements; preparing GPU resources\n",
                         full_world ? "full" : "bootstrap", cpu_ms, result.scene->retained() + result.scene->added());
                     progress->report("Initializing GPU resources");
@@ -505,7 +501,7 @@ namespace renderer
             }
             if (!init::FULL_WORLD_MODE) {
                 int distance = int(init::CHUNK_RADIUS);
-                if (ImGui::SliderInt("Background expansion rings", &distance, 2, 128))
+                if (ImGui::SliderInt("Resident radius (chunks)", &distance, 2, 32))
                     init::CHUNK_RADIUS = uint32_t(distance);
             }
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
@@ -533,7 +529,7 @@ namespace init
     {
         init::NANITE = new Nanite();
         CHUNK_MODE = !benchmark;
-        FULL_WORLD_MODE = !benchmark;
+        FULL_WORLD_MODE = false;
         world_chunks::validate();
         if (const char *value = std::getenv("NANITE_CHUNK_SIZE"); value && *value) {
             char *end = nullptr;
@@ -838,7 +834,6 @@ static void service_world_region()
     if (!CHUNK_MODE || WORLD_LOADED) return;
     const auto pos = ::renderer::CAMERA->pos;
     const auto player = world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE);
-    const auto limit = ring_limit(ACTIVE_WINDOW.cell);
     const ChunkWindow target = FULL_WORLD_MODE ? ACTIVE_WINDOW : next_chunk_window(player);
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
@@ -853,7 +848,7 @@ static void service_world_region()
             WORLD_BOUNDS = prepared.world_bounds;
             // A useful in-flight ring remains useful after a small movement.
             // The old coverage is kept until the candidate can cover c0/c1.
-            if (prepared.full_world || world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
+            if (prepared.full_world || world_chunks::can_publish_bounded(ACTIVE_WINDOW, prepared.window, player)) {
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
@@ -934,8 +929,8 @@ static void service_world_region()
             request_region(ACTIVE_WINDOW, {pos.x, pos.y, pos.z}, true);
         return;
     }
-    // Recompute after publication. Every subsequent job expands coverage;
-    // a camera boundary alone cannot remove any existing placement.
+    // Recenter only after crossing the prefetch margin; all placements in
+    // the new region are imported before replacing the old snapshot.
     const ChunkWindow next_target = next_chunk_window(player);
     if (!REGION_JOB.valid() && next_target != ACTIVE_WINDOW &&
         (!FAILED_WINDOW || *FAILED_WINDOW != next_target))
@@ -1166,10 +1161,13 @@ int main(int, char **argv)
                "indexed_reference_triangles\n";
 #endif
 
-        // Do not wait for the first successful frame to start the full import.
-        if (init::CHUNK_MODE && init::FULL_WORLD_MODE && !init::WORLD_LOADED && !init::REGION_JOB.valid()) {
+        // Start the configured working set before the first gameplay frame.
+        if (init::CHUNK_MODE && !init::WORLD_LOADED && !init::REGION_JOB.valid()) {
             const auto p = renderer::CAMERA->pos;
-            init::request_region(init::ACTIVE_WINDOW, {p.x, p.y, p.z}, true);
+            const auto player = world_chunks::cell_at(p.x, p.z, init::CHUNK_SIZE);
+            const auto target = init::FULL_WORLD_MODE ? init::ACTIVE_WINDOW : init::next_chunk_window(player);
+            if (init::FULL_WORLD_MODE || target != init::ACTIVE_WINDOW)
+                init::request_region(target, {p.x, p.y, p.z}, init::FULL_WORLD_MODE);
         }
         uint frame = 0;
 
