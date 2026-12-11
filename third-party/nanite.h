@@ -140,6 +140,10 @@ typedef struct nanite_camera {
     float forward[3], right[3], up[3]; /* orthonormal world-space basis */
     float near_plane;
     float tan_half_fov_y;
+    /* Basic archive render volume: world-space center and positive XYZ radii.
+       Zero radii select the snapshot's legacy default. */
+    float render_center[3];
+    float render_axes[3];
 } nanite_camera;
 
 typedef struct nanite_scene_info {
@@ -13987,8 +13991,8 @@ struct RasterCameraConstants {
 
 struct BasicRasterCameraConstants {
     RasterCameraConstants camera;
-    int32_t cell_center_radius[4];
-    float cell_size[4];
+    float render_center[4];
+    float render_inv_axes[4];
 };
 static_assert(sizeof(BasicRasterCameraConstants)==112u);
 
@@ -14011,8 +14015,8 @@ layout(push_constant) uniform Camera {
     uint height;
     uvec2 padding;
 #if NANITE_BASIC_CELLS
-    ivec4 cell_center_radius;
-    vec4 cell_size;
+    vec4 render_center;
+    vec4 render_inv_axes;
 #endif
 } camera;
 layout(set = 0, binding = 0, std430) readonly buffer RasterClusters { uvec4 values[]; } raster_clusters;
@@ -14139,8 +14143,8 @@ layout(push_constant) uniform Camera {
     uint height;
     uvec2 padding;
 #if NANITE_BASIC_CELLS
-    ivec4 cell_center_radius;
-    vec4 cell_size;
+    vec4 render_center;
+    vec4 render_inv_axes;
 #endif
 } camera;
 layout(location = 0) flat in uint visibility_id;
@@ -14233,12 +14237,10 @@ void main() {
     }
 #endif
 #if NANITE_BASIC_CELLS
-    // Exact half-open XYZ cells, independent of view direction. Discard
-    // before depth writes so outside geometry cannot hide valid surfaces.
-    vec3 delta = floor(world / camera.cell_size.x) -
-                 vec3(camera.cell_center_radius.xyz);
-    float radius = float(camera.cell_center_radius.w);
-    if (dot(delta,delta) > radius*radius) discard;
+    // Clip the actual triangle/voxel surface in continuous world space.
+    // The streamed cell halo never becomes visible merely by being resident.
+    vec3 q = (world - camera.render_center.xyz) * camera.render_inv_axes.xyz;
+    if (dot(q,q) > 1.0) discard;
 #endif
     output_visibility = uvec2(visibility_id, floatBitsToUint(z));
 }
@@ -16466,6 +16468,16 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         auto fwd=f4(camera.forward[0],camera.forward[1],camera.forward[2]);
         auto right=f4(camera.right[0],camera.right[1],camera.right[2],camera.tan_half_fov_y*float(width)/float(height));
         auto up=f4(camera.up[0],camera.up[1],camera.up[2],camera.tan_half_fov_y);
+        const bool explicit_volume=camera.render_axes[0]>0.f&&camera.render_axes[1]>0.f&&camera.render_axes[2]>0.f;
+        const float default_radius=std::max(.5f,float(cell_center_radius[3]))*chunk_size;
+        const auto volume_center=explicit_volume?
+            f4(camera.render_center[0],camera.render_center[1],camera.render_center[2],0.f):
+            f4((float(cell_center_radius[0])+.5f)*chunk_size,
+               (float(cell_center_radius[1])+.5f)*chunk_size,
+               (float(cell_center_radius[2])+.5f)*chunk_size,0.f);
+        const auto volume_inv=explicit_volume?
+            f4(1.f/camera.render_axes[0],1.f/camera.render_axes[1],1.f/camera.render_axes[2],0.f):
+            f4(1.f/default_radius,1.f/default_radius,1.f/default_radius,0.f);
         auto prev_eye=f4(previous.position[0],previous.position[1],previous.position[2],previous.near_plane);
         auto prev_fwd=f4(previous.forward[0],previous.forward[1],previous.forward[2]);
         auto prev_right=f4(previous.right[0],previous.right[1],previous.right[2],previous.tan_half_fov_y*float(width)/float(height));
@@ -16473,8 +16485,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         auto draw=[&] {
             BasicRasterCameraConstants uniform{};
             auto &constants=uniform.camera;
-            std::copy(cell_center_radius.begin(),cell_center_radius.end(),uniform.cell_center_radius);
-            uniform.cell_size[0]=chunk_size;
+            uniform.render_center[0]=volume_center.x;
+            uniform.render_center[1]=volume_center.y;
+            uniform.render_center[2]=volume_center.z;
+            uniform.render_inv_axes[0]=volume_inv.x;
+            uniform.render_inv_axes[1]=volume_inv.y;
+            uniform.render_inv_axes[2]=volume_inv.z;
             std::copy_n(camera.position, 3u, constants.eye);
             constants.eye[3] = camera.near_plane;
             std::copy_n(camera.forward, 3u, constants.forward);
@@ -16520,9 +16536,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             if(!dag_draw_count)return;
             for(auto it=dag_levels_cpu.rbegin();it!=dag_levels_cpu.rend();++it) {
                 if(it->y)commands << select_dag_groups(it->x,it->y,eye,fwd,right,up,
-                    detail_selection?lod_pixels:0.f,request_epoch).dispatch(it->y*64u);
+                    detail_selection?lod_pixels:0.f,request_epoch,volume_center,volume_inv).dispatch(it->y*64u);
             }
-            commands << select_dag_draws(eye,fwd,right,up).dispatch(dag_draw_count*64u);
+            commands << select_dag_draws(eye,fwd,right,up,volume_center,volume_inv).dispatch(dag_draw_count*64u);
         };
         const bool measure=profile&&sample_count==119u;
         if(virtual_pages) {
@@ -16540,17 +16556,17 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             for(uint level=hierarchy_level_count;level-- >0u;) {
                 const uint next_first=level?hierarchy_levels[level-1u].x:0u;
                 commands << prepare_hierarchy(hierarchy_dispatch,level).dispatch(1u);
-                commands << cull_blocks(level,hierarchy_levels[level].x,next_first,eye,fwd,right,up)
+                commands << cull_blocks(level,hierarchy_levels[level].x,next_first,eye,fwd,right,up,volume_center,volume_inv)
                     .dispatch(hierarchy_dispatch,0u,1u);
             }
             commands << prepare_visible_blocks(visible_dispatch).dispatch(1u);
             commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
-                prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
+                prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
         }
         if(culling) {
             refine_dag();
             commands << prepare_raster_batches().dispatch(raster_batch_count);
-            if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up).dispatch(split_batch_count*64u);
+            if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
         }
         draw();
         if(measure)commands << snapshot_counts(false).dispatch(std::max(draw_count,raster_batch_count));
@@ -16558,10 +16574,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             if(history_valid) {
                 pyramid();
                 commands << reset_draws().dispatch(draw_count);
-                commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
+                commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
                 refine_dag();
                 commands << prepare_raster_batches().dispatch(raster_batch_count);
-                if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up).dispatch(split_batch_count*64u);
+                if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
                 draw();
                 if(measure)commands << snapshot_counts(true).dispatch(std::max(draw_count,raster_batch_count));
             }
