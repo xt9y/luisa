@@ -17899,7 +17899,8 @@ static auto setup(
                 for (size_t i = 0u; i < visible_chunks.size(); ++i) {
                     const auto &visible_chunk = visible_chunks[i];
                     const auto &chunk = scene.chunks[visible_chunk.id];
-                    if (visible_chunk.aggregate || visible_chunk.ring < 1.f ||
+                    if (visible_chunk.aggregate ||
+                        (!scene.archive_backing && visible_chunk.ring < 1.f) ||
                         chunk.aggregate_assembly == INVALID ||
                         (strict_lod &&
                          visible_chunk.aggregate_error_pixels > lod_pixels) ||
@@ -17929,6 +17930,11 @@ static auto setup(
                     fallback_candidates.end(), [&](size_t a, size_t b) {
                         const auto &left = visible_chunks[a];
                         const auto &right = visible_chunks[b];
+                        // Preserve near detail until distant alternatives have
+                        // been exhausted. Under pressure coarsen rather than clip.
+                        if (scene.archive_backing &&
+                            (left.ring < 1.f) != (right.ring < 1.f))
+                            return left.ring >= 1.f;
                         if (left.aggregate_error_pixels !=
                             right.aggregate_error_pixels)
                             return left.aggregate_error_pixels <
@@ -17942,7 +17948,7 @@ static auto setup(
                              left_chunk.aggregate_group_state_bound) +
                             (left_chunk.root_work_bound -
                              left_chunk.aggregate_root_work_bound) +
-                            left_chunk.assemblies_view().size() - 1u;
+                            (left_chunk.assemblies_view().empty() ? 0u : left_chunk.assemblies_view().size() - 1u);
                         const uint64_t right_saving =
                             (right_chunk.output_part_bound -
                              right_chunk.aggregate_output_part_bound) +
@@ -17950,13 +17956,20 @@ static auto setup(
                              right_chunk.aggregate_group_state_bound) +
                             (right_chunk.root_work_bound -
                              right_chunk.aggregate_root_work_bound) +
-                            right_chunk.assemblies_view().size() - 1u;
-                        return left_saving > right_saving;
+                            (right_chunk.assemblies_view().empty() ? 0u : right_chunk.assemblies_view().size() - 1u);
+                        if (left_saving != right_saving) return left_saving > right_saving;
+                        return left.id < right.id;
                     });
                 for (size_t index : fallback_candidates) {
                     if (!over_capacity()) break;
                     auto &visible_chunk = visible_chunks[index];
                     const auto &chunk = scene.chunks[visible_chunk.id];
+                    // Direct-mesh-only chunks gain one assembly candidate
+                    // when replaced by a proxy. Account for it without underflow.
+                    const uint64_t old_candidates = chunk.assemblies_view().size();
+                    if (old_candidates == 0u &&
+                        estimated_assembly_candidates >= assembly_candidate_limit)
+                        continue;
                     estimated_output_parts -=
                         chunk.output_part_bound -
                         chunk.aggregate_output_part_bound;
@@ -17966,8 +17979,8 @@ static auto setup(
                     estimated_root_work -=
                         chunk.root_work_bound -
                         chunk.aggregate_root_work_bound;
-                    estimated_assembly_candidates -=
-                        chunk.assemblies_view().size() - 1u;
+                    estimated_assembly_candidates =
+                        estimated_assembly_candidates - old_candidates + 1u;
                     visible_chunk.aggregate = true;
                     chunk_proxy_state[visible_chunk.id] = 1u;
                     ++capacity_fallback_chunks;
@@ -17981,7 +17994,15 @@ static auto setup(
             if (capacity_overflow_predicted)
                 throw CapacityExceeded(
                     "Visible scene work exceeds Nanite's bounded GPU capacity "
-                    "after aggregate selection");
+                    "after aggregate selection (parts " +
+                    std::to_string(estimated_output_parts) + "/" +
+                    std::to_string(output_part_limit) + ", group states " +
+                    std::to_string(estimated_group_states) + "/" +
+                    std::to_string(group_state_limit) + ", candidates " +
+                    std::to_string(estimated_assembly_candidates) + "/" +
+                    std::to_string(assembly_candidate_limit) + ", roots " +
+                    std::to_string(estimated_root_work) + "/" +
+                    std::to_string(shared_root_work_capacity) + ")");
             if (capacity_fallback_chunks != 0u &&
                 capacity_fallback_error_pixels_max > lod_pixels &&
                 !capacity_fallback_warned) {
@@ -19213,11 +19234,16 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
                 renderer->dispatch(*camera, renderer->config.lod_pixels, radius,
                                    renderer->config.world_chunk_radius);
                 break;
-            } catch (const CapacityExceeded &) {
+            } catch (const CapacityExceeded &error) {
                 if (!allow_fallback || (radius > 0.f && radius <= .5f))
                     throw;
-                radius = radius == 0.f
-                    ? 64.f : std::max(.5f, radius * .65f);
+                if (radius == requested_radius)
+                    std::fprintf(stderr, "[nanite] %s\n", error.what());
+                const float initial = renderer->config.world_chunk_size > 0.f &&
+                    renderer->config.world_chunk_radius > 0u ?
+                    (float(renderer->config.world_chunk_radius) + .5f) *
+                        renderer->config.world_chunk_size * 1.414214f : 128.f;
+                radius = radius == 0.f ? initial : std::max(.5f, radius * .8f);
             }
         }
         renderer->capacity_camera = *camera;
