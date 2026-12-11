@@ -194,6 +194,41 @@ namespace init
         return world_chunks::next_bounded_window(ACTIVE_WINDOW, player, CHUNK_RADIUS + 1u);
     }
 
+    static void cook_world_archive(const std::string &source, const std::string &destination,
+                                   float size, const std::function<void()> &checkpoint = {},
+                                   const std::shared_ptr<loading::Progress> &progress = {}) {
+        const auto begin = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[archive] cooking %s -> %s (one-time asset preparation)\n",
+            source.c_str(), destination.c_str());
+        std::call_once(USD_PLUGINS, [] {
+            model::register_usd_plugins(USD_EXECUTABLE.c_str());
+        });
+        if (checkpoint) checkpoint();
+        auto reader = std::make_shared<openusd::RegionalReader>(source.c_str());
+        model::Scene scene(reader, openusd::Region{}, nullptr, checkpoint, size);
+        scene.set_archive_cook();
+        openusd::ImportObserver observer;
+        observer.progress = [progress](const char *phase, uint64_t done, uint64_t total,
+                                       uint64_t detail, uint64_t detail_total) {
+            if (progress) progress->report(phase, done, total, detail, detail_total);
+        };
+        scene.set_loading_observer(std::move(observer),
+            [progress, checkpoint](const char *phase, uint64_t done, uint64_t total) {
+                if (checkpoint) checkpoint();
+                if (progress) progress->report(phase, done, total);
+            });
+        scene.prepare();
+        if (scene.empty()) throw std::runtime_error("Cannot build archive from an empty world");
+        scene.release_import_reader();
+        reader->release_stage();
+        if (checkpoint) checkpoint();
+        if (progress) progress->report("Writing compiled world archive");
+        world_archive::write(destination, *scene.get());
+        std::fprintf(stderr, "[archive] wrote %s in %.1f ms\n", destination.c_str(),
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin).count());
+    }
+
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {},
                                bool full_world = false)
     {
@@ -248,6 +283,13 @@ namespace init
                 };
                 std::shared_ptr<model::Scene> scene;
                 if (!archive_path.empty()) {
+                    if (!world_archive::current(archive_path, path, size)) {
+                        if (!std::filesystem::is_regular_file(path))
+                            throw std::runtime_error("Archive missing or incompatible and source USD is unavailable");
+                        progress->report("Preparing world archive (first run or changed source)");
+                        cook_world_archive(path, archive_path, size, checkpoint, progress);
+                    }
+                    checkpoint();
                     progress->report("Mapping compiled Nanite world");
                     auto archived = world_archive::read(archive_path);
                     const auto &data = *archived->data;
@@ -1112,6 +1154,7 @@ int main(int, char **argv)
         if (const char *scene = std::getenv("LUISA_SCENE_PATH");
             scene && scene[0] != '\0')
             init::MODEL_PATH = scene;
+        init::USD_EXECUTABLE = argv[0];
         // A cooked world is independent of the source USD at runtime.
         // Automatically use the sibling archive when it exists; an explicit
         // NANITE_WORLD_ARCHIVE path can point elsewhere.
@@ -1133,25 +1176,12 @@ int main(int, char **argv)
                     chunk_size < 1.f || chunk_size > 1024.f)
                     throw std::runtime_error("Invalid NANITE_CHUNK_SIZE");
             }
-            const auto begin = std::chrono::steady_clock::now();
-            model::register_usd_plugins(argv[0]);
-            auto reader = std::make_shared<openusd::RegionalReader>(init::MODEL_PATH);
-            model::Scene scene(reader, openusd::Region{}, nullptr, {}, chunk_size);
-            scene.prepare();
-            if (scene.empty()) throw std::runtime_error("Cannot build archive from an empty world");
-            scene.release_import_reader();
-            reader->release_stage();
-            world_archive::write(init::ARCHIVE_PATH, *scene.get());
-            std::fprintf(stderr, "[archive] wrote %s in %.1f ms\n", init::ARCHIVE_PATH.c_str(),
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - begin).count());
+            init::cook_world_archive(init::MODEL_PATH, init::ARCHIVE_PATH, chunk_size);
             return 0;
         }
-        init::ARCHIVE_MODE = !init::ARCHIVE_PATH.empty() &&
-            std::filesystem::is_regular_file(init::ARCHIVE_PATH);
-        if (const char *archive = std::getenv("NANITE_WORLD_ARCHIVE");
-            archive && *archive && std::strcmp(archive, "0") != 0 && !init::ARCHIVE_MODE)
-            throw std::runtime_error("Requested Nanite world archive does not exist");
+        // Normal c build run automatically cooks a missing or outdated archive
+        // on the startup worker. A valid archive never triggers source import.
+        init::ARCHIVE_MODE = !init::ARCHIVE_PATH.empty();
 
         uint32_t benchmark_frame_limit = 0u;
         if (const char *frames = std::getenv("NANITE_BENCHMARK_FRAMES");
