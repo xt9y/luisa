@@ -97,6 +97,8 @@ struct Stats {
     uint64_t detail_rays=0,detail_shadow_rays=0,detail_cells=0,detail_candidates=0;
     double detail_rms=0.;
     std::array<double,2> source_fit_rms{},field_fit_rms{},source_noise_rms{};
+    double source_holdout_raw_rms=0.,source_holdout_fit_rms=0.;
+    uint64_t source_holdout_nodes=0,source_fit_rejected_charts=0;
     std::array<uint64_t,2> source_fit_nodes{},field_fit_nodes{};
     uint32_t shadow_pages=0,shadow_candidates=0;
     uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0,solar_branches=0;
@@ -306,6 +308,7 @@ struct Transport {
     std::vector<uint32_t> integration_count;
     std::vector<float4> first_solar,first_emission;
     std::array<std::vector<float>,2> source_variance;
+    std::vector<float> chart_fit_gain;
     std::vector<float4> basis_meta;
     std::vector<uint32_t> solar_indices;
     std::vector<uint4> solar_beams;
@@ -595,7 +598,7 @@ struct Transport {
     // support only; never bridge missing nodes or a geometric crease.
     struct FitReport {double rms=0.,noise=0.;uint64_t nodes=0;};
     FitReport fit_field(std::vector<float4> &field,const std::vector<float> &variance,
-                        bool propagated) const {
+                        bool propagated,bool use_chart_gain=false) const {
         FitReport report{};
         const uint32_t n=uint32_t(patches.size());
         if(!cfg.statistical_fit||n==0)return report;
@@ -631,6 +634,8 @@ struct Transport {
                     double own_var=noise(i);
                     area_mass+=p.area;noise_mass+=p.area*own_var;
                     if(m.grid.w<=0.f)continue;
+                    double chart_gain=use_chart_gain&&!chart_fit_gain.empty()?chart_fit_gain[p.material]:1.;
+                    if(chart_gain<=0.)continue;
                     V center=p.position_sum*(1./p.area),normal=unit(p.normal_sum);
                     if(dot(normal,normal)<.5)continue;
                     uint32_t axis=uint32_t(m.orientation.w);
@@ -716,11 +721,12 @@ struct Transport {
                     // Strong unexplained spatial variation retains its data.
                     double signal=std::max(0.,residual-expected*.65);
                     double sigma=std::max(own_var,floor);
-                    double blend=.9*sigma/std::max(sigma+2.*signal,1.e-20);
+                    double blend=chart_gain*.9*sigma/std::max(sigma+2.*signal,1.e-20);
                     if(blend<.02)continue;
                     float4 value=field[i];
                     for(uint32_t c=0;c<3u;++c)value[c]=float(std::max(0.,double(value[c])+blend*(prediction[c]-value[c])));
-                    out[i]=value;change+=p.area*sq(value-field[i]);++affected;
+                    double delta=sq(value-field[i]);
+                    out[i]=value;change+=p.area*delta;if(delta>1.e-24)++affected;
                 }
             }
             std::lock_guard<std::mutex> lock(total_mutex);
@@ -1127,6 +1133,7 @@ struct Transport {
         std::vector<double>().swap(importance);
         t.first_solar.resize(n);t.first_emission.resize(n);t.integration_count.resize(n);
         for(auto &v:t.source_variance)v.resize(n);
+        std::vector<float4> train_solar(config.statistical_fit?n:0u,make_float4(0.f));
         t.col.resize(offsets.back());t.value.resize(offsets.back());
         std::vector<float> escape(n),missing(n),compression(n),compression_radiance(n);
         std::atomic<uint64_t> rays{0},unmapped{0},solar_rays{0};
@@ -1236,6 +1243,7 @@ struct Transport {
                     double escaped=0.,lost=0.,half_sun[2]{},half_count[2]{};
                     float4 first_solar=make_float4(0.f),first_emission=make_float4(0.f);
                     double square_s=0.,square_e=0.;
+                    float4 train=make_float4(0.f);
                     const auto &receiver=t.material(p.material);
                     // Common random numbers on the same chart side reduce
                     // artificial node-to-node variation on planar surfaces.
@@ -1253,11 +1261,16 @@ struct Transport {
                         // A progressive two-dimensional low-discrepancy
                         // sequence, shifted independently at each spatial
                         // sample. All prefixes cover the hemisphere.
-                        double u=fract(radical_inverse(angular)+radial_phase+sample*.7548776662466927);
-                        double phi=2.*pi*fract((angular+.5)*.6180339887498949+phase+sample*.5698402909980532);
+                        uint32_t half=j&1u;
+                        // Two disjoint spatial subsets and independently
+                        // shifted angular sequences for split validation.
+                        double u=fract(radical_inverse(angular)+radial_phase+sample*.7548776662466927+
+                            double(half)*double(hash(chart_seed,0xe15d739bu))/4294967296.);
+                        double phi=2.*pi*fract((angular+.5)*.6180339887498949+phase+sample*.5698402909980532+
+                            double(half)*double(hash(chart_seed,0x3c5177a1u))/4294967296.);
                         V d=unit(tangent*(std::sqrt(u)*std::cos(phi))+bitangent*(std::sqrt(u)*std::sin(phi))+normal*std::sqrt(1.-u));
                         auto hit=t.visibility.trace_cpu(origin,d,limit,eps*.1);
-                        ++local_rays;uint32_t half=(sample+angular)&1u;
+                        ++local_rays;
                         half_count[half]+=1.;
                         const double w=1./count;
                         if(!hit.hit){escaped+=w;continue;}
@@ -1279,6 +1292,7 @@ struct Transport {
                         auto sample_e=receiver.rho*source.emission;
                         first_solar+=sample_s*float(w);
                         first_emission+=sample_e*float(w);
+                        if(half==0u&&config.statistical_fit)train+=sample_s;
                         for(uint32_t c=0;c<3u;++c){
                             square_s+=double(sample_s[c])*sample_s[c];
                             square_e+=double(sample_e[c])*sample_e[c];
@@ -1296,6 +1310,7 @@ struct Transport {
                     }
                     t.first_solar[i]=first_solar;
                     t.first_emission[i]=first_emission;
+                    if(config.statistical_fit)train_solar[i]=train/float((count+1u)/2u);
                     double norm_s=0.,norm_e=0.;
                     for(uint32_t c=0;c<3u;++c){
                         norm_s+=double(first_solar[c])*first_solar[c];
@@ -1441,8 +1456,47 @@ struct Transport {
         }
         t.stats.patches=n;t.stats.coefficients=t.row.back();
         if(config.statistical_fit){
+            // Evaluate the source estimator against the other spatial and
+            // angular half before fitting all samples. This is a paired
+            // first-reflection check, not a path-traced error measurement.
+            auto predicted=train_solar;
+            std::vector<float> train_variance=t.source_variance[0];
+            for(auto &v:train_variance)v*=2.f;
+            t.fit_field(predicted,train_variance,false);
+            struct Risk{double raw=0.,fit=0.,area=0.;uint32_t count=0;};
+            std::vector<Risk> risk(t.materials.size());
+            double raw=0.,fit=0.,weight=0.;
+            for(uint32_t i=0;i<n;++i){
+                auto &p=t.patches[i];if(t.material(p.material).grid.w<=0.f)continue;
+                uint32_t total=t.integration_count[i],a=(total+1u)/2u,b=total-a;
+                if(!b)continue;
+                double before=0.,after=0.;
+                for(uint32_t c=0;c<3u;++c){
+                    double held=(double(t.first_solar[i][c])*total-double(train_solar[i][c])*a)/b;
+                    double d0=train_solar[i][c]-held,d1=predicted[i][c]-held;
+                    before+=d0*d0/3.;after+=d1*d1/3.;
+                }
+                auto &q=risk[p.material];q.raw+=p.area*before;q.fit+=p.area*after;q.area+=p.area;++q.count;
+                raw+=p.area*before;fit+=p.area*after;weight+=p.area;++t.stats.source_holdout_nodes;
+            }
+            t.stats.source_holdout_raw_rms=std::sqrt(raw/std::max(weight,1.e-30));
+            t.stats.source_holdout_fit_rms=std::sqrt(fit/std::max(weight,1.e-30));
+            // Reject statistically unhelpful source fits on sufficiently
+            // represented charts. A small margin avoids reacting to ties.
+            t.chart_fit_gain.assign(t.materials.size(),1.f);
+            for(uint32_t i=0;i<risk.size();++i){
+                const auto &q=risk[i];
+                if(q.count>=32u&&q.fit>q.raw*1.05+q.area*1.e-16){
+                    t.chart_fit_gain[i]=0.f;++t.stats.source_fit_rejected_charts;
+                }
+            }
+            std::vector<float4>().swap(predicted);std::vector<float4>().swap(train_solar);
+            std::vector<float>().swap(train_variance);
+            std::fprintf(stderr,"GST: first-bounce split holdout RMS raw %.6g / fit %.6g (%llu nodes, %llu rejected charts)\n",
+                t.stats.source_holdout_raw_rms,t.stats.source_holdout_fit_rms,
+                (unsigned long long)t.stats.source_holdout_nodes,(unsigned long long)t.stats.source_fit_rejected_charts);
             for(uint32_t mode=0;mode<2u;++mode){
-                auto fit=t.fit_field(mode?t.first_emission:t.first_solar,t.source_variance[mode],false);
+                auto fit=t.fit_field(mode?t.first_emission:t.first_solar,t.source_variance[mode],false,mode==0u);
                 t.stats.source_fit_rms[mode]=fit.rms;t.stats.source_noise_rms[mode]=fit.noise;t.stats.source_fit_nodes[mode]=fit.nodes;
                 std::fprintf(stderr,"GST: source %u estimated sample SE %.6g, affine-fit change RMS %.6g, %llu fitted nodes\n",
                     mode,fit.noise,fit.rms,(unsigned long long)fit.nodes);
