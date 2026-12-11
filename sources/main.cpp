@@ -650,6 +650,8 @@ namespace renderer
             if(init::BASIC_REGION_READY)
                 ImGui::Text("Active complete sphere: %.1f m",init::ACTIVE_WINDOW.radius*init::CHUNK_SIZE);
             ImGui::Text("State: %s",init::REGION_STATUS.c_str());
+            if(ImGui::SliderFloat("Projected error (px)",&init::NANITE->config.lod_pixels,.25f,4.f,"%.2f"))
+                if(init::NANITE->renderer)nanite_set_lod_pixels(init::NANITE->renderer,init::NANITE->config.lod_pixels);
             if(init::BASIC_REGION_READY&&init::ACTIVE_SOURCE) {
                 ImGui::Text("Resident occupied cells: %zu",init::ACTIVE_SOURCE->loaded_cells());
                 ImGui::Text("Original triangles: %zu",init::NANITE->info.source_triangles);
@@ -832,6 +834,7 @@ namespace init
             // an already complete local snapshot and uses no camera LOD.
             init::NANITE->config.world_chunk_size=0.f;
             init::NANITE->config.world_chunk_radius=0u;
+            init::NANITE->config.lod_pixels=.5f;
             init::NANITE->config.page_pool_mib=256u; // hard budget, allocate only actual bytes
         }
         if (const char *pool = std::getenv("NANITE_PAGE_POOL_MIB"); pool && *pool) {
@@ -1145,6 +1148,7 @@ static void service_basic_region()
                 PREVIEW_READY=false;
                 nanite_destroy(NANITE->renderer);
                 NANITE->renderer=next.release();
+                if(NANITE->renderer)nanite_set_lod_pixels(NANITE->renderer,NANITE->config.lod_pixels);
                 NANITE->info=info;
                 ACTIVE_SOURCE=std::move(prepared.scene);
                 ACTIVE_WINDOW=target;

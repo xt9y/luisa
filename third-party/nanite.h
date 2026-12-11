@@ -16105,15 +16105,23 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         require(info.x>0u&&info.x<=LANES,"Invalid source cluster size");
         records.push_back(u4((pages.offsets[c.x]+c.y)*WORDS_PER_CLUSTER,0u,info.x,id*LANES));
     }
-    std::vector<uint> instances,args,triangles,draw_base_cpu;
+    std::vector<uint> instances,source_cpu,args,triangles,draw_base_cpu,cut_count_cpu;
+    std::vector<float> cut_error_cpu;
     std::vector<uint2> instance_meta;
     std::vector<float4> block_bounds;
-    require(scene.basic_instance_bounds.size()==scene.colors.size(),"Missing instance bounds");
+    require(scene.basic_instance_bounds.size()==scene.colors.size()&&
+        scene.basic_instance_scales.size()==scene.colors.size(),"Missing instance bounds or scales");
     instances.reserve(scene.colors.size());
     triangles.reserve(scene.stored_triangles);
     uint64_t submitted_triangles=0u,padded_triangles=0u;
-    for(const auto &d:scene.basic_draws) {
-        require(d.cluster_count && !d.instances.empty(),"Empty basic draw");
+    for(uint draw=0u;draw<scene.basic_draws.size();++draw) {
+        const auto &d=scene.basic_draws[draw];
+        require(d.source_draw<=draw,"Invalid source cut");
+        const auto &source=scene.basic_draws[d.source_draw];
+        const bool original=d.source_draw==draw;
+        require(d.cluster_count && !source.instances.empty(),"Empty basic draw");
+        cut_count_cpu.push_back(d.cut_count);
+        cut_error_cpu.push_back(d.error);
         require(uint64_t(d.first_cluster)+d.cluster_count<=records.size(),"Invalid basic draw range");
         require((uint64_t(triangles.size())+d.triangles)*3u<=INVALID,"Basic draw vertex range exceeded");
         const uint first_vertex=narrow(triangles.size()*3u);
@@ -16123,11 +16131,14 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             for(uint t=0;t<records[i].z;++t)triangles.push_back(i*LANES+t);
         }
         args.push_back(narrow(triangles.size()*3u-first_vertex));
-        args.push_back(narrow(d.instances.size()));
+        args.push_back(original?narrow(source.instances.size()):0u);
         args.push_back(first_vertex);args.push_back(0u);
-        const uint draw=narrow(args.size()/4u-1u);
         draw_base_cpu.push_back(instance_offset);
-        auto ordered=d.instances;
+        if(!original) {
+            instances.resize(instances.size()+source.instances.size(),0u);
+            continue;
+        }
+        auto ordered=source.instances;
         auto key=[&](uint id) {
             const auto &b=scene.basic_instance_bounds[id];
             return std::array<double,3>{std::floor(double(b.x)/scene.spatial_chunk_size),
@@ -16150,6 +16161,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     hi[k]=std::max(hi[k],double(c[k])+b.w);
                 }
                 instances.push_back(id);
+                source_cpu.push_back(id);
                 instance_meta.push_back(u2(draw,block));
             }
             const double x=(lo[0]+hi[0])*.5,y=(lo[1]+hi[1])*.5,z=(lo[2]+hi[2])*.5;
@@ -16161,7 +16173,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         padded_triangles+=uint64_t(d.cluster_count)*LANES*d.instances.size();
     }
     const uint triangle_offset=narrow(instances.size());
-    auto source_instances=upload(gpu,upload_stream,instances);
+    const uint input_count=narrow(source_cpu.size());
+    auto source_instances=upload(gpu,upload_stream,source_cpu);
     instances.insert(instances.end(),triangles.begin(),triangles.end());
     const uint draw_count=narrow(args.size()/4u);
     auto raster_list=upload(gpu,upload_stream,records);
@@ -16195,7 +16208,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     const bool profile=env_enabled("NANITE_BASIC_PROFILE");
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
             history_valid=false,previous=nanite_camera{}]
-           (const nanite_camera &camera, float, float, uint32_t, float) mutable {
+           (const nanite_camera &camera, float lod_pixels, float, uint32_t, float) mutable {
         (void)visibility_resources;
         if(profile)stream << synchronize();
         const auto started=std::chrono::steady_clock::now();
@@ -16261,7 +16274,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             commands << reset_draws().dispatch(draw_count);
             commands << cull_blocks(eye,fwd,right,up).dispatch(block_count);
             commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
-                prev_eye,prev_fwd,prev_right,prev_up).dispatch(triangle_offset);
+                prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(input_count);
         }
         draw();
         if(measure)commands << snapshot_counts(false).dispatch(draw_count);
@@ -16269,7 +16282,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             if(history_valid) {
                 pyramid();
                 commands << reset_draws().dispatch(draw_count);
-                commands << recover(eye,fwd,right,up).dispatch(triangle_offset);
+                commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f).dispatch(input_count);
                 draw();
                 if(measure)commands << snapshot_counts(true).dispatch(draw_count);
             }
@@ -16292,7 +16305,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 }
                 std::fprintf(stderr,"[basic-profile] mean %.3f ms, max %.3f ms, submitted %llu / %llu resident triangles; %llu / %u instances\n",
                     sum_ms/sample_count,max_ms,(unsigned long long)drawn,(unsigned long long)submitted_triangles,
-                    (unsigned long long)visible_instances,triangle_offset);
+                    (unsigned long long)visible_instances,input_count);
                 sample_count=0u;sum_ms=max_ms=0.;
             }
         }
@@ -19976,7 +19989,7 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
         if (renderer->scene->basic_flat) {
-            renderer->dispatch(*camera, 0.f, 0.f, 0u, 1.f);
+            renderer->dispatch(*camera, renderer->config.lod_pixels, 0.f, 0u, 1.f);
             renderer->rendered = true;
             return 1;
         }

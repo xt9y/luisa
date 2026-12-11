@@ -6,8 +6,11 @@
     auto instance_bounds=upload(gpu,upload_stream,scene.basic_instance_bounds);
     auto coarse_bounds=upload(gpu,upload_stream,block_bounds);
     auto draw_base=upload(gpu,upload_stream,draw_base_cpu);
+    auto cut_counts=upload(gpu,upload_stream,cut_count_cpu);
+    auto cut_errors=upload(gpu,upload_stream,cut_error_cpu);
+    auto instance_scales=upload(gpu,upload_stream,scene.basic_instance_scales);
     auto coarse_visible=gpu.create_buffer<uint>(block_count);
-    auto deferred=gpu.create_buffer<uint>(triangle_offset);
+    auto deferred=gpu.create_buffer<uint>(input_count);
     std::vector<uint4> mip_cpu;
     uint mip_words=0u,mw=width,mh=height,scale=1u;
     for(;;) {
@@ -83,10 +86,23 @@
         UInt slot=draw_args->atomic(draw*4u+1u).fetch_add(1u);
         instance_ids->write(draw_base->read(draw)+slot,id);
     };
+    // Whole-prototype cuts are complete DAG cuts. The selected error is
+    // monotonic and transformed by a conservative affine scale bound.
+    auto select_cut=[&](UInt source,UInt id,Float4 b,Float4 eye,Float4 fwd,Float4 up,Float threshold) {
+        UInt result=source;
+        Float nearz=dot(b.xyz()-eye.xyz(),fwd.xyz())-b.w;
+        if_((threshold>0.f)&(nearz>eye.w),[&]{
+            Float factor=instance_scales->read(id)*float(height)*.5f/(nearz*up.w);
+            for(auto level:dynamic_range(1u,cut_counts->read(source))) {
+                if_(cut_errors->read(source+level)*factor<=threshold,[&]{result=source+level;});
+            }
+        });
+        return result;
+    };
     auto cull_first=gpu.compile<1>([&](Bool history,Float4 eye,Float4 fwd,Float4 right,Float4 up,
-        Float4 prev_eye,Float4 prev_fwd,Float4 prev_right,Float4 prev_up) {
+        Float4 prev_eye,Float4 prev_fwd,Float4 prev_right,Float4 prev_up,Float threshold) {
         UInt i=dispatch_id().x;
-        if_(i>=triangle_offset,[&]{return_();});
+        if_(i>=input_count,[&]{return_();});
         deferred->write(i,0u);
         UInt2 meta=instance_metadata->read(i);
         if_(coarse_visible->read(meta.y)==0u,[&]{return_();});
@@ -95,15 +111,17 @@
         if_(!in_frustum(b,eye,fwd,right,up),[&]{return_();});
         Bool hidden=false;
         if_(history,[&]{hidden=hidden_by_hzb(b,prev_eye,prev_fwd,prev_right,prev_up);});
-        if_(hidden,[&]{deferred->write(i,1u);}).else_([&]{emit_instance(meta.x,id);});
+        if_(hidden,[&]{deferred->write(i,1u);}).else_([&]{
+            emit_instance(select_cut(meta.x,id,b,eye,fwd,up,threshold),id);
+        });
     });
-    auto recover=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+    auto recover=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold) {
         UInt i=dispatch_id().x;
-        if_(i>=triangle_offset,[&]{return_();});
+        if_(i>=input_count,[&]{return_();});
         if_(deferred->read(i)==0u,[&]{return_();});
         UInt id=source_instances->read(i);
         if_(!hidden_by_hzb(instance_bounds->read(id),eye,fwd,right,up),[&]{
-            emit_instance(instance_metadata->read(i).x,id);
+            emit_instance(select_cut(instance_metadata->read(i).x,id,instance_bounds->read(id),eye,fwd,up,threshold),id);
         });
     });
     auto profile_counts=gpu.create_buffer<uint>(draw_count);
@@ -117,6 +135,8 @@
     std::vector<uint64_t> triangle_cost;
     for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
-        coarse_bounds,draw_base,coarse_visible,deferred,mip_info,hzb,profile_counts};
+        coarse_bounds,draw_base,coarse_visible,deferred,mip_info,hzb,profile_counts,
+        cut_counts,cut_errors,instance_scales};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
+    const bool detail_selection=culling&&!env_enabled("NANITE_BASIC_NO_LOD");
