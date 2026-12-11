@@ -13000,8 +13000,8 @@ struct Residency {
 
     std::vector<uint> offsets;
     std::vector<uint> priority;
-    std::vector<uint> view_priority, near_priority;
-    std::vector<uint> last_view_requests, last_near_requests;
+    std::vector<uint> view_priority, near_priority, world_priority;
+    std::vector<uint> last_view_requests, last_near_requests, last_world_requests;
     // Keep requests monotonic for one unchanged archive view. Camera
     // movement or a LOD/radius change invalidates the accumulated set.
     bool reset_view_priorities = true;
@@ -13055,6 +13055,7 @@ struct Residency {
         offsets(s.pages.size(), INVALID),
         priority(s.pages.size(), 0u),
         view_priority(s.pages.size(), 0u), near_priority(s.pages.size(), 0u),
+        world_priority(s.pages.size(), 0u),
         resident_positions(s.pages.size(), INVALID),
         upload_staging(),
         table_updates(),
@@ -13232,7 +13233,7 @@ struct Residency {
 
     void refresh_priority(uint page)
     {
-        uint next = std::max(view_priority[page], near_priority[page]);
+        uint next = std::max({view_priority[page], near_priority[page], world_priority[page]});
         if (next && scene.archive_backing && scene.pages[page].pinned)
             next |= 0x80000000u;
         const bool evictable = offsets[page] != INVALID && !pinned(page);
@@ -13247,6 +13248,23 @@ struct Residency {
             request_state[page] = 1u;
             pending_page_requests.push_back(page);
         }
+    }
+
+    void set_world_requests(std::vector<uint> requested) {
+        std::sort(requested.begin(), requested.end());
+        requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
+        if (requested == last_world_requests) return;
+        auto old = std::move(last_world_requests);
+        last_world_requests = std::move(requested);
+        for (uint page : old) world_priority[page] = 0u;
+        for (uint page : last_world_requests) world_priority[page] = 0x7f000000u;
+        for (uint page : old) refresh_priority(page);
+        for (uint page : last_world_requests) refresh_priority(page);
+    }
+    void request_world_mesh(uint mesh, std::vector<uint> &requested) const {
+        const auto &a = scene.assets[mesh];
+        for (const auto &level : a.root_group_levels)
+            for (uint group : level) requested.push_back(a.page_base + group);
     }
 
     void prefetch_near(double x, double y, double z, float size)
@@ -17816,7 +17834,7 @@ static auto setup(
             previous_residency_revision = pages.revision,
             request_epoch = 0u](
         const nanite_camera &camera, float lod_pixels, float streaming_radius,
-        uint world_chunk_radius) mutable {
+        uint world_chunk_radius, float world_lod_scale) mutable {
         (void)keep_alive;
 
         auto eye = f4(camera.position[0], camera.position[1], camera.position[2], camera.near_plane);
@@ -17900,7 +17918,7 @@ static auto setup(
             const double half = (double(world_chunk_radius) + .5) * world_chunk_size;
             const double center_x = limit_square ? (std::floor(double(camera.position[0])/world_chunk_size)+.5)*world_chunk_size : 0.;
             const double center_z = limit_square ? (std::floor(double(camera.position[2])/world_chunk_size)+.5)*world_chunk_size : 0.;
-            auto consider_chunk = [&](uint chunk_id) {
+            auto consider_chunk = [&](uint chunk_id, bool force_proxy = false) {
                 if (!scene.chunks[chunk_id].has_bounds)
                     return;
                 const auto &bounds = shared_chunk_bounds_cpu[chunk_id];
@@ -17932,7 +17950,7 @@ static auto setup(
                     // failed preflight must not alter the next frame's cut.
                     const float threshold = scene.archive_backing ? base_threshold :
                         (chunk_proxy_state[chunk_id] ? base_threshold : base_threshold * .9f);
-                    use_aggregate = ring >= 1.f && aggregate_error_pixels <= threshold;
+                    use_aggregate = force_proxy || (ring >= 1.f && aggregate_error_pixels <= threshold);
                     ++aggregate_proxy_candidates;
                     const uint error_bin = aggregate_error_pixels < 0.5f ? 0u :
                         aggregate_error_pixels < 1.f ? 1u :
@@ -17956,7 +17974,44 @@ static auto setup(
                 streaming_radius > 0.f && shared_spatial_chunk_size > 0.f &&
                 !shared_spatial_chunk_index.empty() &&
                 std::isfinite(query_radius) && query_radius < 1.e12;
-            if (use_spatial_index) {
+            if (!scene.world_roots.empty()) {
+                std::vector<uint> wanted_roots;
+                auto traverse_world = [&](auto &self, uint id) -> void {
+                    const auto &node = scene.chunks[id];
+                    const auto &bounds = shared_chunk_bounds_cpu[id];
+                    if (!node.has_bounds || !sphere_in_frustum_cpu(camera_frustum, bounds)) return;
+                    if (limit_square && (node.hi.x < center_x-half || node.lo.x > center_x+half ||
+                        node.hi.z < center_z-half || node.lo.z > center_z+half)) return;
+                    if (node.world_children.empty()) {
+                        consider_chunk(id);
+                        return;
+                    }
+                    // Select a complete parent or its descendants, never both.
+                    // Root pages are requested before publication of the cut.
+                    const float x = camera.position[0], y = camera.position[1], z = camera.position[2];
+                    const float dx = std::max({node.lo.x-x, x-node.hi.x, 0.f});
+                    const float dy = std::max({node.lo.y-y, y-node.hi.y, 0.f});
+                    const float dz = std::max({node.lo.z-z, z-node.hi.z, 0.f});
+                    const float distance = std::sqrt(dx*dx+dy*dy+dz*dz);
+                    const bool eligible = node.aggregate_assembly != INVALID &&
+                        distance >= std::max(8.f, scene.spatial_chunk_size * .5f) &&
+                        projected_error_cpu(bounds, node.aggregate_error, camera, height) <=
+                            lod_pixels * world_lod_scale * std::clamp(distance / 64.f, 1.f, 16.f);
+                    if (eligible) {
+                        const auto &a = scene.assemblies[node.aggregate_assembly];
+                        for (const auto &part : a.proxy_parts)
+                            pages.request_world_mesh(part.mesh, wanted_roots);
+                        // Stream the selected parent's roots immediately.
+                        // At very high pressure the coarser cut is necessary
+                        // even if its pages are not yet resident.
+                        consider_chunk(id, true);
+                        return;
+                    }
+                    for (uint child : node.world_children) self(self, child);
+                };
+                for (uint root : scene.world_roots) traverse_world(traverse_world, root);
+                pages.set_world_requests(std::move(wanted_roots));
+            } else if (use_spatial_index) {
                 const double size = shared_spatial_chunk_size;
                 const double limit = std::ldexp(1.0, 63);
                 auto to_cell = [&](double coordinate) {
@@ -18672,13 +18727,14 @@ struct nanite_renderer {
     uint32_t indexed_reference_draws{};
     uint64_t indexed_reference_triangles{};
 #endif
-    std::function<void(const nanite_camera &, float, float, uint32_t)> dispatch;
+    std::function<void(const nanite_camera &, float, float, uint32_t, float)> dispatch;
     bool rendered = false;
     float effective_streaming_radius{};
     uint32_t radius_recovery_frames{};
     bool capacity_view_valid = false;
     nanite_camera capacity_camera{};
     float capacity_lod{};
+    float capacity_world_lod_scale = 1.f;
     uint32_t capacity_chunk_radius{};
     bool capacity_radius_fallback = true;
     bool near_cell_valid = false;
@@ -19424,14 +19480,20 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             renderer->config.lod_pixels != renderer->capacity_lod ||
             renderer->config.world_chunk_radius != renderer->capacity_chunk_radius;
         float radius = allow_fallback && !changed ? previous_radius : requested_radius;
+        float world_lod_scale = allow_fallback && !changed ?
+            renderer->capacity_world_lod_scale : 1.f;
         for (;;) {
             try {
                 renderer->dispatch(*camera, renderer->config.lod_pixels, radius,
-                                   renderer->config.world_chunk_radius);
+                                   renderer->config.world_chunk_radius, world_lod_scale);
                 break;
             } catch (const CapacityExceeded &error) {
                 if (!allow_fallback || (radius > 0.f && radius <= .5f))
                     throw;
+                if (!renderer->scene->world_roots.empty() && world_lod_scale < 256.f) {
+                    world_lod_scale *= 4.f;
+                    continue;
+                }
                 if (radius == requested_radius)
                     std::fprintf(stderr, "[nanite] %s\n", error.what());
                 const float initial = renderer->config.world_chunk_size > 0.f &&
@@ -19443,6 +19505,9 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         }
         if (changed || radius != previous_radius)
             renderer->pages.reset_view_priorities = true;
+        if (world_lod_scale != renderer->capacity_world_lod_scale && world_lod_scale > 1.f)
+            std::fprintf(stderr, "[world] HLOD capacity scale %.1f (radius %.2f)\n", world_lod_scale, radius);
+        renderer->capacity_world_lod_scale = world_lod_scale;
         renderer->capacity_camera = *camera;
         renderer->capacity_lod = renderer->config.lod_pixels;
         renderer->capacity_chunk_radius = renderer->config.world_chunk_radius;
