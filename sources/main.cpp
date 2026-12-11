@@ -295,8 +295,17 @@ namespace renderer
             if(end!=v&&*end=='\0'&&count>=6000000ull&&count<=512000000ull)
                 transport_config.refinement_ray_budget=uint32_t(count);
         }
-        if(const char *v=std::getenv("GST_FIRST_BOUNCE_ONLY");v&&v[0]=='1')
+        auto enabled=[](const char *name,bool fallback){
+            if(const char *v=std::getenv(name))return v[0]!='0';
+            return fallback;
+        };
+        transport_config.physical_correction=enabled("GST_PHYSICAL_CORRECTION",true);
+        transport_config.gradient_reconstruction=enabled("GST_GRADIENTS",true);
+        transport_config.local_details=enabled("GST_LOCAL_DETAILS",true);
+        if(const char *v=std::getenv("GST_FIRST_BOUNCE_ONLY");v&&v[0]=='1'){
             transport_config.max_iterations=0u;
+            transport_config.physical_correction=false;transport_config.local_details=false;
+        }
         const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit, build_visibility,transport_config);
         GI = std::make_unique<gst::Gpu>(init::GPU, init::STREAM, transport);
         std::fprintf(stderr, "GST: %.2f MiB device payload (chart P1 diffuse transport)\n",
@@ -666,6 +675,7 @@ namespace renderer
         GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
         int max_bounces=16,spp_step=1,display_mode=2,error_component=2,error_kind=9,reference_resolution=0;
+        bool bounce_mode_initialized=false;
         float gain=1.f,cached_lod=-1.f,cached_gain=-1.f;
         bool inspect_pixels=false;
         std::vector<luisa::float4> pixel_snapshot;
@@ -1018,8 +1028,10 @@ namespace renderer
             if(!diff_ready||!diff_spp||cached_error_kind==4)return;
             if(snapshot_spp!=diff_spp)measure();
             if(pixel_snapshot.size()!=size_t(extent.x)*extent.y*4u)return;
-            std::ofstream out("gst-comparison.csv");
-            if(!out){std::fprintf(stderr,"GST: could not open gst-comparison.csv\n");return;}
+            const char *filename=std::getenv("GST_COMPARISON_CSV");
+            if(!filename||!*filename)filename="gst-comparison.csv";
+            std::ofstream out(filename);
+            if(!out){std::fprintf(stderr,"GST: could not open %s\n",filename);return;}
             out<<"x,y,spp,bounces,matched,exact_direct,final_gather,channel,gst_direct,gst_indirect,pt_direct,pt_indirect,delta_direct,delta_indirect,delta_combined\n";
             out<<std::setprecision(std::numeric_limits<double>::max_digits10);
             for(uint32_t y=0;y<extent.y;++y)for(uint32_t x=0;x<extent.x;++x){
@@ -1030,7 +1042,7 @@ namespace renderer
                        <<a<<','<<b<<','<<d<<','<<e<<','<<a-d<<','<<b-e<<','<<(a+b)-(d+e)<<'\n';
                 }
             }
-            if(out)std::fprintf(stderr,"GST: exported linear HDR comparison to gst-comparison.csv\n");
+            if(out)std::fprintf(stderr,"GST: exported linear HDR comparison to %s\n",filename);
         }
 
         void show(uint64_t texture){
@@ -1060,6 +1072,10 @@ namespace renderer
         }
 
         void windows(const nanite_camera &view){
+            if(!bounce_mode_initialized){
+                if(const char *v=std::getenv("GST_FIRST_BOUNCE_ONLY");v&&v[0]=='1')max_bounces=2;
+                bounce_mode_initialized=true;
+            }
             if(!ImGui::GetIO().WantTextInput &&
                 (ImGui::IsKeyPressed(ImGuiKey_Enter,false)||ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false))){
                 if(GI->exact_visibility())running=!running;
@@ -1244,7 +1260,7 @@ namespace renderer
             ImGui::Text("%.1f FPS",ImGui::GetIO().Framerate);
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
-            ImGui::TextUnformatted("GST: receiver-space quadrature / two-sided static transport");
+            ImGui::TextUnformatted("GST: adaptive residual-corrected diffuse transport");
             ImGui::Text("Frame shading: %s",exact_frame?"original primary + exact solar (slow)":"Nanite / P1-P0 / exact solar fallback");
             ImGui::Text("Solar beams: %llu complete / %llu overflow",
                 (unsigned long long)GI->stats.solar_complete_tiles,(unsigned long long)GI->stats.solar_overflow_tiles);
@@ -1261,9 +1277,21 @@ namespace renderer
                 (unsigned long long)GI->stats.refinement_rays,(unsigned long long)GI->stats.refinement_unmapped,
                 (unsigned long long)GI->stats.scaled_rows);
             ImGui::Text("Area-weighted escape %.4f | missing %.6f",GI->stats.mean_escape,GI->stats.mean_missing);
-            ImGui::Text("Compressed rows %llu | mean coefficient L1 %.4f",(unsigned long long)GI->stats.compressed_rows,GI->stats.mean_compression_l1);
-            ImGui::Text("Solar iterations: %u; residual %.3g",GI->stats.iterations[0],GI->stats.residual[0]);
-            ImGui::Text("Emission iterations: %u; residual %.3g",GI->stats.iterations[1],GI->stats.residual[1]);
+            ImGui::Text("Compressed rows %llu | tail coefficient L1 %.4f",(unsigned long long)GI->stats.compressed_rows,GI->stats.mean_compression_l1);
+            ImGui::Text("Far groups %llu | grouped links %llu | source-weighted tail error %.5g",
+                (unsigned long long)GI->stats.far_blocks,(unsigned long long)GI->stats.compressed_pairs,GI->stats.mean_compression_radiance);
+            ImGui::Text("Pilot %llu | correction %llu | detail %llu hemisphere rays",
+                (unsigned long long)GI->stats.pilot_rays,(unsigned long long)GI->stats.correction_rays,(unsigned long long)GI->stats.detail_rays);
+            ImGui::Text("Total construction hemisphere rays %llu | solar shadow rays %llu",
+                (unsigned long long)(GI->stats.refinement_rays+GI->stats.correction_rays+GI->stats.detail_rays),
+                (unsigned long long)(GI->stats.solar_quadrature_rays+GI->stats.correction_solar_rays+GI->stats.detail_shadow_rays));
+            ImGui::Text("Corrected nodes %llu | measured defect RMS %.5g | estimated SE %.5g",
+                (unsigned long long)GI->stats.correction_nodes,GI->stats.physical_residual_rms,GI->stats.physical_residual_se);
+            ImGui::Text("Applied defect RMS %.5g | gradients %s",GI->stats.correction_rms,GI->stats.gradients_active?"on":"off");
+            ImGui::Text("Local detail cells %llu / %llu candidates | coefficient RMS %.5g",
+                (unsigned long long)GI->stats.detail_cells,(unsigned long long)GI->stats.detail_candidates,GI->stats.detail_rms);
+            ImGui::Text("Base solar iterations: %u; algebraic residual %.3g",GI->stats.iterations[0],GI->stats.residual[0]);
+            ImGui::Text("Base emission iterations: %u; algebraic residual %.3g",GI->stats.iterations[1],GI->stats.residual[1]);
             ImGui::Text("Model visibility: %s",GI->exact_visibility()?"original triangles":"UNAVAILABLE (budget)");
             ImGui::Text("Visibility geometry: %llu tris / %.2f MiB",
                 (unsigned long long)GI->stats.visibility_triangles,double(GI->stats.visibility_bytes)/1048576.);
