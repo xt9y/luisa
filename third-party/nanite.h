@@ -11687,6 +11687,7 @@ int nanite_meshopt_decodeVertexBuffer(void* destination, size_t vertex_count, si
 #include <future>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -14293,21 +14294,26 @@ struct VoxelSurface {
     std::vector<uint> indices;
     float error{};
 };
-static VoxelSurface build_voxel_surface(const std::vector<float> &positions,
-                                        const std::vector<uint> &indices) {
-    constexpr int fine = 16;
+struct VoxelGrid {
+    int resolution{};
+    std::array<double,3> lo{};
+    double cell{};
+    std::vector<uint8_t> cells;
+};
+static bool rasterize_voxel_grid(const std::vector<float> &positions,
+                                 const std::vector<uint> &indices,
+                                 int fine, VoxelGrid &grid) {
     constexpr size_t max_tests = 1000000u;
-    const size_t triangles = indices.size()/3u;
-    if (triangles < 128u || positions.empty()) return {};
-    const size_t target = std::min<size_t>(2048u, triangles/2u);
+    if (indices.empty() || positions.empty() || fine<4 || fine>16) return false;
     using V = std::array<double,3>;
-    V lo{DBL_MAX,DBL_MAX,DBL_MAX}, hi{-DBL_MAX,-DBL_MAX,-DBL_MAX};
+    const double limit=std::numeric_limits<double>::max();
+    V lo{limit,limit,limit}, hi{-limit,-limit,-limit};
     for (uint id : indices) for (int a=0;a<3;++a) {
         const double v = positions[size_t(id)*3u+a];
         lo[a]=std::min(lo[a],v); hi[a]=std::max(hi[a],v);
     }
-    const double cell = std::max({hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2]})/(fine-2);
-    if (!(cell>1.e-10) || !std::isfinite(cell)) return {};
+    const double cell = std::max({hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2]})/(fine-1);
+    if (!(cell>1.e-10) || !std::isfinite(cell)) return false;
     for (double &v : lo) v-=cell*.5;
     auto idx=[](int n,int x,int y,int z){return size_t((z*n+y)*n+x);};
     auto dot=[](V a,V b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];};
@@ -14341,7 +14347,7 @@ static VoxelSurface build_voxel_surface(const std::vector<float> &positions,
             intervals[used++]={a,std::min({x,y,z}),std::max({x,y,z}),norm*(.5+1.e-8)};
         }
         for(int z=mn[2];z<=mx[2];++z) for(int y=mn[1];y<=mx[1];++y) for(int x=mn[0];x<=mx[0];++x) {
-            if(++tests>max_tests) return {};
+            if(++tests>max_tests) return false;
             auto &occupied=voxels[idx(fine,x,y,z)];
             if(occupied) continue;
             const V c{double(x)+.5,double(y)+.5,double(z)+.5};
@@ -14354,6 +14360,15 @@ static VoxelSurface build_voxel_surface(const std::vector<float> &positions,
             if(hit) occupied=1u;
         }
     }
+    grid={fine,lo,cell,std::move(voxels)};
+    return true;
+}
+static VoxelSurface mesh_voxel_grid(VoxelGrid grid,size_t target) {
+    const int fine=grid.resolution;
+    const auto &lo=grid.lo;
+    const double cell=grid.cell;
+    auto &voxels=grid.cells;
+    auto idx=[](int n,int x,int y,int z){return size_t((z*n+y)*n+x);};
     // Try fine-to-coarse occupancy levels. Never remove an occupied child
     // during reduction. Choose the finest level that earns its memory cost.
     for(int n=fine;n>=4;n/=2) {
@@ -14432,6 +14447,15 @@ static VoxelSurface build_voxel_surface(const std::vector<float> &positions,
         voxels.swap(coarse);
     }
     return {};
+}
+
+static VoxelSurface build_voxel_surface(const std::vector<float> &positions,
+                                        const std::vector<uint> &indices) {
+    const size_t triangles=indices.size()/3u;
+    if (triangles<128u) return {};
+    VoxelGrid grid;
+    if (!rasterize_voxel_grid(positions,indices,16,grid)) return {};
+    return mesh_voxel_grid(std::move(grid),std::min<size_t>(2048u,triangles/2u));
 }
 
 static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *input = nullptr) {
@@ -14748,15 +14772,149 @@ struct ChunkProxyBuild {
 #endif
 };
 
-static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBuild &result) {
+// Coarse occupancy for each shared asset is built at most once per scene
+// preparation, even when thousands of foliage placements reference it.
+class VoxelPrototypeCache {
+    const Scene &scene;
+    std::mutex mutex;
+    std::map<uint,VoxelGrid> grids;
+public:
+    explicit VoxelPrototypeCache(const Scene &s):scene(s){}
+    const VoxelGrid *get(uint id) {
+        std::lock_guard lock(mutex);
+        auto it=grids.find(id);
+        if(it!=grids.end()) return it->second.resolution ? &it->second : nullptr;
+        if(grids.size()>=4096u) return nullptr;
+        VoxelGrid grid;
+        const auto &a=scene.assets[id];
+        if(a.root_indices.size()/3u<=65536u)
+            rasterize_voxel_grid(a.root_positions,a.root_indices,4,grid);
+        auto &stored=grids.emplace(id,std::move(grid)).first->second;
+        return stored.resolution ? &stored : nullptr;
+    }
+};
+
+// Dense spatial foliage: transform occupied prototype cells, not triangles.
+// Union them directly into one bounded world-space occupancy grid. The
+// geometry error includes the source root, transformed source voxel and
+// destination voxel errors, so close views still choose the original meshes.
+static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
+                                      ChunkProxyBuild &result,VoxelPrototypeCache &cache) {
+    if(env_enabled("NANITE_DISABLE_VOXEL_LOD"))return false;
+    const auto &chunk=scene.chunks[chunk_id];
+    constexpr int n=16;
+    constexpr size_t max_work=2000000u;
+    if(chunk.instances.size()+chunk.assemblies.size()>32768u)return false;
+    const double extent=std::max({double(chunk.hi.x)-chunk.lo.x,
+        double(chunk.hi.y)-chunk.lo.y,double(chunk.hi.z)-chunk.lo.z});
+    const double cell=extent/(n-2);
+    if(!(cell>1.e-10)||!std::isfinite(cell))return false;
+    VoxelGrid grid{n,{double(chunk.lo.x)-cell*.5,double(chunk.lo.y)-cell*.5,
+                     double(chunk.lo.z)-cell*.5},cell,std::vector<uint8_t>(n*n*n,0u)};
+    size_t work=0u;
+    float source_error=0.f;
+    double color[4]{}, weight=0.;
+    std::map<uint,double> material_weights;
+    auto stamp=[&](uint mesh,const std::array<float,12> &transform) {
+        const auto *source=cache.get(mesh);
+        if(!source)return false;
+        const auto &asset=scene.assets[mesh];
+        const int sn=source->resolution;
+        const float h=float(source->cell*.5);
+        float matrix[16];row_transform_to_column_major(transform,matrix);
+        const float asset_error=asset.root_error*transform_scale(matrix);
+        double part_weight=0.;
+        for(int z=0;z<sn;++z)for(int y=0;y<sn;++y)for(int x=0;x<sn;++x) {
+            if(!source->cells[size_t((z*sn+y)*sn+x)])continue;
+            if(++work>max_work)return false;
+            const auto center=luisa::make_float3(
+                float(source->lo[0]+(x+.5)*source->cell),
+                float(source->lo[1]+(y+.5)*source->cell),
+                float(source->lo[2]+(z+.5)*source->cell));
+            float3 wc,we;
+            transform_box(center,luisa::make_float3(h),transform,wc,we);
+            const float diagonal=2.f*std::sqrt(we.x*we.x+we.y*we.y+we.z*we.z);
+            source_error=std::max(source_error,asset_error+diagonal);
+            const double lower[3]={double(wc.x)-we.x,double(wc.y)-we.y,double(wc.z)-we.z};
+            const double upper[3]={double(wc.x)+we.x,double(wc.y)+we.y,double(wc.z)+we.z};
+            int mn[3],mx[3];
+            bool outside=false;
+            for(int a=0;a<3;++a) {
+                if(!std::isfinite(lower[a])||!std::isfinite(upper[a]))return false;
+                const double l=(lower[a]-grid.lo[a])/cell;
+                const double u=(upper[a]-grid.lo[a])/cell;
+                if(u<0.||l>n){outside=true;break;}
+                mn[a]=int(std::clamp(std::floor(l-1.e-7),0.,double(n-1)));
+                mx[a]=int(std::clamp(std::floor(u+1.e-7),0.,double(n-1)));
+            }
+            if(outside)continue;
+            for(int wz=mn[2];wz<=mx[2];++wz)for(int wy=mn[1];wy<=mx[1];++wy)for(int wx=mn[0];wx<=mx[0];++wx) {
+                if(++work>max_work)return false;
+                grid.cells[size_t((wz*n+wy)*n+wx)]=1u;
+                part_weight+=1.;
+            }
+        }
+        color[0]+=asset.color.x*part_weight;color[1]+=asset.color.y*part_weight;
+        color[2]+=asset.color.z*part_weight;color[3]+=asset.color.w*part_weight;
+        weight+=part_weight;
+        material_weights[asset.material]+=part_weight;
+        return true;
+    };
+    for(const auto &instance:chunk.instances)
+        if(!stamp(instance.mesh,instance.transform))return false;
+    for(const auto &instance:chunk.assemblies)
+        for(const auto &part:scene.assemblies[instance.assembly].parts) {
+            std::array<float,12> transform;
+            compose_transform(instance.transform,part.transform,transform);
+            if(!stamp(part.mesh,transform))return false;
+        }
+    if(weight<=0.||!std::isfinite(source_error))return false;
+    auto surface=mesh_voxel_grid(std::move(grid),1024u);
+    if(surface.indices.empty())return false;
+    const auto material=std::max_element(material_weights.begin(),material_weights.end(),
+        [](const auto &a,const auto &b){return a.second<b.second;})->first;
+    nanite_mesh mesh{};
+    mesh.positions=surface.positions.data();mesh.vertex_count=surface.positions.size()/3u;
+    mesh.indices=surface.indices.data();mesh.index_count=surface.indices.size();
+    mesh.material_id=material;
+    for(int i=0;i<4;++i)mesh.base_color[i]=float(color[i]/weight);
+    Asset asset=cluster(mesh,result.output,false);
+    asset.voxel_proxy=true;
+    const auto root_work=asset_root_work_count(asset);
+    if(root_work>=chunk.root_work_bound || asset.groups.size()>=chunk.group_state_bound) {
+        result.output=Scene{};return false;
+    }
+    auto &aggregate=result.aggregate;
+    aggregate.bounds_center=(chunk.lo+chunk.hi)*.5f;
+    aggregate.bounds_extent=(chunk.hi-chunk.lo)*.5f;
+    aggregate.root_work_count=chunk.root_work_bound;
+    aggregate.proxy_root_work_count=root_work;
+    aggregate.proxy_group_state_count=narrow(asset.groups.size());
+    aggregate.proxy_source_error=source_error+surface.error+asset.root_error;
+    AssemblyPart part{};
+    part.mesh=0u;part.cone_valid=1u;
+    part.transform={1,0,0,0,0,1,0,0,0,0,1,0};
+    part.bounds_center=asset.bounds_center;part.bounds_extent=asset.bounds_extent;
+    aggregate.proxy_parts.push_back(part);
+#if NANITE_DEBUG_TIMING
+    result.proxy_root_triangles=asset.root_indices.size()/3u;
+    result.proxy_groups=asset.groups.size();
+#endif
+    result.output.assets.push_back(std::move(asset));
+    result.output.shared_mesh_usage.push_back(1u);
+    return true;
+}
+
+static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBuild &result, VoxelPrototypeCache &cache) {
     constexpr size_t minimum_placements = 64u;
     const auto &chunk = scene.chunks[chunk_id];
     const size_t placement_count = chunk.instances.size() + chunk.assemblies.size();
     if (chunk.aggregate_assembly != INVALID ||
         placement_count < minimum_placements || !chunk.has_bounds) return;
 
-    // Never expand a dense forest into unbounded world-space triangle soup.
-    // Expensive chunks retain the shared prototype LOD path instead.
+    // Dense foliage uses the occupancy union above rather than expanded
+    // triangle soup. If bounded voxel work fails, keep source instancing.
+    auto dense_fallback = [&] { (void)prepare_dense_voxel_proxy(scene, chunk_id, result, cache); };
     constexpr size_t max_input_triangles = 8192u;
     constexpr size_t max_input_parts = 2048u;
     size_t input_triangles = 0u;
@@ -14767,9 +14925,9 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
         return true;
     };
     size_t part_count = chunk.instances.size();
-    if (part_count > max_input_parts) return;
+    if (part_count > max_input_parts) { dense_fallback(); return; }
     for (const auto &instance : chunk.instances)
-        if (!account(instance.mesh)) return;
+        if (!account(instance.mesh)) { dense_fallback(); return; }
     float represented_assembly_error = 0.f;
     for (const auto &instance : chunk.assemblies) {
         const auto &assembly = scene.assemblies[instance.assembly];
@@ -14778,8 +14936,8 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
         require(parts.size() <= std::numeric_limits<size_t>::max() - part_count,
                 "Spatial aggregate source part count overflow");
         part_count += parts.size();
-        if (part_count > max_input_parts) return;
-        for (const auto &part : parts) if (!account(part.mesh)) return;
+        if (part_count > max_input_parts) { dense_fallback(); return; }
+        for (const auto &part : parts) if (!account(part.mesh)) { dense_fallback(); return; }
         if (!assembly.proxy_parts.empty()) {
             float matrix[16];
             row_transform_to_column_major(instance.transform, matrix);
@@ -14819,8 +14977,9 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
     if (aggregate.proxy_root_work_count >= aggregate.root_work_count ||
         result.output.stored_triangles > input_triangles ||
         aggregate.proxy_parts.size() >= aggregate.parts.size()) {
-        aggregate.proxy_parts.clear();
-        result.output = Scene{};
+        result = ChunkProxyBuild{};
+        dense_fallback();
+        return;
     }
 #if NANITE_DEBUG_TIMING
     for (const auto &part : aggregate.parts)
@@ -14930,7 +15089,12 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     // Bound preparation work as well as retained memory. Skipped chunks
     // use source/prototype Nanite LOD and are never omitted from the scene.
     constexpr size_t max_proxy_candidates = 256u;
+    // Densest chunks yield the largest reduction in instance expansion.
+    std::stable_sort(candidates.begin(),candidates.end(),[&](uint a,uint b) {
+        return scene.chunks[a].output_part_bound > scene.chunks[b].output_part_bound;
+    });
     const size_t candidate_limit = std::min(candidates.size(), max_proxy_candidates);
+    VoxelPrototypeCache cache(scene);
     if (scene.load_progress) scene.load_progress("Compiling bounded spatial proxies", 0u, candidate_limit);
     for (size_t first = 0; first < candidate_limit; first += batch_size) {
         if (scene.spatial_proxy_bytes >= 32u*1024u*1024u - 64u*1024u) break;
@@ -14938,7 +15102,7 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         std::vector<ChunkProxyBuild> results(count);
         if (workers == 1u || count == 1u) {
             for (size_t i = 0; i < count; ++i)
-                prepare_chunk_proxy(scene, candidates[first + i], results[i]);
+                prepare_chunk_proxy(scene, candidates[first + i], results[i], cache);
         } else {
             std::atomic<size_t> cursor{0u};
             std::vector<std::future<void>> jobs;
@@ -14948,7 +15112,7 @@ static void build_spatial_chunk_proxies(Scene &scene) {
                     for (;;) {
                         const size_t i = cursor.fetch_add(1u, std::memory_order_relaxed);
                         if (i >= count) break;
-                        prepare_chunk_proxy(scene, candidates[first + i], results[i]);
+                        prepare_chunk_proxy(scene, candidates[first + i], results[i], cache);
                     }
                 }));
             }
