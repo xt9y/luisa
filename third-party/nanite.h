@@ -13185,24 +13185,22 @@ struct Residency {
         }
     }
 
-    void prefetch_near(int64_t cx, int64_t cz, float size)
+    void prefetch_near(double x, double y, double z, float size)
     {
-        // Scan only when the integer player cell changes, never on a turn.
-        // Source pages in c0, intermediate pages in c1/c2. Meshes shared by
-        // many foliage placements appear only once in the request set.
+        // Prefetch a 3D sphere, not an infinitely tall column. Shared mesh
+        // pages are requested once; visible screen-error requests win.
         std::vector<uint> mesh_priority(scene.assets.size(), 0u);
         auto request_mesh = [&](uint mesh, uint rank) {
             mesh_priority[mesh] = std::max(mesh_priority[mesh], rank);
         };
         for (const auto &chunk : scene.chunks) {
             if (!chunk.has_bounds) continue;
-            const double dx = std::max({std::floor(double(chunk.lo.x) / size) - double(cx),
-                double(cx) - std::floor(double(chunk.hi.x) / size), 0.0});
-            const double dz = std::max({std::floor(double(chunk.lo.z) / size) - double(cz),
-                double(cz) - std::floor(double(chunk.hi.z) / size), 0.0});
-            const double ring = std::max(dx, dz);
-            if (ring > 2.0) continue;
-            const uint rank = ring < 1.0 ? 3u : ring < 2.0 ? 2u : 1u;
+            const double dx = std::max({double(chunk.lo.x)-x, x-double(chunk.hi.x), 0.0});
+            const double dy = std::max({double(chunk.lo.y)-y, y-double(chunk.hi.y), 0.0});
+            const double dz = std::max({double(chunk.lo.z)-z, z-double(chunk.hi.z), 0.0});
+            const double band = std::sqrt(dx*dx+dy*dy+dz*dz)/size;
+            if (band > 2.0) continue;
+            const uint rank = band < .5 ? 3u : band < 1.0 ? 2u : 1u;
             for (const auto &instance : chunk.instances) request_mesh(instance.mesh, rank);
             for (const auto &instance : chunk.assemblies)
                 for (const auto &part : scene.assemblies[instance.assembly].parts)
@@ -13219,8 +13217,8 @@ struct Residency {
                 const uint page = asset.page_base + uint(i);
                 const auto &p = scene.pages[page];
                 if (p.pinned || (rank < 3u && p.depth == 0u)) continue;
-                near_priority[page] = rank == 3u ? 0x7f7fffffu :
-                    rank == 2u ? 0x41800000u : 0x40800000u;
+                near_priority[page] = rank == 3u ? 0x40000000u :
+                    rank == 2u ? 0x3f800000u : 0x3f000000u;
                 last_near_requests.push_back(page);
             }
         }
@@ -15232,21 +15230,18 @@ static auto setup(
     const bool disable_assembly_proxies = env_enabled("NANITE_DISABLE_ASSEMBLY_PROXIES");
     const bool strict_lod = env_enabled("NANITE_STRICT_LOD");
     const float world_chunk_size = config.world_chunk_size;
-    // Conservative nearest horizontal ring: a placement crossing a boundary
-    // must inherit the detail of the nearest cell it touches.
-    auto ring_gpu = [world_chunk_size](Float4 bounds, Float4 eye) -> Float {
+    // World-space distance to the bounding sphere, including altitude.
+    // The chunk size is merely a scale unit; integer chunk boundaries
+    // have no role in the LOD decision.
+    auto distance_band = [world_chunk_size](Float4 bounds, Float4 eye) -> Float {
         if (world_chunk_size <= 0.f) return 2.f;
-        Float cx = floor(eye.x / world_chunk_size);
-        Float cz = floor(eye.z / world_chunk_size);
-        Float dx = max(max(floor((bounds.x - bounds.w) / world_chunk_size) - cx,
-                           cx - floor((bounds.x + bounds.w) / world_chunk_size)), 0.f);
-        Float dz = max(max(floor((bounds.z - bounds.w) / world_chunk_size) - cz,
-                           cz - floor((bounds.z + bounds.w) / world_chunk_size)), 0.f);
-        return max(dx, dz);
+        Float3 delta = make_float3(bounds.x-eye.x, bounds.y-eye.y, bounds.z-eye.z);
+        return max(length(delta) - bounds.w, 0.f) / world_chunk_size;
     };
-    auto ring_threshold = [](Float ring, Float pixels) -> Float {
-        return ite(ring < 1.f, 0.f, ite(ring < 2.f, min(pixels, .5f),
-                   pixels * min(8.f, max(1.f, ring * .5f))));
+    auto distance_threshold = [](Float band, Float pixels) -> Float {
+        // Continuous, never force all source leaves just because a player
+        // shares their horizontal cell. Projected error remains decisive.
+        return pixels * clamp(.5f + band * .125f, .5f, 8.f);
     };
     // Cooperative expansion; retain scalar scheduling for matched A/B tests.
     const uint assembly_lanes = env_enabled("NANITE_ASSEMBLY_SCALAR") ? 1u : 8u;
@@ -15932,10 +15927,10 @@ static auto setup(
                     base_scale, eye, up, height);
             Bool use_proxy = shared_assembly_proxy_only->read(assembly_id) != 0u;
             if (!disable_assembly_proxies) {
-                Float ring = ring_gpu(bounds, eye);
+                Float ring = distance_band(bounds, eye);
                 Float threshold = world_chunk_size > 0.f
-                    ? ring_threshold(ring, lod_pixels) : lod_pixels;
-                use_proxy = use_proxy | ((ring >= 2.f) & (proxy_error <= threshold));
+                    ? distance_threshold(ring, lod_pixels) : lod_pixels;
+                use_proxy = use_proxy | ((ring >= 1.f) & (proxy_error <= threshold));
             }
             use_proxy = (assembly.w > 0u) & use_proxy;
             UInt output_part_count = ite(use_proxy, assembly.w, assembly.y);
@@ -16386,10 +16381,9 @@ static auto setup(
         Float error = projected_error(
             bounds, shared_group_errors->read(group_id) * scale,
             eye, up, height);
-        Float ring = ring_gpu(bounds, eye);
-        Bool force_leaf = (ring < 1.f) & (world_chunk_size > 0.f);
+        Float ring = distance_band(bounds, eye);
         Float group_threshold = world_chunk_size > 0.f
-            ? ring_threshold(ring, lod_pixels) : lod_pixels;
+            ? distance_threshold(ring, lod_pixels) : lod_pixels;
         Float instance_lod_threshold = max(
             group_threshold - shared_instance_lod_bias->read(instance.w), 0.f);
 #if NANITE_DEBUG_TIMING
@@ -16409,7 +16403,7 @@ static auto setup(
                 parents_active = false;
             });
         }
-        Bool want = ((group.z == 0u) | force_leaf |
+        Bool want = ((group.z == 0u) |
                      (error > instance_lod_threshold)) & parents_active;
 
         // Request only the groups that survive the hierarchy selection. Asking
@@ -16478,9 +16472,8 @@ static auto setup(
         });
         if_(request, [&] {
             UInt priority = as<uint>(max(error, 1.f));
-            if (world_chunk_size > 0.f)
-                priority = ite(force_leaf, 0x7f800000u,
-                    ite(ring < 2.f, max(priority, 0x7f7ffffeu), priority));
+            // Real screen error orders visible requests; no infinite
+            // priority for a horizontal chunk.
             enqueue_page_request(group.x, priority, request_epoch);
         });
 
@@ -16516,14 +16509,13 @@ static auto setup(
                     });
                 });
 #endif
-                Float child_ring = ring_gpu(child_bounds, eye);
+                Float child_ring = distance_band(child_bounds, eye);
                 Float child_threshold = world_chunk_size > 0.f
-                    ? ring_threshold(child_ring, lod_pixels) : lod_pixels;
+                    ? distance_threshold(child_ring, lod_pixels) : lod_pixels;
                 child_threshold = max(child_threshold -
                     shared_instance_lod_bias->read(instance.w), 0.f);
-                Bool child_force_leaf = (child_ring < 1.f) & (world_chunk_size > 0.f);
                 if_((child.w + 1u == group_depth) & child_visible &
-                    (child_force_leaf | (child_error > child_threshold)), [&] {
+                    (child_error > child_threshold), [&] {
                     UInt child_local = child_id - mesh.x;
                     UInt child_state = instance.y + child_local;
                     UInt child_bit = 1u << (child_state & 31u);
@@ -17292,13 +17284,13 @@ static auto setup(
                 const auto &chunk = scene.chunks[chunk_id];
                 float ring = 2.f;
                 if (world_chunk_size > 0.f) {
-                    const double cx = std::floor(double(camera.position[0]) / world_chunk_size);
-                    const double cz = std::floor(double(camera.position[2]) / world_chunk_size);
-                    const double dx = std::max({std::floor(double(chunk.lo.x) / world_chunk_size) - cx,
-                        cx - std::floor(double(chunk.hi.x) / world_chunk_size), 0.0});
-                    const double dz = std::max({std::floor(double(chunk.lo.z) / world_chunk_size) - cz,
-                        cz - std::floor(double(chunk.hi.z) / world_chunk_size), 0.0});
-                    ring = float(std::max(dx, dz));
+                    float d2 = 0.f;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const float p = camera.position[axis];
+                        const float d = std::max({chunk.lo[axis]-p, p-chunk.hi[axis], 0.f});
+                        d2 += d*d;
+                    }
+                    ring = std::sqrt(d2) / world_chunk_size;
                 }
                 bool use_aggregate = false;
                 float aggregate_error_pixels =
@@ -17306,10 +17298,10 @@ static auto setup(
                 if (chunk.aggregate_assembly != INVALID) {
                     aggregate_error_pixels = projected_error_cpu(
                         bounds, chunk.aggregate_error, camera, height);
-                    const float base_threshold = lod_pixels * std::clamp(ring * .5f, 1.f, 8.f);
+                    const float base_threshold = lod_pixels * (world_chunk_size > 0.f ? std::clamp(.5f + ring * .125f, .5f, 8.f) : 1.f);
                     const float threshold = chunk_proxy_state[chunk_id]
                         ? base_threshold : base_threshold * .9f;
-                    use_aggregate = ring >= 2.f && aggregate_error_pixels <= threshold;
+                    use_aggregate = ring >= 1.f && aggregate_error_pixels <= threshold;
                     ++aggregate_proxy_candidates;
                     const uint error_bin = aggregate_error_pixels < 0.5f ? 0u :
                         aggregate_error_pixels < 1.f ? 1u :
@@ -18018,7 +18010,7 @@ struct nanite_renderer {
     uint32_t radius_recovery_frames{};
     bool capacity_radius_fallback = true;
     bool near_cell_valid = false;
-    int64_t near_cell_x{}, near_cell_z{};
+    double near_x{}, near_y{}, near_z{};
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
@@ -18709,13 +18701,11 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
         if (renderer->config.world_chunk_size > 0.f) {
             const double size = renderer->config.world_chunk_size;
-            const double x = std::floor(double(camera->position[0]) / size);
-            const double z = std::floor(double(camera->position[2]) / size);
-            require(std::abs(x) < 1.e12 && std::abs(z) < 1.e12, "Player chunk out of range");
-            const int64_t cx = int64_t(x), cz = int64_t(z);
-            if (!renderer->near_cell_valid || renderer->near_cell_x != cx || renderer->near_cell_z != cz) {
-                renderer->pages.prefetch_near(cx, cz, float(size));
-                renderer->near_cell_x = cx; renderer->near_cell_z = cz;
+            const double x = camera->position[0], y = camera->position[1], z = camera->position[2];
+            const double dx = x-renderer->near_x, dy = y-renderer->near_y, dz = z-renderer->near_z;
+            if (!renderer->near_cell_valid || dx*dx+dy*dy+dz*dz >= size*size*.0625) {
+                renderer->pages.prefetch_near(x, y, z, float(size));
+                renderer->near_x = x; renderer->near_y = y; renderer->near_z = z;
                 renderer->near_cell_valid = true;
             }
         }
