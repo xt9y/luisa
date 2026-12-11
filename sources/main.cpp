@@ -136,7 +136,7 @@ namespace init
     {
         // Once every authored placement is covered, no camera movement can
         // reveal an unloaded object. Keep the final renderer immutable.
-        if (world_fully_covered(ACTIVE_WINDOW) && ACTIVE_WINDOW.radius <= CHUNK_RADIUS)
+        if (world_fully_covered(ACTIVE_WINDOW))
             return ACTIVE_WINDOW;
         return world_chunks::next_window(ACTIVE_WINDOW, player, ring_limit(ACTIVE_WINDOW.cell));
     }
@@ -402,7 +402,7 @@ namespace renderer
                 ImGui::Text("Placements: %zu", init::ACTIVE_SOURCE->retained() + init::ACTIVE_SOURCE->added());
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
             int distance = int(init::CHUNK_RADIUS);
-            if (ImGui::SliderInt("Maximum world rings", &distance, 2, 128))
+            if (ImGui::SliderInt("Background expansion rings", &distance, 2, 128))
                 init::CHUNK_RADIUS = uint32_t(distance);
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
@@ -707,9 +707,8 @@ static void service_world_region()
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
     if (FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
-    if (REGION_JOB.valid() && REGION_CANCEL &&
-        (target == ACTIVE_WINDOW || !world_chunks::can_publish(ACTIVE_WINDOW, REQUEST_WINDOW, player, limit)))
-        REGION_CANCEL->store(true, std::memory_order_relaxed);
+    // Never cancel a useful expansion on camera movement. Its coverage is
+    // still useful even if the player has moved before it completes.
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
         try {
@@ -718,7 +717,7 @@ static void service_world_region()
             WORLD_BOUNDS = prepared.world_bounds;
             // A useful in-flight ring remains useful after a small movement.
             // The old coverage is kept until the candidate can cover c0/c1.
-            if (target != ACTIVE_WINDOW && world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
+            if (world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
@@ -736,6 +735,10 @@ static void service_world_region()
                         next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
                         model::check(bool(next));
                         nanite_set_capacity_radius_fallback(next.get(), false);
+                        const auto &remap = prepared.scene->previous_mesh_remap();
+                        if (NANITE->renderer && !remap.empty())
+                            model::check(nanite_migrate_residency(next.get(), NANITE->renderer,
+                                remap.data(), remap.size()));
                         // Transactional handoff: the new scene must render
                         // successfully before the old renderer is released.
                         const auto view = ::renderer::CAMERA->view();
@@ -779,9 +782,8 @@ static void service_world_region()
             std::fprintf(stderr, "[chunks] %s\n", REGION_STATUS.c_str());
         }
     }
-    // This is the only normal load trigger: desired integer cell/window
-    // differs from the committed one. No camera-distance threshold.
-    // Recompute after publication: a one-cell catch-up can now expand.
+    // Recompute after publication. Every subsequent job expands coverage;
+    // a camera boundary alone cannot remove any existing placement.
     const ChunkWindow next_target = next_chunk_window(player);
     if (!REGION_JOB.valid() && next_target != ACTIVE_WINDOW &&
         (!FAILED_WINDOW || *FAILED_WINDOW != next_target))
@@ -1112,7 +1114,9 @@ int main(int, char **argv)
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/present");
 #endif
 
-            if (++frame % 4u == 0u)
+            // Event polling is non-blocking; service every frame so nearby
+            // page requests don't wait four presentations per hierarchy level.
+            if (++frame % (init::CHUNK_MODE ? 1u : 4u) == 0u)
             {
                 if (init::NANITE->renderer && init::FRAME_RENDERED)
                     model::check(nanite_service(init::NANITE->renderer));
