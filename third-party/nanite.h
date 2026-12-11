@@ -15966,10 +15966,10 @@ static auto setup(
         Float3 delta = make_float3(bounds.x-eye.x, bounds.y-eye.y, bounds.z-eye.z);
         return max(length(delta) - bounds.w, 0.f) / 8.f;
     };
-    auto distance_threshold = [](Float band, Float pixels) -> Float {
-        // Continuous, never force all source leaves just because a player
-        // shares their horizontal cell. Projected error remains decisive.
-        return pixels * clamp(.5f + band * .125f, .5f, 8.f);
+    auto distance_threshold = [](Float, Float pixels) -> Float {
+        // Projection already accounts for distance. Applying a second
+        // distance multiplier permits visibly oversized geometric error.
+        return pixels;
     };
     // Cooperative expansion; retain scalar scheduling for matched A/B tests.
     const uint assembly_lanes = env_enabled("NANITE_ASSEMBLY_SCALAR") ? 1u : 8u;
@@ -17995,7 +17995,8 @@ static auto setup(
             const double half = (double(world_chunk_radius) + .5) * world_chunk_size;
             const double center_x = limit_square ? (std::floor(double(camera.position[0])/world_chunk_size)+.5)*world_chunk_size : 0.;
             const double center_z = limit_square ? (std::floor(double(camera.position[2])/world_chunk_size)+.5)*world_chunk_size : 0.;
-            auto consider_chunk = [&](uint chunk_id, bool force_proxy = false) {
+            auto consider_chunk = [&](uint chunk_id, bool force_proxy = false,
+                                      bool force_source = false) {
                 if (!scene.chunks[chunk_id].has_bounds)
                     return;
                 const auto &bounds = shared_chunk_bounds_cpu[chunk_id];
@@ -18006,7 +18007,7 @@ static auto setup(
                 if (!sphere_in_frustum_cpu(camera_frustum, bounds))
                     return;
                 const auto &chunk = scene.chunks[chunk_id];
-                if (!force_proxy && limit_square &&
+                if (!force_proxy && !force_source && limit_square &&
                     (chunk.hi.x < center_x-half || chunk.lo.x > center_x+half ||
                      chunk.hi.z < center_z-half || chunk.lo.z > center_z+half)) return;
                 float ring = 2.f;
@@ -18023,12 +18024,13 @@ static auto setup(
                 if (chunk.aggregate_assembly != INVALID) {
                     aggregate_error_pixels = projected_error_cpu(
                         bounds, chunk.aggregate_error, camera, height);
-                    const float base_threshold = lod_pixels * (world_chunk_size > 0.f ? std::clamp(.5f + ring * .125f, .5f, 8.f) : 1.f);
+                    const float base_threshold = lod_pixels;
                     // An archive uses deterministic screen-error cuts. A
                     // failed preflight must not alter the next frame's cut.
                     const float threshold = scene.archive_backing ? base_threshold :
                         (chunk_proxy_state[chunk_id] ? base_threshold : base_threshold * .9f);
-                    use_aggregate = force_proxy || (ring >= 1.f && aggregate_error_pixels <= threshold);
+                    use_aggregate = !force_source &&
+                        (force_proxy || (ring >= 1.f && aggregate_error_pixels <= threshold));
                     ++aggregate_proxy_candidates;
                     const uint error_bin = aggregate_error_pixels < 0.5f ? 0u :
                         aggregate_error_pixels < 1.f ? 1u :
@@ -18052,21 +18054,23 @@ static auto setup(
                 streaming_radius > 0.f && shared_spatial_chunk_size > 0.f &&
                 !shared_spatial_chunk_index.empty() &&
                 std::isfinite(query_radius) && query_radius < 1.e12;
+            std::vector<uint> wanted_roots;
+            std::map<uint, bool> root_ready;
+            auto request_mesh = [&](uint mesh) {
+                auto [it, inserted] = root_ready.try_emplace(mesh, false);
+                if (inserted) it->second = pages.request_world_mesh(mesh, wanted_roots);
+                return it->second;
+            };
+            auto request_proxy = [&](const Chunk &node) {
+                if (node.aggregate_assembly == INVALID) return false;
+                const auto &parts = scene.assemblies[node.aggregate_assembly].proxy_parts;
+                bool ready = !parts.empty();
+                for (const auto &part : parts)
+                    if (!request_mesh(part.mesh)) ready = false;
+                return ready;
+            };
             if (!scene.world_roots.empty()) {
-                std::vector<uint> wanted_roots;
-                std::map<uint, bool> root_ready;
-                auto request_mesh = [&](uint mesh) {
-                    auto [it, inserted] = root_ready.try_emplace(mesh, false);
-                    if (inserted) it->second = pages.request_world_mesh(mesh, wanted_roots);
-                    return it->second;
-                };
-                auto request_proxy = [&](const Chunk &node) {
-                    bool ready = true;
-                    for (const auto &part : scene.assemblies[node.aggregate_assembly].proxy_parts)
-                        if (!request_mesh(part.mesh)) ready = false;
-                    return ready;
-                };
-                auto traverse_world = [&](auto &self, uint id, bool need_ready) -> bool {
+                auto traverse_world = [&](auto &self, uint id) -> bool {
                     const auto &node = scene.chunks[id];
                     const auto &bounds = shared_chunk_bounds_cpu[id];
                     if (!node.has_bounds || !sphere_in_frustum_cpu(camera_frustum, bounds)) return true;
@@ -18074,18 +18078,23 @@ static auto setup(
                         (node.hi.x < center_x-half || node.lo.x > center_x+half ||
                          node.hi.z < center_z-half || node.lo.z > center_z+half);
                     if (node.world_children.empty()) {
-                        // The slider bounds source-detail residency, not
-                        // the horizon. Never expand an outside-detail leaf.
-                        if (outside_detail) {
-                            if (node.aggregate_assembly != INVALID) {
-                                if (request_proxy(node)) consider_chunk(id, true);
-                            }
+                        // A detail-radius boundary is not a coverage boundary.
+                        // A visible leaf may lack a cooked aggregate, or its
+                        // aggregate pages may still be in flight. In either
+                        // case request and submit its source roots instead of
+                        // reporting a successful but empty hierarchy cut.
+                        if (outside_detail && request_proxy(node)) {
+                            consider_chunk(id, true);
                             return true;
                         }
                         const size_t before = visible_chunks.size();
-                        consider_chunk(id);
-                        if (!need_ready || visible_chunks.size() == before) return true;
-                        if (visible_chunks.back().aggregate) return request_proxy(node);
+                        consider_chunk(id, false, outside_detail);
+                        if (visible_chunks.size() == before) return true;
+                        if (visible_chunks.back().aggregate) {
+                            if (request_proxy(node)) return true;
+                            visible_chunks.resize(before);
+                            consider_chunk(id, false, true);
+                        }
                         bool ready = true;
                         for (uint mesh : node.root_meshes_view())
                             if (!request_mesh(mesh)) ready = false;
@@ -18100,7 +18109,7 @@ static auto setup(
                     const bool eligible = has_proxy && (outside_detail ||
                         (distance >= std::max(8.f, scene.spatial_chunk_size * .5f) &&
                          projected_error_cpu(bounds, node.aggregate_error, camera, height) <=
-                            lod_pixels * world_lod_scale * std::clamp(distance / 64.f, 1.f, 16.f)));
+                            lod_pixels * world_lod_scale));
                     if (eligible && request_proxy(node)) {
                         consider_chunk(id, true);
                         return true;
@@ -18108,7 +18117,7 @@ static auto setup(
                     const auto begin = visible_chunks.size();
                     bool children_ready = true;
                     for (uint child : node.world_children)
-                        if (!self(self, child, need_ready || has_proxy)) children_ready = false;
+                        if (!self(self, child)) children_ready = false;
                     // Keep a complete coarse cut while the replacement roots
                     // arrive. Never submit the parent and descendants together.
                     if (!children_ready && has_proxy && request_proxy(node)) {
@@ -18118,8 +18127,7 @@ static auto setup(
                     }
                     return children_ready;
                 };
-                for (uint root : scene.world_roots) traverse_world(traverse_world, root, false);
-                pages.set_world_requests(std::move(wanted_roots));
+                for (uint root : scene.world_roots) traverse_world(traverse_world, root);
             } else if (use_spatial_index) {
                 const double size = shared_spatial_chunk_size;
                 const double limit = std::ldexp(1.0, 63);
@@ -18324,6 +18332,9 @@ static auto setup(
                     const auto old = visible_chunk.source_cost, next = aggregate_cost(visible_chunk.id);
                     if (old.candidates == 0u &&
                         estimated_assembly_candidates >= assembly_candidate_limit) continue;
+                    // Capacity cannot make an unresident proxy drawable.
+                    // Keep the source cut until every replacement root exists.
+                    if (scene.archive_backing && !request_proxy(chunk)) continue;
                     estimated_output_parts -= old.parts - next.parts;
                     estimated_group_states -= old.states - next.states;
                     estimated_root_work -= old.roots - next.roots;
@@ -18336,6 +18347,8 @@ static auto setup(
                         visible_chunk.aggregate_error_pixels);
                 }
             }
+            if (!scene.world_roots.empty())
+                pages.set_world_requests(std::move(wanted_roots));
             capacity_overflow_predicted = over_capacity();
             visible_root_work_bound = estimated_root_work;
             if (capacity_overflow_predicted)
@@ -19597,7 +19610,9 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
                 if (!allow_fallback || (radius > 0.f && radius <= .5f))
                     throw;
                 if (!renderer->scene->world_roots.empty() && world_lod_scale < 256.f) {
-                    world_lod_scale *= 4.f;
+                    // Try intermediate error budgets before selecting a much
+                    // coarser world cut. Distance is already in projected error.
+                    world_lod_scale *= 2.f;
                     continue;
                 }
                 if (radius == requested_radius)
