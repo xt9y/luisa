@@ -53,7 +53,8 @@ void build(C_Build *b)
     c_define(app, "NOMINMAX");
     c_flag(app, "-fms-runtime-lib=dll");
     c_link_flag(app, "-fms-runtime-lib=dll");
-    c_link_flag(app, "user32.lib");
+    // Pass the system library name to lld-link, not as a local input file.
+    c_link_flag(app, "-luser32");
     for (size_t i = 0; i < sizeof(libs) / sizeof(*libs); ++i)
     {
         char path[128];
