@@ -84,7 +84,7 @@ struct Stats {
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
     uint64_t visibility_triangles=0,visibility_bytes=0;
     bool visibility_available=false;
-    double max_row=0.,mean_escape=0.,mean_missing=0.,mean_compression_l1=0.;
+    double max_row=0.,mean_escape=0.,mean_missing=0.,mean_compression_l1=0.,max_row_closure=0.;
     uint64_t compressed_rows=0;
     uint32_t shadow_pages=0,shadow_candidates=0;
     uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0,solar_branches=0;
@@ -1006,12 +1006,11 @@ struct Transport {
                     double phase=double(hash(i+1u,0x83a21f41u))/4294967296.;
                     for(uint32_t j=0;j<count;++j){
                         uint32_t sample=j%spatial_samples,angular=j/spatial_samples;
-                        uint32_t angular_count=(count+spatial_samples-1u-sample)/spatial_samples;
                         V normal=unit(Visibility::point(p.point_normals[sample]));
                         V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
                         V tangent=unit(cross(std::abs(normal.y)>.9?V{1,0,0}:V{0,1,0},normal));
                         V bitangent=cross(normal,tangent);
-                        double u=(angular+.5)/angular_count;
+                        double u=(j+.5)/count;
                         double phi=2.*pi*(radical_inverse(angular)+phase+sample*.6180339887498949);
                         V d=unit(tangent*(std::sqrt(u)*std::cos(phi))+bitangent*(std::sqrt(u)*std::sin(phi))+normal*std::sqrt(1.-u));
                         auto hit=t.visibility.trace_cpu(origin,d,limit,eps*.1);
@@ -1089,9 +1088,16 @@ struct Transport {
         double escaped_mass=0.,missing_mass=0.,compression_mass=0.;
         for(uint32_t i=0;i<n;++i){
             t.row[i]=cursor;
+            double row_sum=0.;
             for(uint32_t j=0;j<lengths[i];++j){
-                t.col[cursor]=t.col[offsets[i]+j];t.value[cursor]=t.value[offsets[i]+j];++cursor;
+                t.col[cursor]=t.col[offsets[i]+j];t.value[cursor]=t.value[offsets[i]+j];
+                row_sum+=t.value[cursor];++cursor;
             }
+            // Every sampled hemisphere must close, including true escape and
+            // explicitly measured missing basis support, even after compression.
+            double closure=std::abs(1.-row_sum-escape[i]-missing[i]);
+            t.stats.max_row_closure=std::max(t.stats.max_row_closure,closure);
+            if(!std::isfinite(closure)||closure>1.e-5)throw std::runtime_error("GST receiver row mass closure failed");
             escaped_mass+=t.patches[i].area*escape[i];missing_mass+=t.patches[i].area*missing[i];
             compression_mass+=t.patches[i].area*compression[i];
             if(t.quality[i]>.01f)++t.stats.unresolved_seeds;
@@ -1102,6 +1108,7 @@ struct Transport {
         t.stats.mean_compression_l1=compression_mass/mass;
         t.stats.integrated_seeds=n;t.stats.refinement_rays=rays.load();
         t.stats.refinement_unmapped=unmapped.load();t.stats.compressed_rows=compressed.load();
+        std::fprintf(stderr,"GST: max receiver row mass closure error %.8g\n",t.stats.max_row_closure);
         std::fprintf(stderr,"GST: %u receiver rows, %u links, %llu rays, %llu compressed rows; area-weighted escape %.6f missing %.6f compression L1 %.6f\n",
             n,cursor,(unsigned long long)t.stats.refinement_rays,(unsigned long long)t.stats.compressed_rows,
             t.stats.mean_escape,t.stats.mean_missing,t.stats.mean_compression_l1);
