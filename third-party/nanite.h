@@ -224,6 +224,9 @@ int nanite_prepare_scene(nanite_scene *scene);
  * builder may be destroyed immediately. Multiple renderers may share a scene. */
 nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                                const nanite_config *config);
+/* Initialize resources on a private upload stream, then render/service on stream. */
+nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *device,
+    void *stream, void *upload_stream, const nanite_config *config);
 void nanite_destroy(nanite_renderer *renderer);
 /* Copy already resident pages for byte-identical reused compiled meshes. */
 int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer *source,
@@ -12968,9 +12971,10 @@ struct Residency {
     std::array<uint, 38> group_debug_count_readback{};
     std::vector<Run> free;
 
-    Residency(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream, uint pool_mib) :
+    Residency(const Scene &s, lcompute::Device &gpu, lcompute::Stream &runtime_stream,
+              lcompute::Stream &stream, uint pool_mib) :
         scene(s),
-        stream(stream),
+        stream(runtime_stream),
         capacity(
             size_t(pool_mib) * 1024u * 1024u /
             (WORDS_PER_CLUSTER * sizeof(uint4))
@@ -15054,6 +15058,7 @@ static auto setup(
     const Scene &scene,
     lcompute::Device &gpu,
     lcompute::Stream &stream,
+    lcompute::Stream &runtime_stream,
     const nanite_config &config,
     Residency &pages,
     Visibility &vis
@@ -17017,7 +17022,7 @@ static auto setup(
     std::vector<float4> frame_shared_colors;
     std::vector<uint8_t> chunk_proxy_state(scene.chunks.size(), 0u);
 
-    return [=, &stream, &scene, &pages, &vis,
+    return [=, &stream = runtime_stream, &scene, &pages, &vis,
             frame_shared_instances = std::move(frame_shared_instances),
             frame_candidate_block_map = std::move(frame_candidate_block_map),
             frame_candidate_block_bounds =
@@ -17862,15 +17867,15 @@ struct nanite_renderer {
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
-                    nanite_config c, bool shared)
+                    luisa::compute::Stream &upload_stream, nanite_config c, bool shared)
         : scene(std::move(s)), stream(st), config(c),
-          pages(*scene, gpu, st, c.page_pool_mib),
-          vis(*scene, gpu, st, c.width * c.height,
+          pages(*scene, gpu, st, upload_stream, c.page_pool_mib),
+          vis(*scene, gpu, upload_stream, c.width * c.height,
               shared ? c.visible_cluster_capacity : 0u,
               shared ? std::min(
                   nanite_detail::shared_instance_count(*scene),
                   c.visible_cluster_capacity) : 0u),
-          dispatch(nanite_detail::setup(*scene, gpu, st, c, pages, vis
+          dispatch(nanite_detail::setup(*scene, gpu, upload_stream, st, c, pages, vis
 #if NANITE_DEBUG_TIMING
               , &debug_timings
 #endif
@@ -18333,9 +18338,15 @@ int nanite_prepare_scene(nanite_scene *scene)
 nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                                const nanite_config *config)
 {
+    return nanite_create_with_upload_stream(scene, device, stream, stream, config);
+}
+
+nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *device,
+    void *stream, void *upload_stream, const nanite_config *config)
+{
     using namespace nanite_detail;
     return checked<nanite_renderer *>(nullptr, [&] {
-        require(scene && !scene->failed && device && stream, "Invalid Nanite initialization");
+        require(scene && !scene->failed && device && stream && upload_stream, "Invalid Nanite initialization");
         bool shared = has_shared_instances(*scene->data);
         require(shared || !scene->data->clusters.empty(), "Empty scene");
         require(!shared || scene->data->clusters.empty(),
@@ -18367,7 +18378,9 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
             static_cast<uint32_t>(std::min<size_t>(4096u, root_pool_mib + headroom)));
         auto r = std::make_unique<nanite_renderer>(scene->data,
             *static_cast<lcompute::Device *>(device),
-            *static_cast<lcompute::Stream *>(stream), c, shared);
+            *static_cast<lcompute::Stream *>(stream),
+            *static_cast<lcompute::Stream *>(upload_stream), c, shared);
+        *static_cast<lcompute::Stream *>(upload_stream) << lcompute::synchronize();
         // Retain cell identities so a following resident window can reuse
         // unchanged chunk aggregates without regenerating them.
         scene->sealed = true;
