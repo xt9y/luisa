@@ -467,6 +467,23 @@ namespace world_archive {
         size_t placements{},cells{};
     };
     using BasicCell=std::array<int64_t,3>;
+    using BasicAxes=std::array<uint32_t,3>;
+    inline bool stream_cell_intersects(BasicCell cell,BasicCell center,uint32_t radius,BasicAxes axes={}) {
+        // Legacy CLI sphere requests retain their original semantics.
+        if(!axes[0]||!axes[1]||!axes[2]) {
+            const double x=double(cell[0])-center[0],y=double(cell[1])-center[1],z=double(cell[2])-center[2];
+            return x*x+y*y+z*z<=double(radius)*radius;
+        }
+        // Minimum distance between the candidate cell AABB and the player
+        // cell AABB. Covers the continuous camera position throughout its
+        // current cell, including the one-chunk streaming halo.
+        double q=0.;
+        for(unsigned k=0;k<3;++k) {
+            const double d=std::max(0.,std::abs(double(cell[k])-center[k])-1.)/axes[k];
+            q+=d*d;
+        }
+        return q<=1.+1.e-12;
+    }
     struct BasicSelection {
         std::shared_ptr<const BasicArchive> archive;
         std::set<BasicCell> cells; // authoritative cache entries for this batch
@@ -474,7 +491,7 @@ namespace world_archive {
     };
     inline BasicSnapshot extract_basic(const std::vector<BasicSelection> &selections,
             std::array<int64_t,3> center,uint32_t radius,float chunk_size,
-            const nanite_config &config,const std::function<void()> &checkpoint={}) {
+            const nanite_config &config,const std::function<void()> &checkpoint={},BasicAxes axes={}) {
         auto result=std::shared_ptr<nanite_scene>(nanite_scene_create(),nanite_scene_destroy);
         check(bool(result),"Cannot allocate basic snapshot");
         auto &s=*result->data;
@@ -577,17 +594,17 @@ namespace world_archive {
             candidates.push_back({mesh.page_base,records.size(),mesh.clusters});
             return meshes.emplace(id,mesh).first->second;
         };
-        const int64_t r=radius;
-        const std::array<int64_t,3> lo{center[0]-r,center[1]-r,center[2]-r};
+        const int64_t r=axes[0]?int64_t(axes[0])+1:radius;
+        const std::array<int64_t,3> lo{center[0]-r,center[1]-(axes[1]?int64_t(axes[1])+1:r),center[2]-(axes[2]?int64_t(axes[2])+1:r)};
         auto it=std::lower_bound(archive->cells.begin(),archive->cells.end(),lo,
             [](const BasicCellRecord &a,const auto &b){return a.cell<b;});
         for(;it!=archive->cells.end()&&it->cell[0]<=center[0]+r;++it) {
             const auto &cell=it->cell;
             if(!selection.complete_world&&!selection.cells.count(cell))continue;
-            const int64_t dx=cell[0]-center[0],dy=cell[1]-center[1],dz=cell[2]-center[2];
-            if(std::abs(dy)>r||std::abs(dz)>r||dx*dx+dy*dy+dz*dz>r*r)continue;
+            if(!stream_cell_intersects(cell,center,radius,axes))continue;
             if(checkpoint)checkpoint();
             ++cell_count;
+            s.basic_occupied_cells.push_back(cell);
             for(const auto &p:archive->span<ChunkInstance>(it->offset,it->count)) {
                 const auto &mesh=get_mesh(p.mesh);
                 // One source placement can be indexed by several cells.
@@ -678,6 +695,9 @@ namespace world_archive {
             s.hi=luisa::make_float3(std::max(s.hi.x,max.x),std::max(s.hi.y,max.y),std::max(s.hi.z,max.z));
         }
         }
+        std::sort(s.basic_occupied_cells.begin(),s.basic_occupied_cells.end());
+        s.basic_occupied_cells.erase(std::unique(s.basic_occupied_cells.begin(),s.basic_occupied_cells.end()),s.basic_occupied_cells.end());
+        cell_count=s.basic_occupied_cells.size();
         std::fprintf(stderr,"[chunks] unique geometry %.2f MiB / %.2f MiB budget; %zu duplicate cell references removed\n",
             double(page_bytes)/1048576.,double(byte_budget)/1048576.,duplicate_placements);
         // Reconstruct the triangle DAG from the existing archive records.
