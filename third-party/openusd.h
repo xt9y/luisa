@@ -718,6 +718,10 @@ namespace openusd
                         ? data.materials[material_id] : data.materials.front();
                     (*receiver)(static_cast<uint32_t>(i),
                                 std::move(source), material);
+                    // A receiver taking Mesh&& may compile without moving it.
+                    // Keep the sequential ID slot but release the raw mesh
+                    // immediately rather than retaining a second entire model.
+                    source = scene::Mesh{};
                 }
             }
             return ids;
@@ -875,7 +879,6 @@ namespace openusd
             report("Importing meshes");
             for (const UsdPrim &prim : index.meshes) {
                 check_cancel();
-                ++groups_done;
                 if ((groups_done & 31u) == 0u) report("Importing meshes");
                 UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
                 UsdGeomMesh sourceMesh(sourcePrim);
@@ -887,7 +890,7 @@ namespace openusd
                 if (needs_placement_bounds) {
                     placement = placement_bounds(
                         bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(), world);
-                    if (!selected(region, exclude, placement)) continue;
+                    if (!selected(region, exclude, placement)) { ++groups_done; continue; }
                 }
                 observe(world, 0u);
                 const auto before = emitted_instances;
@@ -897,6 +900,7 @@ namespace openusd
                 add_instance(data, meshIds, world,
                     instance_receiver, emitted_instances);
                 observe(world, emitted_instances != before ? 1u : 2u);
+                ++groups_done;
             }
 
             for (const auto &instancer : index.instancers)
