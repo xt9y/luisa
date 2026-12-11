@@ -883,12 +883,15 @@ namespace openusd
             // this visualization-only prepass to reject geometry.
             if (observer && observer->placement && !bounded_region) {
                 uint64_t mapped = 0u;
-                observer->progress ? observer->progress("Mapping source placement origins", mapped, groups_total, 0u, 0u) : void();
+                auto report_mapping = [&] {
+                    if (observer->progress) observer->progress("Mapping source placement origins", mapped, groups_total, 0u, 0u);
+                };
+                report_mapping();
                 for (const auto &prim : index.meshes) {
                     check_cancel();
                     const auto world = xforms.GetLocalToWorldTransform(prim) * conversion;
                     observe(world, 3u);
-                    if ((++mapped & 63u) == 0u) observer->progress ? observer->progress("Mapping source placement origins", mapped, groups_total, 0u, 0u) : void();
+                    if ((++mapped & 63u) == 0u) report_mapping();
                 }
                 for (const auto &instancer : index.instancers) {
                     check_cancel();
@@ -905,7 +908,7 @@ namespace openusd
                         }
                     }
                     ++mapped;
-                    if (observer->progress) observer->progress("Mapping source placement origins", mapped, groups_total, 0u, 0u);
+                    report_mapping();
                 }
             }
             report("Importing meshes");
@@ -1205,7 +1208,7 @@ namespace openusd
                                     instance_receiver, emitted_instances);
                         }
                         observe(world, emitted_instances != before ? 1u : 2u);
-                        if ((local & 1023u) == 0u) report("Importing point instances", processed_points + local, protoIndices.size());
+                        if ((local & 1023u) == 0u) report("Importing point instances", processed_points + local + 1u, protoIndices.size());
                     }
                     processed_points += candidates.size();
                     candidates.clear();
