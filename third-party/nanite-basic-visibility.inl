@@ -379,9 +379,9 @@
                     Float3 c=abs(local.xyz());
                     Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
                         dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
-                    bound.w+=1.e-4f+1.e-5f*max(m,bound.w);
-                    if_((m<FLT_MAX)&(bound.w<FLT_MAX),[&]{
-                        keep=in_frustum(bound,eye,fwd,right,up);
+                    Float radius=bound.w+1.e-4f+1.e-5f*max(m,bound.w);
+                    if_((m<FLT_MAX)&(radius<FLT_MAX),[&]{
+                        keep=in_frustum(make_float4(bound.xyz(),radius),eye,fwd,right,up);
                     });
                 });
                 if_(keep,[&]{
@@ -407,7 +407,7 @@
         });
     });
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
-        coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
+        coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_args,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
