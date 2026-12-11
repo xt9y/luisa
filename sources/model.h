@@ -286,6 +286,9 @@ namespace model
             }
 
             if (spool) {
+                // Source composition no longer participates in the archive
+                // pack/index pass. Release it before reading spool ranges.
+                if (complete_world) _reader->release_stage();
                 if (_load_progress) _load_progress("Finalizing disk-backed placements", 0u, 0u);
                 spool->finish(*built->data, _checkpoint);
                 spool.reset();
