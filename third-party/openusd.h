@@ -127,6 +127,7 @@ void register_plugins(const char *executable);
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -789,6 +790,8 @@ namespace openusd
         struct StageIndex {
             bool traversed{};
             std::vector<UsdPrim> meshes;
+            // Immutable world bounds, filled lazily for regional queries.
+            std::vector<std::optional<PlacementBounds>> mesh_bounds;
             std::vector<UsdGeomPointInstancer> instancers;
             std::unordered_set<std::string> validated;
             // Conservative static world bounds per point-instancer group.
@@ -854,27 +857,41 @@ namespace openusd
             auto &index = stage_index ? *stage_index : local_index;
             if (!index.traversed) {
                 std::unordered_set<std::string> pointPrototypeRoots;
+                std::vector<UsdPrim> meshes;
+                std::vector<UsdGeomPointInstancer> instancers;
+                size_t visited = 0u;
+                // One stage traversal, not two. Keep partial discovery local
+                // until it completes so cancellation never poisons the index.
                 for (const UsdPrim &prim : UsdPrimRange(
                          stage->GetPseudoRoot(), UsdTraverseInstanceProxies())) {
-                    UsdGeomPointInstancer instancer(prim);
-                    if (!instancer) continue;
-                    index.instancers.emplace_back(instancer);
-                    SdfPathVector prototypes;
-                    instancer.GetPrototypesRel().GetTargets(&prototypes);
-                    for (const auto &path : prototypes)
-                        pointPrototypeRoots.insert(path.GetString());
+                    if ((++visited & 1023u) == 0u) check_cancel();
+                    if (UsdGeomPointInstancer instancer{prim}; instancer) {
+                        instancers.emplace_back(instancer);
+                        SdfPathVector prototypes;
+                        instancer.GetPrototypesRel().GetTargets(&prototypes);
+                        for (const auto &path : prototypes)
+                            pointPrototypeRoots.insert(path.GetString());
+                    }
+                    if (UsdGeomMesh(prim)) meshes.push_back(prim);
                 }
-                for (const UsdPrim &prim : UsdPrimRange(
-                         stage->GetPseudoRoot(), UsdTraverseInstanceProxies())) {
-                    if (!UsdGeomMesh(prim)) continue;
-                    bool isPointPrototype = false;
-                    for (const auto &root : pointPrototypeRoots)
-                        if (prim.GetPath().HasPrefix(SdfPath(root))) {
-                            isPointPrototype = true;
-                            break;
-                        }
-                    if (!isPointPrototype) index.meshes.push_back(prim);
+                if (!pointPrototypeRoots.empty()) {
+                    meshes.erase(std::remove_if(meshes.begin(), meshes.end(),
+                        [&](const UsdPrim &prim) {
+                            if ((++visited & 1023u) == 0u) check_cancel();
+                            // A mesh is a point prototype iff its path or one
+                            // of its ancestors is a prototype root.
+                            for (auto path = prim.GetPath(); !path.IsEmpty();
+                                 path = path.GetParentPath()) {
+                                if (pointPrototypeRoots.count(path.GetString())) return true;
+                                if (path == SdfPath::AbsoluteRootPath()) break;
+                            }
+                            return false;
+                        }), meshes.end());
                 }
+                check_cancel();
+                index.mesh_bounds.resize(meshes.size());
+                index.meshes = std::move(meshes);
+                index.instancers = std::move(instancers);
                 index.traversed = true;
             }
 
@@ -914,21 +931,27 @@ namespace openusd
                 }
             }
             report("Importing meshes");
-            for (const UsdPrim &prim : index.meshes) {
+            for (size_t mesh_index = 0; mesh_index < index.meshes.size(); ++mesh_index) {
                 check_cancel();
                 if ((groups_done & 31u) == 0u) report("Importing meshes");
+                const auto &prim = index.meshes[mesh_index];
+                PlacementBounds placement{};
+                if (needs_placement_bounds) {
+                    auto &cached = index.mesh_bounds[mesh_index];
+                    if (!cached) {
+                        const auto world = xforms.GetLocalToWorldTransform(prim) * conversion;
+                        cached = placement_bounds(
+                            bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(), world);
+                    }
+                    placement = *cached;
+                    if (!selected(region, exclude, placement)) { ++groups_done; continue; }
+                }
                 UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
                 UsdGeomMesh sourceMesh(sourcePrim);
                 if (!sourceMesh)
                     throw std::runtime_error("USD instance proxy has no source mesh: " +
                                              prim.GetPath().GetString());
                 const auto world = xforms.GetLocalToWorldTransform(prim) * conversion;
-                PlacementBounds placement{};
-                if (needs_placement_bounds) {
-                    placement = placement_bounds(
-                        bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(), world);
-                    if (!selected(region, exclude, placement)) { ++groups_done; continue; }
-                }
                 observe(world, 0u);
                 const auto before = emitted_instances;
                 auto meshIds = import_mesh_and_deliver(
@@ -948,6 +971,30 @@ namespace openusd
                     const auto cached = index.point_group_bounds.find(instancer_key);
                     if (cached != index.point_group_bounds.end() &&
                         !intersects(*region, cached->second)) { ++groups_done; continue; }
+                    // USD's authored extent is the local bound of the
+                    // instancer. Reject remote groups before reading their
+                    // potentially enormous point/prototype arrays. Missing
+                    // or invalid extents fall through to the exact path.
+                    const auto extent_attr = instancer.GetExtentAttr();
+                    VtVec3fArray extent;
+                    if (extent_attr.HasAuthoredValueOpinion() &&
+                        extent_attr.Get(&extent, UsdTimeCode::Default()) &&
+                        extent.size() == 2u) {
+                        const auto &lo = std::as_const(extent)[0];
+                        const auto &hi = std::as_const(extent)[1];
+                        bool valid = true;
+                        for (unsigned axis = 0; axis < 3u; ++axis)
+                            valid = valid && std::isfinite(lo[axis]) &&
+                                std::isfinite(hi[axis]) && lo[axis] <= hi[axis];
+                        if (valid) {
+                            const auto world = xforms.GetLocalToWorldTransform(instancer.GetPrim()) * conversion;
+                            const auto box = placement_bounds(GfRange3d(GfVec3d(lo), GfVec3d(hi)), world);
+                            if (box.valid && !intersects(*region, box)) {
+                                ++groups_done;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 report("Reading point instancer");
                 VtIntArray protoIndices;
