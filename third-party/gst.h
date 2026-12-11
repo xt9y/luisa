@@ -60,6 +60,8 @@ struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
     uint32_t directions=0, patches=0, native_patches=0, coefficients=0, max_probe=1;
     uint64_t coverage_seeds=0, seed_budget_misses=0, seed_subdivision_limits=0, unresolved_seeds=0;
+    uint64_t geometry_supports=0;
+    double geometry_area=0.,projected_area=0.;
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
     uint64_t visibility_triangles=0,visibility_bytes=0;
     bool visibility_available=false;
@@ -88,7 +90,7 @@ struct Projection {
 };
 struct Patch {
     uint32_t key,material;
-    double area=0.,sun=0.;
+    double area=0.,sun=0.,geometry_area=0.;
     V position_sum{},normal_sum{},anchor{},anchor_normal{};
 };
 
@@ -299,6 +301,47 @@ struct Transport {
             it->second+=a==b?2.*w:w;
         };
         visit([&](const Triangle &){++t.stats.triangles;});
+        // Allocate geometry-first supports before angular transport integration.
+        // Every leaf contributes a centroid, vertices and both oriented sides.
+        visit([&](const Triangle &tri){
+            V n=cross(tri.b-tri.a,tri.c-tri.a);
+            const double n2=dot(n,n);
+            if(!finite(tri.a)||!finite(tri.b)||!finite(tri.c)||!std::isfinite(n2)||n2<1.e-30)return;
+            n=unit(n);
+            auto add=[&](V p,double area){
+                for(uint32_t side=0;side<2;++side){
+                    V nn=side?n*(-1.):n;
+                    uint32_t k=t.key(p,axis(nn),nn);
+                    uint64_t id=(uint64_t(tri.material)<<32)|k;
+                    auto found=ids.find(id);
+                    if(found!=ids.end()){
+                        t.patches[found->second].geometry_area+=area;continue;
+                    }
+                    if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;continue;}
+                    uint32_t i=uint32_t(t.patches.size());
+                    ids.emplace(id,i);t.patches.push_back({k,tri.material});
+                    t.patches.back().anchor=p-t.lo;
+                    t.patches.back().anchor_normal=nn;
+                    t.patches.back().geometry_area=area;
+                    ++t.stats.geometry_supports;
+                }
+            };
+            auto subdivide=[&](auto &&self,V a,V b,V c,uint32_t depth)->void{
+                if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;return;}
+                V ab=b-a,bc=c-b,ca=a-c;
+                double x=dot(ab,ab),y=dot(bc,bc),z=dot(ca,ca);
+                if(std::max({x,y,z})<=t.cell*t.cell*.25||depth>=20u){
+                    if(depth>=20u)++t.stats.seed_subdivision_limits;
+                    V cross_n=cross(b-a,c-a);
+                    double area=.5*std::sqrt(dot(cross_n,cross_n));
+                    add((a+b+c)*(1./3.),area);add(a,0.);add(b,0.);add(c,0.);return;
+                }
+                if(x>=y&&x>=z){V m=(a+b)*.5;self(self,a,m,c,depth+1);self(self,m,b,c,depth+1);}
+                else if(y>=z){V m=(b+c)*.5;self(self,a,b,m,depth+1);self(self,a,m,c,depth+1);}
+                else {V m=(c+a)*.5;self(self,a,b,m,depth+1);self(self,m,b,c,depth+1);}
+            };
+            subdivide(subdivide,tri.a,tri.b,tri.c,0u);
+        });
         struct Hit {float z,nx,ny,nz;uint32_t key,material;bool front;};
         size_t pixels=size_t(config.footprint)*config.footprint;
         std::vector<Hit> hits(pixels*config.layers);
@@ -499,7 +542,7 @@ struct Transport {
             t.raster(ip,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V,V){
                 if(!sun_count[px]||!tied(z,sun_depth[px]))return;
                 auto it=ids.find((uint64_t(m)<<32)|(f?key:key^(1u<<18u)));
-                if(it!=ids.end())
+                if(it!=ids.end()&&t.patches[it->second].area>0.)
                     t.patches[it->second].sun+=ip.dx*ip.dy/(4.*pi*double(sun_count[px]));
                 else ++t.stats.unmapped_sun_samples;
             });
@@ -508,46 +551,36 @@ struct Transport {
             // A geometry/coverage failure must not masquerade as working GI.
             throw std::runtime_error("GST: no resolved surface footprints in imported scene");
         }
-        t.stats.native_patches=uint32_t(t.patches.size());
-        // Geometry-driven receiver coverage. Subdivide only triangles spanning
-        // more than half a cell; every leaf contributes a centroid and both sides.
-        // Seed-only supports never change the reciprocal transport operator.
-        visit([&](const Triangle &tri){
-            V n=cross(tri.b-tri.a,tri.c-tri.a);
-            const double n2=dot(n,n);
-            if(!finite(tri.a)||!finite(tri.b)||!finite(tri.c)||!std::isfinite(n2)||n2<1.e-30)return;
-            n=unit(n);
-            auto add=[&](V p){
-                for(uint32_t side=0;side<2;++side){
-                    V nn=side?n*(-1.):n;
-                    uint32_t k=t.key(p,axis(nn),nn);
-                    uint64_t id=(uint64_t(tri.material)<<32)|k;
-                    if(ids.find(id)!=ids.end())continue;
-                    if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;continue;}
-                    uint32_t i=uint32_t(t.patches.size());
-                    ids.emplace(id,i);t.patches.push_back({k,tri.material});
-                    t.patches.back().anchor=p-t.lo;
-                    t.patches.back().anchor_normal=nn;
-                    ++t.stats.coverage_seeds;
-                }
-            };
-            auto subdivide=[&](auto &&self,V a,V b,V c,uint32_t depth)->void{
-                if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;return;}
-                V ab=b-a,bc=c-b,ca=a-c;
-                double x=dot(ab,ab),y=dot(bc,bc),z=dot(ca,ca);
-                if(std::max({x,y,z})<=t.cell*t.cell*.25||depth>=20u){
-                    if(depth>=20u)++t.stats.seed_subdivision_limits;
-                    add((a+b+c)*(1./3.));add(a);add(b);add(c);return;
-                }
-                if(x>=y&&x>=z){V m=(a+b)*.5;self(self,a,m,c,depth+1);self(self,m,b,c,depth+1);}
-                else if(y>=z){V m=(b+c)*.5;self(self,a,b,m,depth+1);self(self,a,m,c,depth+1);}
-                else {V m=(c+a)*.5;self(self,a,b,m,depth+1);self(self,m,b,c,depth+1);}
-            };
-            subdivide(subdivide,tri.a,tri.b,tri.c,0u);
-        });
+        // Native supports must occupy the first contiguous range for the
+        // repair pass. Reindex edges after the geometry-first integration.
+        std::vector<uint32_t> remap(t.patches.size());
+        std::vector<Patch> ordered;ordered.reserve(t.patches.size());
+        for(uint32_t pass=0;pass<2u;++pass){
+            for(uint32_t i=0;i<t.patches.size();++i){
+                const auto &p=t.patches[i];
+                if((p.area>0.)!=(pass==0u))continue;
+                remap[i]=uint32_t(ordered.size());ordered.push_back(p);
+                t.stats.geometry_area+=p.geometry_area;t.stats.projected_area+=p.area;
+            }
+            if(pass==0u)t.stats.native_patches=uint32_t(ordered.size());
+        }
+        t.patches.swap(ordered);std::vector<Patch>().swap(ordered);
+        t.stats.coverage_seeds=t.patches.size()-t.stats.native_patches;
+        if(!t.stats.native_patches)throw std::runtime_error("GST: no sampled transport supports");
+        std::unordered_map<uint64_t,uint32_t>().swap(ids);
+        // Keep pairs in old indexing until the sorted CSR build below.
+        std::fprintf(stderr,"GST: geometry-first %llu supports, %u sampled, %llu unsampled; geometric/projected area %.6g / %.6g\n",
+            (unsigned long long)t.stats.geometry_supports,t.stats.native_patches,
+            (unsigned long long)t.stats.coverage_seeds,t.stats.geometry_area,t.stats.projected_area);
         const uint32_t n=uint32_t(t.patches.size());
         t.row.assign(size_t(n)+1,0);
-        std::vector<std::pair<uint64_t,double>> sorted(edges.begin(),edges.end());
+        std::vector<std::pair<uint64_t,double>> sorted;sorted.reserve(edges.size());
+        for(auto [k,w]:edges){
+            uint32_t a=remap[uint32_t(k>>32)],b=remap[uint32_t(k)];
+            if(a>b)std::swap(a,b);
+            sorted.emplace_back((uint64_t(a)<<32)|b,w);
+        }
+        std::vector<uint32_t>().swap(remap);
         std::unordered_map<uint64_t,double>().swap(edges);
         std::unordered_map<uint64_t,uint32_t>().swap(ids);
         std::sort(sorted.begin(),sorted.end(),[](auto &a,auto &b){return a.first<b.first;});
@@ -1023,7 +1056,7 @@ public:
         // boundaries. Prune cells by their lower distance bound.
         const uint32_t side=realtime?(wide?5u:3u):(wide?7u:5u);
         const float radius=realtime?(wide?2.35f:1.25f):(wide?2.75f:1.55f);
-        const float plane_limit=wide?.17f:.12f;
+        const float plane_limit=wide?.14f:.10f;
         for(auto j:lcompute::dynamic_range(side*side*side)){
             Float3 c=base+lcompute::make_float3(cast<float>(j%side)-float(side/2u),
                 cast<float>((j/side)%side)-float(side/2u),cast<float>(j/(side*side))-float(side/2u));
