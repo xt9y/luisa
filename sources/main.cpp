@@ -106,6 +106,7 @@ namespace init
     world_archive::BasicAxes RENDER_AXES{2u,2u,2u};
     std::array<float,3> RENDER_CENTER{};
     bool CHUNKS_FROZEN=false,SHOW_RENDER_CHUNKS=false,SHOW_STREAM_CHUNKS=false;
+    bool CHUNK_RADIUS_EDITING=false;
     bool SHOW_CHUNK_BORDERS = false;
     static ChunkWindow stream_window(const std::array<float,3> &position) {
         world_archive::BasicAxes axes{RENDER_AXES[0]+1u,RENDER_AXES[1]+1u,RENDER_AXES[2]+1u};
@@ -666,15 +667,18 @@ namespace renderer
             ImGui::TextDisabled("%s",init::CHUNKS_FROZEN?"Frozen":"Following camera");
             const int limit=init::BASIC_COMPLETE_ARCHIVE?512:16;
             ImGui::BeginDisabled(init::CHUNKS_FROZEN);
+            init::CHUNK_RADIUS_EDITING=false;
             int base=int(init::CHUNK_RADIUS);
             if(ImGui::SliderInt("Render radius (chunks)",&base,1,limit)) {
                 init::CHUNK_RADIUS=uint32_t(base);
                 init::RENDER_AXES.fill(uint32_t(base));
             }
+            init::CHUNK_RADIUS_EDITING|=ImGui::IsItemActive();
             const char *axis_labels[]={"Radius X (chunks)","Radius Y (chunks)","Radius Z (chunks)"};
             for(unsigned k=0;k<3;++k) {
                 int value=int(init::RENDER_AXES[k]);
                 if(ImGui::SliderInt(axis_labels[k],&value,1,limit))init::RENDER_AXES[k]=uint32_t(value);
+                init::CHUNK_RADIUS_EDITING|=ImGui::IsItemActive();
             }
             if(ImGui::Button("Reset to sphere"))init::RENDER_AXES.fill(init::CHUNK_RADIUS);
             ImGui::EndDisabled();
@@ -1165,7 +1169,7 @@ static void service_basic_region()
     const ChunkWindow target=stream_window(wanted);
     if (FAILED_WINDOW && *FAILED_WINDOW!=target) FAILED_WINDOW.reset();
     if(REGION_JOB.valid()&&REGION_CANCEL&&
-        (CHUNKS_FROZEN||REQUEST_WINDOW.axes!=target.axes))
+        (CHUNKS_FROZEN||(!CHUNK_RADIUS_EDITING&&REQUEST_WINDOW.axes!=target.axes)))
         REGION_CANCEL->store(true,std::memory_order_relaxed);
 
     // Keep the resident snapshot visible during movement. The fragment
@@ -1222,7 +1226,7 @@ static void service_basic_region()
             }
         }
     }
-    if(!CHUNKS_FROZEN&&(!BASIC_REGION_READY||ACTIVE_WINDOW!=target)&&!REGION_JOB.valid()&&!FAILED_WINDOW)
+    if(!CHUNKS_FROZEN&&!CHUNK_RADIUS_EDITING&&(!BASIC_REGION_READY||ACTIVE_WINDOW!=target)&&!REGION_JOB.valid()&&!FAILED_WINDOW)
         request_region(target,wanted,false);
 }
 
