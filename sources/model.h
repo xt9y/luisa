@@ -19,6 +19,7 @@
 #define NANITE_IMPLEMENTATION
 #include <nanite.h>
 #undef NANITE_IMPLEMENTATION
+#include "sources/world_archive.h"
 
 #define OPENUSD_IMPLEMENTATION
 #include <openusd.h>
@@ -368,6 +369,14 @@ namespace model
 
     public:
         explicit Scene(std::string path) : _path(std::move(path)) {}
+        // Frozen archive already contains compiled hierarchies and spatial
+        // metadata; no USD reader or mesh compilation is involved.
+        explicit Scene(NaniteScene archived) : _nanite(std::move(archived)) {
+            if (!_nanite || !_nanite->prepared || !_nanite->data->archive_backing)
+                throw std::runtime_error("Invalid prepared archive scene");
+            for (const auto &chunk : _nanite->data->chunks)
+                _added += chunk.instances.size() + chunk.assemblies.size();
+        }
         Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region,
               std::shared_ptr<const Scene> previous = {},
               std::function<void()> checkpoint = {}, float spatial_chunk_size = 2.f)
