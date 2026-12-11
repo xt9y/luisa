@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 9u; // finer, double-sided world voxel proxies
+    inline constexpr uint32_t version = 10u; // exact 3D source-only chunk archive
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -252,132 +252,6 @@ namespace world_archive {
         a.vec(v.benchmark_indices);
 #endif
     }
-    template<class A> void assembly(A &a, Assembly &v) {
-        a.vec(v.parts); a.vec(v.proxy_parts);
-        a.values(v.bounds_center, v.bounds_extent, v.group_state_count,
-                 v.proxy_group_state_count, v.root_work_count, v.proxy_root_work_count,
-                 v.proxy_source_error, v.proxy_only);
-    }
-    template<class A> void chunk(A &a, Chunk &v) {
-        a.placements(v.instances, v.mapped_instances);
-        a.placements(v.assemblies, v.mapped_assemblies);
-        a.placements(v.archive_candidate_bounds, v.mapped_candidate_bounds);
-        a.placements(v.archive_candidate_costs, v.mapped_candidate_costs);
-        a.scalar(v.archive_aggregate_bounds);
-        a.vec(v.world_children);
-        a.placements(v.archive_root_meshes, v.mapped_root_meshes);
-        a.values(v.aggregate_instance, v.aggregate_assembly, v.aggregate_error,
-                 v.aggregate_proxy_bytes, v.output_part_bound, v.group_state_bound,
-                 v.root_work_bound, v.aggregate_output_part_bound,
-                 v.aggregate_group_state_bound, v.aggregate_root_work_bound,
-                 v.lo, v.hi, v.has_bounds);
-    }
-    inline void prepare_region_metadata(Scene &s, Chunk &chunk) {
-        build_candidate_block_bounds(s, chunk,
-            chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
-        chunk.archive_candidate_costs.resize(chunk.archive_candidate_bounds.size());
-        for (size_t block = 0; block < chunk.archive_candidate_costs.size(); ++block)
-            chunk.archive_candidate_costs[block] = candidate_block_cost(s, chunk, block);
-        // Deduplicate asset references, not authored instances. The
-        // list is used only for coarse-to-fine residency transitions.
-        if (chunk.world_children.empty() && !s.world_roots.empty()) {
-            std::set<uint> meshes;
-            for (const auto &instance : chunk.instances_view())
-                meshes.insert(instance.mesh);
-            std::set<uint> assemblies;
-            for (const auto &instance : chunk.assemblies_view())
-                assemblies.insert(instance.assembly);
-            for (uint id : assemblies) {
-                const auto &a = s.assemblies[id];
-                for (const auto &part : a.parts) meshes.insert(part.mesh);
-                for (const auto &part : a.proxy_parts) meshes.insert(part.mesh);
-            }
-            chunk.archive_root_meshes.assign(meshes.begin(), meshes.end());
-        }
-
-    }
-    template<class A> void scene(A &a, Scene &s) {
-        a.values(s.spatial_proxy_bytes, s.shared_assembly_part_count,
-                 s.shared_instance_count, s.spatial_chunk_size,
-                 s.lo, s.hi, s.source_triangles, s.stored_triangles);
-        a.seq(s.assets, [](auto &ar, auto &v) { asset(ar, v); });
-        a.seq(s.assemblies, [](auto &ar, auto &v) { assembly(ar, v); });
-        a.seq(s.chunks, [&](auto &ar, auto &v) {
-            if constexpr (std::is_same_v<A, Writer>) {
-                // Bake one region at a time, then immediately release its
-                // temporary block metadata rather than keeping all in RAM.
-                prepare_region_metadata(s, v);
-            }
-            chunk(ar, v);
-            if constexpr (std::is_same_v<A, Writer>) {
-                std::vector<float4>().swap(v.archive_candidate_bounds);
-                std::vector<CandidateCost>().swap(v.archive_candidate_costs);
-                std::vector<uint>().swap(v.archive_root_meshes);
-            }
-        });
-        a.vec(s.shared_mesh_usage);
-        a.cells(s.spatial_chunks);
-        a.vec(s.world_roots);
-        a.vec(s.clusters); a.vec(s.cluster_info); a.vec(s.cluster_bounds);
-        a.vec(s.cluster_cones); a.vec(s.groups); a.vec(s.group_bounds);
-        a.vec(s.group_errors); a.vec(s.parents); a.vec(s.nodes); a.vec(s.node_bounds);
-        a.seq(s.node_levels, [](auto &ar, auto &v) { ar.vec(v); });
-        a.seq(s.group_levels, [](auto &ar, auto &v) { ar.vec(v); });
-        a.vec(s.transforms); a.vec(s.transform_cone_valid); a.vec(s.colors);
-#if NANITE_DEBUG_TIMING
-        a.vec(s.benchmark_instances);
-#endif
-        // Payload bytes are the last section. Reader only advances over
-        // these byte ranges; detail pages are faulted in by Residency.
-        a.seq(s.pages, [](auto &ar, auto &v) { ar.page(v); });
-    }
-
-    inline void write(const std::string &path, nanite_scene &source, const std::function<void()> &checkpoint = {}) {
-        check(source.prepared && source.sealed && !source.failed &&
-              !source.data->archive_backing, "Archive requires a freshly compiled world");
-        check(std::endian::native == std::endian::little, "Archive requires little endian");
-        auto target = std::filesystem::path(path);
-        auto temporary = target; temporary += ".tmp";
-        auto metadata = target; metadata += ".index.tmp";
-        try {
-            Writer w(metadata, temporary, checkpoint);
-            w.payload_scalar(magic); w.payload_scalar(version); w.payload_scalar(abi);
-            w.payload_scalar(source.data->spatial_chunk_size);
-            const auto offset_field = w.payload_offset();
-            w.payload_scalar(uint64_t(0));
-            scene(w, *source.data);
-            w.out.flush(); check(bool(w.out), "Archive flush failed");
-            w.out.close(); check(bool(w.out), "Archive close failed");
-            const auto index_offset = w.payload_offset();
-            std::ifstream index(metadata, std::ios::binary);
-            check(bool(index), "Cannot reopen archive index");
-            std::vector<char> transfer(1024u * 1024u);
-            while (index) {
-                if (checkpoint) checkpoint();
-                index.read(transfer.data(), std::streamsize(transfer.size()));
-                w.payload_bytes(transfer.data(), size_t(index.gcount()));
-            }
-            check(index.eof() && !index.bad(), "Archive index read failed");
-            index.close();
-            w.payload.seekp(std::streamoff(offset_field));
-            w.payload_scalar(index_offset);
-            w.payload.flush(); check(bool(w.payload), "Archive payload flush failed");
-            w.payload.close(); check(bool(w.payload), "Archive payload close failed");
-            std::filesystem::remove(metadata);
-#ifdef _WIN32
-            check(MoveFileExW(temporary.wstring().c_str(), target.wstring().c_str(),
-                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0,
-                  "Cannot publish Nanite world archive");
-#else
-            std::filesystem::rename(temporary, target);
-#endif
-        } catch (...) {
-            std::error_code ec; std::filesystem::remove(temporary, ec);
-            std::filesystem::remove(metadata, ec);
-            throw;
-        }
-    }
-
     inline bool current(const std::string &path, const std::string &source, float chunk_size) {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -401,69 +275,235 @@ namespace world_archive {
         return bool(in) && m == magic && v == version && stamp == abi && size == chunk_size;
     }
 
-    inline std::shared_ptr<nanite_scene> read(const std::string &path) {
-        check(std::endian::native == std::endian::little, "Archive requires little endian");
-        auto mapping = map(path);
-        Reader r{mapping.data, mapping.size};
-        uint64_t m{}; uint32_t v{};
-        std::array<uint32_t, abi.size()> stamp{};
-        r.values(m, v, stamp);
-        check(m == magic && v == version && stamp == abi,
-              "Incompatible Nanite world archive; rebuild it with this executable");
-        float chunk_size{};
-        r.scalar(chunk_size);
-        uint64_t index_offset{};
-        r.scalar(index_offset);
-        check(index_offset >= size_t(r.p - mapping.data) && index_offset < mapping.size,
-              "Invalid archive index offset");
-        r.p = mapping.data + size_t(index_offset);
-        r.remaining = mapping.size - size_t(index_offset);
-        r.payload_base = mapping.data;
-        r.payload_limit = size_t(index_offset);
-        auto result = std::shared_ptr<nanite_scene>(nanite_scene_create(), nanite_scene_destroy);
-        check(bool(result), "Cannot allocate Nanite archive scene");
-        result->data->archive_backing = mapping.owner;
-        scene(r, *result->data);
-        check(r.remaining == 0u, "Unexpected bytes in Nanite world archive");
-        const auto &s = *result->data;
-        check(!s.pages.empty() && !s.chunks.empty() &&
-              s.shared_mesh_usage.size() == s.assets.size() &&
-              std::isfinite(s.spatial_chunk_size) && s.spatial_chunk_size > 0.f &&
-              chunk_size == s.spatial_chunk_size,
-              "Invalid Nanite world archive metadata");
-        for (const auto &[cell, id] : s.spatial_chunks) {
-            (void)cell; check(id < s.chunks.size(), "Invalid archive cell index");
-        }
-        // Parents are emitted after children. Enforce an acyclic forest
-        // and exactly one incoming edge for every non-root chunk.
-        if (!s.world_roots.empty()) {
-            std::vector<uint8_t> incoming(s.chunks.size(), 0u);
-            for (size_t id = 0; id < s.chunks.size(); ++id) {
-                for (uint child : s.chunks[id].world_children) {
-                    check(child < id && !incoming[child], "Invalid HLOD child index");
-                    incoming[child] = 1u;
-                }
-            }
-            for (uint root : s.world_roots) {
-                check(root < s.chunks.size() && !incoming[root], "Invalid HLOD root index");
-                incoming[root] = 1u;
-            }
-            for (auto v : incoming) check(v == 1u, "Unreachable HLOD region");
-        }
-        for (const auto &chunk : s.chunks)
-            for (uint mesh : chunk.root_meshes_view())
-                check(mesh < s.assets.size(), "Invalid region root asset ID");
-        size_t pinned_bytes = 0u;
-        for (const auto &page : s.pages) if (page.world_pinned) {
-            check(page.pinned && page.count <= (8u*1024u*1024u - pinned_bytes) /
-                (WORDS_PER_CLUSTER * sizeof(uint4)), "Invalid world root page budget");
-            pinned_bytes += size_t(page.count) * WORDS_PER_CLUSTER * sizeof(uint4);
-        }
-        for (const auto &asset : s.assets)
-            check(asset.page_base <= s.pages.size() &&
-                  asset.groups.size() <= s.pages.size() - asset.page_base,
-                  "Invalid archive page range");
-        result->prepared = result->sealed = true;
+    // Basic archive: only two sorted, memory-mapped directories are opened
+    // at startup. No whole-world mesh, page, or placement metadata is
+    // deserialized. Selected cell records reference source-only mesh pages.
+    struct BasicPageRecord {
+        uint64_t offset{}, size{};
+        uint32_t count{};
+    };
+    struct BasicAssetRecord {
+        uint64_t cluster_offset{}, cluster_count{}, page_offset{}, page_count{};
+        uint32_t material{};
+        std::array<float,4> color{};
+    };
+    struct BasicCellRecord {
+        std::array<int64_t,3> cell{};
+        uint64_t offset{}, count{};
+    };
+    struct BasicIndex {
+        uint64_t asset_offset{}, asset_count{}, cell_offset{}, cell_count{};
+    };
+    template<class T> uint64_t basic_write_span(Writer &w, std::span<const T> items) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        const auto offset=w.payload_offset();
+        const size_t padding=(alignof(T)-offset%alignof(T))%alignof(T);
+        const std::array<unsigned char,64> zeros{};
+        static_assert(alignof(T)<=64u);
+        w.payload_bytes(zeros.data(),padding);
+        const auto result=w.payload_offset();
+        w.payload_bytes(items.data(),items.size_bytes());
         return result;
+    }
+    inline void write_basic(const std::string &path,nanite_scene &source,
+                            const std::function<void()> &checkpoint={}) {
+        check(source.prepared && source.sealed && !source.failed &&
+              !source.data->archive_backing,"Basic archive requires a cooked source");
+        check(std::endian::native==std::endian::little,"Archive requires little endian");
+        const auto &s=*source.data;
+        auto target=std::filesystem::path(path);
+        auto temporary=target;temporary+=".tmp";
+        auto scratch=target;scratch+=".index.tmp";
+        try {
+            Writer w(scratch,temporary,checkpoint);
+            w.payload_scalar(magic);w.payload_scalar(version);w.payload_scalar(abi);
+            w.payload_scalar(s.spatial_chunk_size);
+            const auto offset_field=w.payload_offset();
+            w.payload_scalar(uint64_t(0));
+            std::vector<BasicAssetRecord> assets(s.assets.size());
+            for(size_t id=0;id<s.assets.size();++id) {
+                if(checkpoint)checkpoint();
+                if(!s.shared_mesh_usage[id])continue;
+                const auto &a=s.assets[id];
+                auto &record=assets[id];
+                check(a.levels==1u && !a.voxel_proxy,"Unexpected LOD in basic archive");
+                for(const auto &c:a.clusters)check(c.refined==INVALID,"Unexpected refinement");
+                record.cluster_offset=basic_write_span(w,std::span<const Cluster>{a.clusters});
+                record.cluster_count=a.clusters.size();
+                record.material=a.material;
+                record.color={a.color.x,a.color.y,a.color.z,a.color.w};
+                std::vector<BasicPageRecord> pages;
+                pages.reserve(a.groups.size());
+                for(size_t i=0;i<a.groups.size();++i) {
+                    const auto &p=s.pages.at(a.page_base+i);
+                    check(p.pinned&&p.count&&p.bytes_size(),"Invalid source page");
+                    pages.push_back({w.payload_offset(),p.bytes_size(),p.count});
+                    w.payload_bytes(p.bytes_data(),p.bytes_size());
+                }
+                record.page_offset=basic_write_span(w,std::span<const BasicPageRecord>{pages});
+                record.page_count=pages.size();
+            }
+            std::vector<BasicCellRecord> cells;
+            cells.reserve(s.spatial_chunks.size());
+            for(const auto &[cell,id]:s.spatial_chunks) {
+                if(checkpoint)checkpoint();
+                const auto &c=s.chunks.at(id);
+                check(c.assemblies_view().empty()&&c.world_children.empty()&&
+                      c.aggregate_assembly==INVALID,"Unexpected aggregate in basic archive");
+                const auto placements=c.instances_view();
+                if(placements.empty())continue;
+                cells.push_back({cell,basic_write_span(w,placements),placements.size()});
+            }
+            BasicIndex index;
+            index.asset_offset=basic_write_span(w,std::span<const BasicAssetRecord>{assets});
+            index.asset_count=assets.size();
+            index.cell_offset=basic_write_span(w,std::span<const BasicCellRecord>{cells});
+            index.cell_count=cells.size();
+            const auto index_offset=w.payload_offset();
+            w.payload_scalar(index);
+            w.payload.seekp(std::streamoff(offset_field));
+            w.payload_scalar(index_offset);
+            w.payload.flush();check(bool(w.payload),"Basic archive flush failed");
+            w.payload.close();check(bool(w.payload),"Basic archive close failed");
+            w.out.close();
+            std::filesystem::remove(scratch);
+#ifdef _WIN32
+            check(MoveFileExW(temporary.wstring().c_str(),target.wstring().c_str(),
+                             MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0,
+                  "Cannot publish basic archive");
+#else
+            std::filesystem::rename(temporary,target);
+#endif
+            std::fprintf(stderr,"[chunks] wrote %zu occupied 3D cells, source-only geometry\n",cells.size());
+        } catch(...) {
+            std::error_code ec;
+            std::filesystem::remove(temporary,ec);std::filesystem::remove(scratch,ec);
+            throw;
+        }
+    }
+
+    struct BasicArchive {
+        Mapping mapping;
+        size_t payload_limit{};
+        float chunk_size{};
+        std::span<const BasicAssetRecord> assets;
+        std::span<const BasicCellRecord> cells;
+        template<class T> std::span<const T> span(uint64_t offset,uint64_t count) const {
+            check(offset<=payload_limit && offset%alignof(T)==0u &&
+                  count<=(payload_limit-size_t(offset))/sizeof(T),
+                  "Invalid basic archive record range");
+            return {reinterpret_cast<const T *>(mapping.data+size_t(offset)),size_t(count)};
+        }
+        const unsigned char *bytes(uint64_t offset,uint64_t count) const {
+            check(offset<=payload_limit&&count<=payload_limit-size_t(offset),
+                  "Invalid basic page range");
+            return mapping.data+size_t(offset);
+        }
+    };
+    inline std::shared_ptr<const BasicArchive> open_basic(const std::string &path) {
+        auto result=std::make_shared<BasicArchive>();
+        result->mapping=map(path);
+        Reader r{result->mapping.data,result->mapping.size};
+        uint64_t m{},index_offset{};uint32_t v{};
+        std::array<uint32_t,abi.size()> stamp{};
+        r.values(m,v,stamp,result->chunk_size,index_offset);
+        check(m==magic&&v==version&&stamp==abi&&std::isfinite(result->chunk_size)&&
+              result->chunk_size>0.f,"Incompatible basic chunk archive");
+        check(index_offset<=result->mapping.size&&
+              result->mapping.size-size_t(index_offset)==sizeof(BasicIndex),"Invalid basic archive index");
+        result->payload_limit=size_t(index_offset);
+        BasicIndex index{};
+        std::memcpy(&index,result->mapping.data+index_offset,sizeof(index));
+        result->assets=result->span<BasicAssetRecord>(index.asset_offset,index.asset_count);
+        result->cells=result->span<BasicCellRecord>(index.cell_offset,index.cell_count);
+        return result;
+    }
+    struct BasicSnapshot {
+        std::shared_ptr<nanite_scene> scene;
+        size_t placements{},cells{};
+    };
+    inline BasicSnapshot extract_basic(std::shared_ptr<const BasicArchive> archive,
+            std::array<int64_t,3> center,uint32_t radius,const nanite_config &config,
+            const std::function<void()> &checkpoint={}) {
+        auto result=std::shared_ptr<nanite_scene>(nanite_scene_create(),nanite_scene_destroy);
+        check(bool(result),"Cannot allocate basic snapshot");
+        auto &s=*result->data;
+        s.basic_flat=true;
+        // Hold mapping ownership, but do not enable archive streaming mode:
+        // every referenced page belongs to this snapshot and is pinned.
+        s.cook_backing=archive->mapping.owner;
+        s.spatial_chunk_size=archive->chunk_size;
+        struct Mesh {
+            uint page_base{};
+            std::span<const Cluster> clusters;
+            uint material{};
+            std::array<float,4> color{};
+        };
+        std::map<uint,Mesh> meshes;
+        uint64_t page_bytes=0u;
+        const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
+        const size_t cluster_budget=config.visible_cluster_capacity;
+        size_t placements=0u,cell_count=0u;
+        auto get_mesh=[&](uint id)->const Mesh& {
+            auto found=meshes.find(id);
+            if(found!=meshes.end())return found->second;
+            check(id<archive->assets.size(),"Invalid basic mesh ID");
+            const auto &a=archive->assets[id];
+            Mesh mesh{narrow(s.pages.size()),
+                archive->span<Cluster>(a.cluster_offset,a.cluster_count),a.material,a.color};
+            check(!mesh.clusters.empty()&&a.page_count,"Missing basic mesh data");
+            for(const auto &p:archive->span<BasicPageRecord>(a.page_offset,a.page_count)) {
+                check(p.count>0u&&p.size>0u,"Invalid basic page");
+                page_bytes+=uint64_t(p.count)*WORDS_PER_CLUSTER*sizeof(uint4);
+                if(page_bytes>byte_budget)
+                    throw std::runtime_error("Full-detail chunk sphere exceeds geometry memory budget; reduce render distance or increase NANITE_PAGE_POOL_MIB");
+                Page page;
+                page.count=p.count;page.pinned=true;
+                page.mapped_bytes=archive->bytes(p.offset,p.size);
+                page.mapped_size=size_t(p.size);
+                s.pages.push_back(std::move(page));
+            }
+            return meshes.emplace(id,mesh).first->second;
+        };
+        const int64_t r=radius;
+        const std::array<int64_t,3> lo{center[0]-r,center[1]-r,center[2]-r};
+        auto it=std::lower_bound(archive->cells.begin(),archive->cells.end(),lo,
+            [](const BasicCellRecord &a,const auto &b){return a.cell<b;});
+        for(;it!=archive->cells.end()&&it->cell[0]<=center[0]+r;++it) {
+            const auto &cell=it->cell;
+            const int64_t dx=cell[0]-center[0],dy=cell[1]-center[1],dz=cell[2]-center[2];
+            if(std::abs(dy)>r||std::abs(dz)>r||dx*dx+dy*dy+dz*dz>r*r)continue;
+            if(checkpoint)checkpoint();
+            ++cell_count;
+            for(const auto &p:archive->span<ChunkInstance>(it->offset,it->count)) {
+                const auto &mesh=get_mesh(p.mesh);
+                if(mesh.clusters.size()>cluster_budget-std::min(cluster_budget,s.clusters.size()))
+                    throw std::runtime_error("Full-detail chunk sphere exceeds cluster capacity; reduce render distance or increase NANITE_VISIBLE_CLUSTER_CAPACITY");
+                const uint instance_id=narrow(s.colors.size());
+                s.colors.push_back(f4(mesh.color[0],mesh.color[1],mesh.color[2],mesh.color[3]));
+                for(unsigned row=0;row<3;++row) {
+                    const auto *v=p.transform.data()+row*4u;
+                    s.transforms.push_back(f4(v[0],v[1],v[2],v[3]));
+                }
+                for(const auto &c:mesh.clusters) {
+                    check(c.refined==INVALID,"Unexpected simplified cluster");
+                    s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
+                    s.cluster_info.push_back(u4(c.triangles,instance_id,0u,mesh.material));
+                    s.source_triangles+=c.triangles;
+                }
+                ++placements;
+            }
+            const float size=archive->chunk_size;
+            const auto min=luisa::make_float3(float(cell[0]*size),float(cell[1]*size),float(cell[2]*size));
+            const auto max=min+luisa::make_float3(size);
+            s.lo=luisa::make_float3(std::min(s.lo.x,min.x),std::min(s.lo.y,min.y),std::min(s.lo.z,min.z));
+            s.hi=luisa::make_float3(std::max(s.hi.x,max.x),std::max(s.hi.y,max.y),std::max(s.hi.z,max.z));
+        }
+        s.stored_triangles=s.source_triangles;
+        result->prepared=result->sealed=true;
+        std::fprintf(stderr,"[chunks] center=(%lld,%lld,%lld) radius=%u occupied=%zu placements=%zu triangles=%zu geometry=%.2f MiB\n",
+            (long long)center[0],(long long)center[1],(long long)center[2],radius,
+            cell_count,placements,s.source_triangles,double(page_bytes)/1048576.);
+        return {std::move(result),placements,cell_count};
     }
 }

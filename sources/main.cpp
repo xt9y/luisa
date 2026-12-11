@@ -97,9 +97,10 @@ namespace init
     bool FULL_WORLD_STARTUP = false;
     bool WORLD_LOADED = false;
     bool ARCHIVE_MODE = false;
+    bool BASIC_REGION_READY = false;
     std::string ARCHIVE_PATH;
     float CHUNK_SIZE = 8.f;
-    uint32_t CHUNK_RADIUS = 64u;
+    uint32_t CHUNK_RADIUS = 2u; // small full-detail sphere, not an LOD distance
     bool SHOW_CHUNK_BORDERS = false;
     std::optional<openusd::PlacementBounds> WORLD_BOUNDS;
     ChunkWindow ACTIVE_WINDOW{}, REQUEST_WINDOW{};
@@ -195,10 +196,9 @@ namespace init
         return world_chunks::next_bounded_window(ACTIVE_WINDOW, player, CHUNK_RADIUS + 1u);
     }
 
-    // Storage cells are independent of the player's render-radius units.
-    // Avoid one archive header/unique aggregate per 8 m cube.
+    // Storage, loading and rendering use exactly the same 3D cells.
     static float archive_cell_size(float player_chunk_size) {
-        return std::max(64.f, player_chunk_size);
+        return player_chunk_size;
     }
 
     static void cook_world_archive(const std::string &source, const std::string &destination,
@@ -230,7 +230,7 @@ namespace init
         reader->release_stage();
         if (checkpoint) checkpoint();
         if (progress) progress->report("Writing compiled world archive");
-        world_archive::write(destination, *scene.get(), checkpoint);
+        world_archive::write_basic(destination, *scene.get(), checkpoint);
         std::fprintf(stderr, "[archive] wrote %s in %.1f ms\n", destination.c_str(),
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - begin).count());
@@ -302,45 +302,26 @@ namespace init
                 };
                 std::shared_ptr<model::Scene> scene;
                 if (!archive_path.empty()) {
-                    if (!world_archive::current(archive_path, path, archive_cell_size(size))) {
-                        if (!std::filesystem::is_regular_file(path))
-                            throw std::runtime_error("Archive missing or incompatible and source USD is unavailable");
-                        progress->report("Preparing world archive (first run or changed source)");
-                        auto_cook_world_archive(path, archive_path, size, checkpoint, progress);
-                    }
-                    checkpoint();
-                    progress->report("Mapping compiled Nanite world");
-                    auto archived = world_archive::read(archive_path);
-                    const auto &data = *archived->data;
-                    if (std::abs(data.spatial_chunk_size - archive_cell_size(size)) > 1.e-5f)
-                        throw std::runtime_error("Archive chunk size differs from NANITE_CHUNK_SIZE; rebuild archive");
-                    // Pick the nearest occupied cell without opening USD.
-                    if (!EXPLICIT_SPAWN && !data.spatial_chunks.empty()) {
-                        const auto origin = spawn;
-                        double best = std::numeric_limits<double>::infinity();
-                        for (const auto &[cell, id] : data.spatial_chunks) {
-                            const auto &chunk = data.chunks.at(id);
-                            if (!chunk.has_bounds) continue;
-                            const double dx = std::max({double(chunk.lo.x) - origin[0],
-                                double(origin[0]) - chunk.hi.x, 0.});
-                            const double dz = std::max({double(chunk.lo.z) - origin[2],
-                                double(origin[2]) - chunk.hi.z, 0.});
-                            const double dy = std::abs((double(chunk.lo.y) + chunk.hi.y) * .5 - origin[1]);
-                            const double distance = dx*dx + dz*dz + dy*dy;
-                            if (distance < best) {
-                                best = distance;
-                                // Archive storage cells and player cells use
-                                // different scales. Select within the actual
-                                // occupied bounds, then convert to player units.
-                                spawn[0] = std::clamp(origin[0], chunk.lo.x, chunk.hi.x);
-                                spawn[2] = std::clamp(origin[2], chunk.lo.z, chunk.hi.z);
-                                window.cell = world_chunks::cell_at(spawn[0], spawn[2], size);
-                                spawn[1] = chunk.lo.y + 1.7f;
-                            }
+                    auto archive=previous?previous->archive_source():nullptr;
+                    if (!archive) {
+                        if (!world_archive::current(archive_path,path,archive_cell_size(size))) {
+                            if (!std::filesystem::is_regular_file(path))
+                                throw std::runtime_error("Basic archive missing or incompatible and source USD is unavailable");
+                            progress->report("Partitioning original triangles into 3D chunks (one-time cook)");
+                            auto_cook_world_archive(path,archive_path,size,checkpoint,progress);
                         }
+                        checkpoint();
+                        progress->report("Mapping basic 3D cell directory");
+                        archive=world_archive::open_basic(archive_path);
                     }
-                    scene = std::make_shared<model::Scene>(std::move(archived));
-                    if (scene->empty()) throw std::runtime_error("Nanite world archive has no placements");
+                    if (archive->chunk_size!=size)
+                        throw std::runtime_error("Archive chunk size differs from configured chunk size");
+                    checkpoint();
+                    progress->report("Loading full-detail chunk sphere");
+                    auto snapshot=world_archive::extract_basic(archive,
+                        {window.cell.x,window.cell.y,window.cell.z},window.radius,config,checkpoint);
+                    scene=std::make_shared<model::Scene>(std::move(archive),
+                        std::move(snapshot.scene),snapshot.placements,snapshot.cells);
                 } else if (chunk_mode) {
                     if (!reader) {
                         progress->report("Opening USD stage");
@@ -627,7 +608,30 @@ namespace renderer
                 ImGui::SetClipboardText(pose);
             }
         }
-        ImGui::Text("Loader: %s", init::ARCHIVE_MODE ? "Cooked world" : "Legacy USD");
+        ImGui::Text("Loader: %s", init::ARCHIVE_MODE ? "Full-detail 3D chunks" : "Legacy USD");
+        if (init::ARCHIVE_MODE) {
+            const auto cell=world_chunks::cell_at(CAMERA->pos.x,CAMERA->pos.y,CAMERA->pos.z,init::CHUNK_SIZE);
+            ImGui::Text("Player chunk: %lld, %lld, %lld",(long long)cell.x,(long long)cell.y,(long long)cell.z);
+            ImGui::Text("Chunk: %.0f x %.0f x %.0f m",init::CHUNK_SIZE,init::CHUNK_SIZE,init::CHUNK_SIZE);
+            int radius=int(init::CHUNK_RADIUS);
+            if(ImGui::SliderInt("Render distance (chunks)",&radius,1,16))
+                init::CHUNK_RADIUS=uint32_t(radius);
+            ImGui::Text("Sphere radius: %.1f m",init::CHUNK_RADIUS*init::CHUNK_SIZE);
+            ImGui::Text("State: %s",init::REGION_STATUS.c_str());
+            if(init::BASIC_REGION_READY&&init::ACTIVE_SOURCE) {
+                ImGui::Text("Resident occupied cells: %zu",init::ACTIVE_SOURCE->loaded_cells());
+                ImGui::Text("Original triangles: %zu",init::NANITE->info.source_triangles);
+            }
+            if(init::NANITE->renderer) {
+                const auto &pages=init::NANITE->renderer->pages;
+                ImGui::Text("Resident pages: %zu / %zu",pages.resident_pages.size(),pages.scene.pages.size());
+            }
+            if(init::FAILED_WINDOW&&ImGui::Button("Retry chunk loading"))
+                init::FAILED_WINDOW.reset();
+            init::draw_loading_progress(CAMERA->pos.x,CAMERA->pos.z);
+            ImGui::End();
+            return;
+        }
         if (init::CHUNK_MODE) {
             const auto cell = world_chunks::cell_at(CAMERA->pos.x, CAMERA->pos.z, init::CHUNK_SIZE);
             ImGui::Text("Player chunk: %lld, %lld", (long long)cell.x, (long long)cell.z);
@@ -700,6 +704,8 @@ namespace init
     static bool renderer(bool benchmark)
     {
         init::NANITE = new Nanite();
+        if (!benchmark && !ARCHIVE_MODE)
+            throw std::runtime_error("Interactive mode requires the full-detail chunk archive; unset NANITE_WORLD_ARCHIVE=0");
         CHUNK_MODE = !benchmark;
         FULL_WORLD_MODE = false;
         world_chunks::validate();
@@ -780,11 +786,21 @@ namespace init
         if (ARCHIVE_MODE) {
             CHUNK_MODE = true;
             FULL_WORLD_MODE = FULL_WORLD_STARTUP = false;
+            EXPLICIT_SPAWN = true; // never search another region or move the player
+            if (CHUNK_RADIUS>16u)
+                throw std::runtime_error("Full-detail render distance must be 1..16 chunks");
         }
         init::NANITE->config = nanite_default_config();
         init::NANITE->config.world_chunk_size = CHUNK_MODE ? CHUNK_SIZE : 0.f;
         init::NANITE->config.world_chunk_radius = CHUNK_MODE && !FULL_WORLD_MODE ? CHUNK_RADIUS : 0u;
         if (FULL_WORLD_MODE) init::NANITE->config.page_pool_mib = 128u;
+        if (ARCHIVE_MODE) {
+            // The loader is the only distance gate. The renderer receives
+            // an already complete local snapshot and uses no camera LOD.
+            init::NANITE->config.world_chunk_size=0.f;
+            init::NANITE->config.world_chunk_radius=0u;
+            init::NANITE->config.page_pool_mib=256u; // hard budget, allocate only actual bytes
+        }
         if (const char *pool = std::getenv("NANITE_PAGE_POOL_MIB"); pool && *pool) {
             char *end = nullptr;
             const auto mib = std::strtoul(pool, &end, 10);
@@ -864,7 +880,7 @@ namespace init
 #if NANITE_DEBUG_TIMING
             if (debug_lod_pixels > 0.f) NANITE->config.lod_pixels = debug_lod_pixels;
 #endif
-            const auto cell = world_chunks::cell_at(spawn[0], spawn[2], CHUNK_SIZE);
+            const auto cell = world_chunks::cell_at(spawn[0], spawn[1], spawn[2], CHUNK_SIZE);
             ACTIVE_WINDOW = REQUEST_WINDOW = {cell, 0u};
             if (!EXPLICIT_SPAWN) {
                 const auto center = world_chunks::center(cell, CHUNK_SIZE);
@@ -1063,9 +1079,84 @@ static Shader create_nanite_preview(nanite_renderer *target)
         });
 }
 
+static void service_basic_region()
+{
+    using namespace init;
+    const auto pos=::renderer::CAMERA->pos;
+    const ChunkWindow target{world_chunks::cell_at(pos.x,pos.y,pos.z,CHUNK_SIZE),CHUNK_RADIUS};
+    if (FAILED_WINDOW && *FAILED_WINDOW!=target) FAILED_WINDOW.reset();
+
+    // Unpublish the old sphere before allocating the new one. Do not retain
+    // geometry outside the requested radius or display a stale snapshot.
+    if (BASIC_REGION_READY && ACTIVE_WINDOW!=target) {
+        auto blank=create_nanite_preview(nullptr);
+        STREAM << luisa::compute::synchronize();
+        SHADERS[2].unregister(WINDOW);
+        SHADERS[2]=std::move(blank);
+        PREVIEW_READY=false;
+        nanite_destroy(NANITE->renderer);
+        NANITE->renderer=nullptr;
+        if(ACTIVE_SOURCE)ACTIVE_SOURCE->reset(); // directory mapping remains available
+        NANITE->info={};
+        BASIC_REGION_READY=false;
+    }
+    // Do not repeatedly cancel a one-time archive cook just because the
+    // player moved during startup. After mapping, cancel obsolete windows.
+    if(ACTIVE_SOURCE && REGION_JOB.valid() && REQUEST_WINDOW!=target && REGION_CANCEL)
+        REGION_CANCEL->store(true,std::memory_order_relaxed);
+    if(REGION_JOB.valid() &&
+        REGION_JOB.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+        try {
+            auto prepared=REGION_JOB.get();
+            if(prepared.window==target) {
+                std::unique_ptr<nanite_renderer,decltype(&nanite_destroy)> next(nullptr,nanite_destroy);
+                nanite_scene_info info{};
+                if(!prepared.scene->empty()) {
+                    model::check(nanite_get_scene_info(prepared.scene->get(),&info));
+                    if(prepared.renderer)next=std::move(prepared.renderer);
+                    else next.reset(nanite_create(prepared.scene->get(),&GPU,&STREAM,&NANITE->config));
+                    model::check(bool(next));
+                }
+                auto preview=create_nanite_preview(next.get());
+                STREAM << luisa::compute::synchronize();
+                SHADERS[2].unregister(WINDOW);
+                SHADERS[2]=std::move(preview);
+                PREVIEW_READY=false;
+                nanite_destroy(NANITE->renderer);
+                NANITE->renderer=next.release();
+                NANITE->info=info;
+                ACTIVE_SOURCE=std::move(prepared.scene);
+                ACTIVE_WINDOW=target;
+                BASIC_REGION_READY=true;
+                REGION_STATUS="Full-detail sphere ready";
+                if(LOAD_PROGRESS)LOAD_PROGRESS->publish({});
+            } else {
+                // Keep the directory mapping even if the first loaded sphere
+                // became obsolete while the archive was being cooked.
+                prepared.renderer.reset();
+                ACTIVE_SOURCE=std::move(prepared.scene);
+                ACTIVE_SOURCE->reset();
+                REGION_STATUS="Discarded superseded chunk sphere";
+            }
+        } catch(const world_chunks::Cancelled &) {
+            REGION_STATUS="Cancelled superseded chunk sphere";
+        } catch(const std::exception &error) {
+            if(REQUEST_WINDOW==target) {
+                FAILED_WINDOW=target;
+                REGION_STATUS=std::string("Chunk load failed: ")+error.what();
+                if(LOAD_PROGRESS)LOAD_PROGRESS->fail(REGION_STATUS);
+                std::fprintf(stderr,"[chunks] %s\n",REGION_STATUS.c_str());
+            }
+        }
+    }
+    if(!BASIC_REGION_READY&&!REGION_JOB.valid()&&!FAILED_WINDOW)
+        request_region(target,{pos.x,pos.y,pos.z},false);
+}
+
 static void service_world_region()
 {
     using namespace init;
+    if(ARCHIVE_MODE) { service_basic_region(); return; }
     if (!CHUNK_MODE || WORLD_LOADED) return;
     const auto pos = ::renderer::CAMERA->pos;
     const auto player = world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE);
@@ -1570,10 +1661,14 @@ int main(int argc, char **argv)
                 nanite_set_lod_pixels(init::NANITE->renderer, pixels);
             }
 #endif
-            init::FRAME_RENDERED = true;
-            if (init::NANITE->renderer && init::CHUNK_MODE && !init::FULL_WORLD_MODE)
+            const auto pos=renderer::CAMERA->pos;
+            const init::ChunkWindow desired{world_chunks::cell_at(pos.x,pos.y,pos.z,init::CHUNK_SIZE),init::CHUNK_RADIUS};
+            init::FRAME_RENDERED = !init::ARCHIVE_MODE ||
+                (init::BASIC_REGION_READY&&init::ACTIVE_WINDOW==desired);
+            if(!init::FRAME_RENDERED)init::PREVIEW_READY=false;
+            if (!init::ARCHIVE_MODE && init::NANITE->renderer && init::CHUNK_MODE && !init::FULL_WORLD_MODE)
                 nanite_set_world_chunk_radius(init::NANITE->renderer, init::CHUNK_RADIUS);
-            if (init::NANITE->renderer && !nanite_render(init::NANITE->renderer, &view)) {
+            if (init::FRAME_RENDERED && init::NANITE->renderer && !nanite_render(init::NANITE->renderer, &view)) {
                 const std::string error = nanite_error();
                 // Only recover from the known pre-submission capacity check.
                 // Other GPU or geometry errors remain fatal and visible.

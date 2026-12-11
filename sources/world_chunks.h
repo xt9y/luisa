@@ -12,7 +12,8 @@ namespace world_chunks {
         const char *what() const noexcept override { return "Chunk request superseded"; }
     };
     struct Cell {
-        int64_t x{}, z{};
+        // Keep legacy horizontal helpers compatible; basic runtime uses all three axes.
+        int64_t x{}, z{}, y{};
         bool operator==(const Cell &) const = default;
     };
     inline uint64_t ring(Cell a, Cell b) {
@@ -115,6 +116,11 @@ namespace world_chunks {
         if (!std::isfinite(size) || size <= 0.)
             throw std::runtime_error("Invalid world chunk size");
         return {axis(x), axis(z)};
+    }
+    inline Cell cell_at(double x,double y,double z,double size) {
+        auto result=cell_at(x,z,size);
+        result.y=cell_at(y,0.,size).x;
+        return result;
     }
     inline std::array<double, 2> center(Cell cell, double size) {
         return {(double(cell.x) + .5) * size, (double(cell.z) + .5) * size};

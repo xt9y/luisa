@@ -12,7 +12,7 @@ namespace world_mesh_cache {
 using namespace nanite_detail;
 namespace fs = std::filesystem;
 inline constexpr uint64_t magic = 0x314853454d54494eull;
-inline constexpr uint32_t version = 1u;
+inline constexpr uint32_t version = 2u; // source-only geometry pages
 struct Key {
     uint64_t a = 0xcbf29ce484222325ull;
     uint64_t b = 0x9e3779b97f4a7c15ull;

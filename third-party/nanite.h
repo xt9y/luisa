@@ -2804,6 +2804,20 @@ void nanite_clodBuild(nanite_clodConfig config, nanite_clodMesh mesh, void* outp
 	for (Cluster& cluster : clusters)
 		cluster.bounds = boundsCompute(mesh, cluster_indices.data() + cluster.index_offset, cluster.index_count, 0.f);
 
+	// Full-detail mode packs original clusters into pages without invoking
+	// simplification or constructing any refinement edges.
+	if (config.simplify_ratio >= 1.f)
+	{
+		for (size_t first = 0; first < clusters.size(); first += 16)
+		{
+			size_t count = std::min(size_t(16), clusters.size() - first);
+			nanite_clodBounds bounds = boundsMerge(&clusters[first].bounds, count, sizeof(Cluster));
+			bounds.error = FLT_MAX;
+			outputGroup(config, mesh, clusters.data() + first, count, cluster_indices, bounds, 0, output_context, output_callback);
+		}
+		return;
+	}
+
 	std::vector<Cluster> pending;
 	std::vector<unsigned int> pending_indices;
 	pending.reserve(clusters.size());
@@ -12159,6 +12173,7 @@ struct DebugMeshInstance {
 struct Scene {
     std::shared_ptr<void> archive_backing;
     bool archive_cook = false;
+    bool basic_flat = false; // resident source triangles, no streaming or LOD at draw time
     // The cooker owns these callbacks only until the placement and page
     // streams are finalized. Bounds and capacity accounting stay unchanged.
     std::function<void(uint, const ChunkInstance &)> spool_instance;
@@ -12456,7 +12471,8 @@ static Asset cluster(
 
     auto config = nanite_clodDefaultConfig(LANES);
 
-    config.simplify_permissive = true;
+    config.simplify_ratio = 1.f;
+    config.simplify_permissive = false;
     config.simplify_fallback_sloppy = false;
     if (const char *sloppy = std::getenv(
             "NANITE_DEBUG_SLOPPY_FALLBACK"))
@@ -15964,6 +15980,117 @@ static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
     }
 }
 
+
+/* Full-detail snapshot renderer. The chunk loader has already selected all
+ * geometry. Build a static raster list exactly once, with no camera inputs.
+ * The only per-frame camera operation is the vertex projection in the
+ * native graphics shader. No HZB, frustum/cone selection, LOD, requests,
+ * capacity fallbacks, or geometry residency changes occur here. */
+static std::function<void(const nanite_camera &, float, float, uint32_t, float)>
+setup_basic(const Scene &scene, lcompute::Device &gpu,
+            lcompute::Stream &upload_stream, lcompute::Stream &runtime_stream,
+            const nanite_config &config, Residency &pages, Visibility &vis)
+{
+    using namespace lcompute;
+    const uint width = config.width, height = config.height;
+    const uint pixels = width * height;
+    require(scene.clusters.size() == scene.cluster_info.size(), "Invalid basic raster list");
+    require(scene.clusters.size() < size_t(INVALID) / LANES, "Basic visibility ID capacity exceeded");
+
+    std::array<std::vector<uint4>, RASTER_TRIANGLE_BUCKET_COUNT> buckets;
+    for (uint id = 0u; id < scene.clusters.size(); ++id) {
+        const auto &c = scene.clusters[id];
+        const auto &info = scene.cluster_info[id];
+        require(c.x < pages.offsets.size() && pages.offsets[c.x] != INVALID,
+                "Basic chunk has an unresident geometry page");
+        require(info.x > 0u && info.x <= LANES, "Invalid source cluster size");
+        const uint bucket = (info.x - 1u) / RASTER_TRIANGLES_PER_BUCKET;
+        buckets[bucket].push_back(u4((pages.offsets[c.x] + c.y) * WORDS_PER_CLUSTER,
+                                     info.y, info.x, id * LANES));
+    }
+    std::vector<uint4> records;
+    records.reserve(scene.clusters.size());
+    std::vector<uint> offsets(RASTER_TRIANGLE_BUCKET_COUNT, 0u);
+    std::vector<uint> args(RASTER_TRIANGLE_BUCKET_COUNT * 4u, 0u);
+    for (uint i = 0u; i < RASTER_TRIANGLE_BUCKET_COUNT; ++i) {
+        offsets[i] = narrow(records.size());
+        args[i * 4u] = (i + 1u) * RASTER_TRIANGLES_PER_BUCKET * 3u;
+        args[i * 4u + 1u] = narrow(buckets[i].size());
+        records.insert(records.end(), buckets[i].begin(), buckets[i].end());
+    }
+    auto raster_list = upload(gpu, upload_stream, records);
+    auto bucket_offsets = upload(gpu, upload_stream, offsets);
+    auto draw_args = upload(gpu, upload_stream, args);
+    std::array<uint,4> count_values{narrow(records.size()), narrow(records.size()), 0u, 0u};
+    std::array<uint,38> debug_values{};
+    upload_stream << vis.counts.copy_from(count_values.data())
+                  << vis.debug_counts.copy_from(debug_values.data())
+                  << synchronize();
+    std::array<bool, RASTER_TRIANGLE_BUCKET_COUNT> nonempty{};
+    for (uint i = 0u; i < RASTER_TRIANGLE_BUCKET_COUNT; ++i)
+        nonempty[i] = !buckets[i].empty();
+
+    auto raster_shader = create_hardware_raster_shader(gpu, false);
+    auto target = gpu.create_image<uint>(PixelStorage::INT2, make_uint2(width,height), 1u, false, true);
+    auto depth = gpu.create_depth_buffer(DepthFormat::D32, make_uint2(width,height));
+    auto clear = gpu.compile<1>([&] {
+        UInt i = dispatch_id().x;
+        target->write(make_uint2(i % width, i / width), make_uint4(INVALID, FAR_DEPTH, 0u, 0u));
+    });
+    auto copy = gpu.compile<1>([&] {
+        UInt i = dispatch_id().x;
+        UInt4 value = target->read(make_uint2(i % width, i / width));
+        vis.id->write(i, value.x);
+        vis.depth->write(i, value.y);
+    });
+    return [=, &stream = runtime_stream, &pages, &vis](const nanite_camera &camera, float, float, uint32_t, float) mutable {
+        CommandList commands;
+        commands << depth.clear(1.f);
+        commands << clear().dispatch(pixels);
+        RasterState state{.cull_mode = CullMode::None,
+                          .depth_state = DepthState{true, Comparison::Less, true}};
+        MeshFormat format;
+        for (uint bucket = 0u; bucket < RASTER_TRIANGLE_BUCKET_COUNT; ++bucket) {
+            if (!nonempty[bucket]) continue;
+            RasterCameraConstants constants{};
+            std::copy_n(camera.position, 3u, constants.eye);
+            constants.eye[3] = camera.near_plane;
+            std::copy_n(camera.forward, 3u, constants.forward);
+            std::copy_n(camera.right, 3u, constants.right);
+            constants.right[3] = camera.tan_half_fov_y * float(width) / float(height);
+            std::copy_n(camera.up, 3u, constants.up);
+            constants.up[3] = camera.tan_half_fov_y;
+            constants.width = width;
+            constants.height = height;
+            constants.padding[0] = bucket;
+            auto launcher = raster_shader->launcher();
+            auto bindings = raster_shader->bindings();
+            for (uint i = 0u; i < bindings.size(); ++i) {
+                const auto &binding = bindings[i];
+                if (binding.kind == NativeShaderResourceKind::StructuredBuffer) {
+                    switch (binding.register_index) {
+                        case 0u: launcher.add_buffer_by_index(i, raster_list.view(), Usage::READ); break;
+                        case 4u: launcher.add_buffer_by_index(i, pages.pool.view(), Usage::READ); break;
+                        case 5u: launcher.add_buffer_by_index(i, vis.transforms.view(), Usage::READ); break;
+                        case 8u: launcher.add_buffer_by_index(i, bucket_offsets.view(), Usage::READ); break;
+                        default: throw std::runtime_error("Unexpected basic raster SRV");
+                    }
+                } else if (binding.kind == NativeShaderResourceKind::RWStructuredBuffer && binding.register_index == 6u) {
+                    launcher.add_buffer_by_index(i, vis.depth.view(), Usage::READ_WRITE);
+                } else throw std::runtime_error("Unexpected basic raster resource");
+            }
+            launcher.add_uniform(constants);
+            luisa::vector<RasterMesh> meshes;
+            meshes.emplace_back(luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
+            commands << std::move(launcher).draw_indirect(std::move(meshes),
+                draw_args.view(size_t(bucket) * 4u, 4u), format,
+                Viewport{0u, 0u, width, height}, state, &depth, target.view());
+        }
+        commands << copy().dispatch(pixels);
+        stream << std::move(commands.commit());
+    };
+}
+
 static auto setup(
     const Scene &scene,
     lcompute::Device &gpu,
@@ -18932,11 +19059,14 @@ struct nanite_renderer {
               shared ? std::min(
                   nanite_detail::shared_instance_count(*scene),
                   c.visible_cluster_capacity) : 0u),
-          dispatch(nanite_detail::setup(*scene, gpu, upload_stream, st, c, pages, vis
+          dispatch(scene->basic_flat ?
+              nanite_detail::setup_basic(*scene, gpu, upload_stream, st, c, pages, vis) :
+              std::function<void(const nanite_camera &, float, float, uint32_t, float)>(
+                  nanite_detail::setup(*scene, gpu, upload_stream, st, c, pages, vis
 #if NANITE_DEBUG_TIMING
-              , &debug_timings
+                      , &debug_timings
 #endif
-          ))
+                  )))
     {
         effective_streaming_radius = c.streaming_radius;
 #if NANITE_DEBUG_TIMING
@@ -19169,7 +19299,7 @@ uint32_t nanite_add_assembly(
             assembly.bounds_extent = (hi - lo) * .5f;
             assembly.group_state_count = static_cast<uint>(
                 assembly_group_state_count);
-            build_assembly_proxy(*scene->data, assembly);
+            // Baseline: assemblies contain only authored mesh parts.
 #if NANITE_DEBUG_TIMING
             if (FILE *stats = debug_assembly_stats_file()) {
                 uint64_t source_root_triangles = 0u;
@@ -19386,10 +19516,7 @@ int nanite_prepare_scene(nanite_scene *scene)
         try {
             if (has_shared_instances(*scene->data)) {
                 sort_chunk_assembly_instances_spatially(*scene->data);
-                if (!env_enabled("NANITE_DISABLE_CHUNK_PROXIES")) {
-                    if (scene->data->archive_cook) build_world_hlod(*scene->data);
-                    build_spatial_chunk_proxies(*scene->data);
-                }
+                // No HLOD, aggregate proxies or voxel substitutes in the baseline.
             }
             scene->prepared = true;
             scene->sealed = true;
@@ -19433,13 +19560,18 @@ nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *dev
         if (!nanite_prepare_scene(scene))
             throw std::runtime_error(nanite_error());
         size_t root_pool_mib = required_root_pool_mib(*scene->data);
+        if (scene->data->basic_flat) {
+            require(root_pool_mib <= c.page_pool_mib,
+                    "Full-detail chunk geometry exceeds configured memory budget");
+            c.page_pool_mib = static_cast<uint32_t>(std::max<size_t>(1u,root_pool_mib));
+        }
         if (root_pool_mib > 4096u)
             throw std::runtime_error(
                 "Root geometry requires " + std::to_string(root_pool_mib) +
                 " MiB; the maximum supported page pool is 4096 MiB");
         // Pinned root geometry must not consume the entire pool; retain
         // headroom for source detail even when roots exceed the base budget.
-        const size_t headroom = c.world_chunk_size > 0.f ? std::min<size_t>(32u, c.page_pool_mib / 2u) : 0u;
+        const size_t headroom = !scene->data->basic_flat && c.world_chunk_size > 0.f ? std::min<size_t>(32u, c.page_pool_mib / 2u) : 0u;
         c.page_pool_mib = std::max(c.page_pool_mib,
             static_cast<uint32_t>(std::min<size_t>(4096u, root_pool_mib + headroom)));
         auto r = std::make_unique<nanite_renderer>(scene->data,
@@ -19626,6 +19758,11 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         for (int i = 0; i < 3; ++i)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
+        if (renderer->scene->basic_flat) {
+            renderer->dispatch(*camera, 0.f, 0.f, 0u, 1.f);
+            renderer->rendered = true;
+            return 1;
+        }
         if (renderer->config.world_chunk_size > 0.f) {
             const double size = 8.; // metric LOD prefetch, independent of chunk size
             const double x = camera->position[0], y = camera->position[1], z = camera->position[2];
@@ -19724,6 +19861,10 @@ int nanite_service(nanite_renderer *renderer)
     using namespace nanite_detail;
     return checked<int>(0, [&] {
         require(renderer && renderer->rendered, "Render before servicing pages");
+        if (renderer->scene->basic_flat) {
+            renderer->rendered = false;
+            return 1; // all selected pages were uploaded before publication
+        }
 #if NANITE_DEBUG_TIMING
         const auto service_begin = debug_clock::now();
         PageServiceCpuTimings page_service_timings;

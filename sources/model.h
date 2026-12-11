@@ -22,6 +22,7 @@
 #include "sources/world_archive.h"
 #include "sources/world_spool.h"
 #include "sources/world_mesh_cache.h"
+#include "sources/basic_chunks.h"
 
 #define OPENUSD_IMPLEMENTATION
 #include <openusd.h>
@@ -54,6 +55,8 @@ namespace model
 
         std::string _path;
         NaniteScene _nanite{nullptr, nanite_scene_destroy};
+        std::shared_ptr<const world_archive::BasicArchive> _archive_source;
+        size_t _loaded_cells{};
         std::shared_ptr<openusd::RegionalReader> _reader;
         openusd::Region _region{};
         uint64_t _reader_revision{};
@@ -94,7 +97,7 @@ namespace model
                 _reader_revision = _reader->prepare_region(_region, _checkpoint);
             }
             float spatial_chunk_size = _spatial_chunk_size;
-            if (const char *value = std::getenv("NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
+            if (const char *value = std::getenv("NANITE_DEBUG_SPATIAL_CHUNK_SIZE"); value && !_archive_cook) {
                 char *end = nullptr;
                 spatial_chunk_size = std::strtof(value, &end);
                 if (end == value || *end != '\0' ||
@@ -111,6 +114,11 @@ namespace model
                 spool = std::make_unique<world_spool::Cook>(_cook_destination);
                 spool->bind(*built->data);
                 asset_cache = std::make_unique<world_mesh_cache::Cache>(_cook_destination);
+            }
+            std::unique_ptr<basic_chunks::Cooker> chunk_cooker;
+            if (_archive_cook) {
+                chunk_cooker=std::make_unique<basic_chunks::Cooker>(built.get(),spatial_chunk_size,
+                    [&] { spool->drain_pages(*built->data); }, checkpoint);
             }
             material_id(scene::Material{});
             const bool reuse_compiled = _previous && _reader &&
@@ -182,6 +190,19 @@ namespace model
                 return mapped;
             };
             auto insert = [&](Placement placement) {
+                if (chunk_cooker) {
+                    if (placement.assembly) {
+                        // Do not assign a multi-mesh assembly to its origin:
+                        // its parts can occupy completely different cells.
+                        const auto &parts = built->data->assemblies.at(placement.id).parts;
+                        for (const auto &part : parts) {
+                            std::array<float,12> matrix;
+                            nanite_detail::compose_transform(placement.transform,part.transform,matrix);
+                            chunk_cooker->add(part.mesh,matrix);
+                        }
+                    } else chunk_cooker->add(placement.id,placement.transform);
+                    return;
+                }
                 const auto &m = placement.transform;
                 const float transform[16] = {
                     m[0], m[4], m[8], 0.f, m[1], m[5], m[9], 0.f,
@@ -290,6 +311,8 @@ namespace model
             }
 
             if (spool) {
+                chunk_cooker->flush();
+                chunk_cooker.reset();
                 // Source composition no longer participates in the archive
                 // pack/index pass. Release it before reading spool ranges.
                 if (complete_world) _reader->release_stage();
@@ -393,14 +416,15 @@ namespace model
 
     public:
         explicit Scene(std::string path) : _path(std::move(path)) {}
-        // Frozen archive already contains compiled hierarchies and spatial
-        // metadata; no USD reader or mesh compilation is involved.
-        explicit Scene(NaniteScene archived) : _nanite(std::move(archived)) {
-            if (!_nanite || !_nanite->prepared || !_nanite->data->archive_backing)
-                throw std::runtime_error("Invalid prepared archive scene");
-            for (const auto &chunk : _nanite->data->chunks)
-                _added += chunk.instances_view().size() + chunk.assemblies_view().size();
+        Scene(std::shared_ptr<const world_archive::BasicArchive> archive,
+              NaniteScene snapshot, size_t placements, size_t cells)
+            : _nanite(std::move(snapshot)), _archive_source(std::move(archive)),
+              _loaded_cells(cells), _added(placements) {
+            if (!_archive_source || !_nanite || !_nanite->prepared || !_nanite->data->basic_flat)
+                throw std::runtime_error("Invalid full-detail chunk snapshot");
         }
+        std::shared_ptr<const world_archive::BasicArchive> archive_source() const { return _archive_source; }
+        size_t loaded_cells() const noexcept { return _loaded_cells; }
         Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region,
               std::shared_ptr<const Scene> previous = {},
               std::function<void()> checkpoint = {}, float spatial_chunk_size = 2.f)
