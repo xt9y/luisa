@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 5u; // separate metadata and mapped payload ranges
+    inline constexpr uint32_t version = 6u; // region payload ranges and world HLOD graph
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -257,6 +257,7 @@ namespace world_archive {
         a.placements(v.assemblies, v.mapped_assemblies);
         a.vec(v.archive_candidate_bounds);
         a.scalar(v.archive_aggregate_bounds);
+        a.vec(v.world_children);
         a.values(v.aggregate_instance, v.aggregate_assembly, v.aggregate_error,
                  v.aggregate_proxy_bytes, v.output_part_bound, v.group_state_bound,
                  v.root_work_bound, v.aggregate_output_part_bound,
@@ -272,6 +273,7 @@ namespace world_archive {
         a.seq(s.chunks, [](auto &ar, auto &v) { chunk(ar, v); });
         a.vec(s.shared_mesh_usage);
         a.cells(s.spatial_chunks);
+        a.vec(s.world_roots);
         a.vec(s.clusters); a.vec(s.cluster_info); a.vec(s.cluster_bounds);
         a.vec(s.cluster_cones); a.vec(s.groups); a.vec(s.group_bounds);
         a.vec(s.group_errors); a.vec(s.parents); a.vec(s.nodes); a.vec(s.node_bounds);
@@ -389,6 +391,22 @@ namespace world_archive {
               "Invalid Nanite world archive metadata");
         for (const auto &[cell, id] : s.spatial_chunks) {
             (void)cell; check(id < s.chunks.size(), "Invalid archive cell index");
+        }
+        // Parents are emitted after children. Enforce an acyclic forest
+        // and exactly one incoming edge for every non-root chunk.
+        if (!s.world_roots.empty()) {
+            std::vector<uint8_t> incoming(s.chunks.size(), 0u);
+            for (size_t id = 0; id < s.chunks.size(); ++id) {
+                for (uint child : s.chunks[id].world_children) {
+                    check(child < id && !incoming[child], "Invalid HLOD child index");
+                    incoming[child] = 1u;
+                }
+            }
+            for (uint root : s.world_roots) {
+                check(root < s.chunks.size() && !incoming[root], "Invalid HLOD root index");
+                incoming[root] = 1u;
+            }
+            for (auto v : incoming) check(v == 1u, "Unreachable HLOD region");
         }
         for (const auto &asset : s.assets)
             check(asset.page_base <= s.pages.size() &&
