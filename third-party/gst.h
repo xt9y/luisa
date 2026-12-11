@@ -1,9 +1,9 @@
 #pragma once
-// GST: bounded, deterministic projected-footprint diffuse transport.
+// GST: bounded deterministic receiver-space diffuse transport.
 // Original model geometry, deterministic visibility queries and static surface
 // responses. No external transport files or temporal radiance history.
-// Chart-local continuous P1 mass-lumped surface basis; projected exchange
-// plus deterministic geometric refinement. Not a full exact Galerkin solver.
+// Chart-local P1/P0 basis, row-conservative deterministic hemisphere integration.
+// The sampled discrete operator is directed (not exactly reciprocal).
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <algorithm>
@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <queue>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
@@ -63,8 +64,8 @@ struct Config {
     uint32_t solar_cache_mib=32;
     uint32_t solar_tiles=256,solar_max_candidates=24;
     uint32_t solar_subdivision=3;
-    uint32_t max_iterations=32;
-    uint32_t refinement_ray_budget=12000000;
+    uint32_t max_iterations=96;
+    uint32_t refinement_ray_budget=24000000;
     double residual_tolerance=1.e-4;
     uint32_t visibility_budget_mib=512;
 };
@@ -83,7 +84,8 @@ struct Stats {
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
     uint64_t visibility_triangles=0,visibility_bytes=0;
     bool visibility_available=false;
-    double max_row=0.;
+    double max_row=0.,mean_escape=0.,mean_missing=0.,mean_compression_l1=0.;
+    uint64_t compressed_rows=0;
     uint32_t shadow_pages=0,shadow_candidates=0;
     uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0,solar_branches=0;
     std::array<uint32_t,2> iterations{};
@@ -710,30 +712,12 @@ struct Transport {
         t.cell=std::max({high.x-low.x,high.y-low.y,high.z-low.z,1.e-4})/config.cells;
         t.materials=std::move(mats);t.materials.emplace_back();
         std::unordered_map<uint64_t,uint32_t> ids;
-        std::unordered_map<uint64_t,double> edges;
-        edges.reserve(std::min(config.max_pairs,100000u));
-        std::vector<double> dropped_mass;
         auto get_patch=[&](uint32_t key,uint32_t m) {
             const uint64_t k=(uint64_t(m)<<32)|key;
             auto it=ids.find(k);if(it!=ids.end())return it->second;
             if(t.patches.size()>=config.max_patches)throw std::runtime_error("GST internal error: preflight P1 node bound violated");
             uint32_t i=uint32_t(t.patches.size());
             ids.emplace(k,i);t.patches.push_back({key,m});return i;
-        };
-        auto exchange=[&](uint32_t a,uint32_t b,double w) {
-            if(a==invalid||b==invalid)return;
-            if(a>b)std::swap(a,b);
-            uint64_t k=(uint64_t(a)<<32)|b;
-            auto it=edges.find(k);
-            if(it==edges.end()){
-                if(edges.size()>=config.max_pairs){
-                    ++t.stats.dropped_pairs;
-                    if(!dropped_mass.empty()){dropped_mass[a]+=w;dropped_mass[b]+=w;}
-                    return;
-                }
-                it=edges.emplace(k,0.).first;
-            }
-            it->second+=a==b?2.*w:w;
         };
         // Chart bounds and orientation are measured from actual transformed
         // original triangles, independently for each instance.
@@ -766,11 +750,11 @@ struct Transport {
             V span=m.high-m.low;
             uint32_t a=axis(m.normal)/2u;
             double size=std::max(component(span,(a+1u)%3u),component(span,(a+2u)%3u));
-            double base=std::max(t.cell*.125,std::min(t.cell*.5,std::max(size*.25,t.cell*.125)));
+            double base=std::max(t.cell*.125,size/16000.);
             base=std::max(base,size/16000.);
             // With a step >= twice the chart span, the chart fits in a
             // single lattice cell, at most eight nodes for both sides.
-            plans.push_back({id,a,base,std::max(base,2.*size),m.area,true});
+            plans.push_back({id,a,base,std::max(base,2.*size),m.area,false});
             m.orientation=vec4(m.normal,float(a));
         }
         // A constant chart is the degenerate grid (scale zero). Both CPU
@@ -798,56 +782,56 @@ struct Transport {
             // it may reserve more nodes than the actual occupied triangles.
             return 2ull*(uint64_t(std::floor(x))+2u)*(uint64_t(std::floor(y))+2u);
         };
-        auto total_bound=[&](double multiplier){
-            uint64_t total=0;
-            for(const auto &p:plans)total+=node_bound(p,multiplier);
-            return total;
-        };
         const uint64_t budget=config.max_patches;
-        const double coarsest=1.e12;
-        uint64_t minimum=2ull*plans.size();
-        if(minimum>budget){
-            std::fprintf(stderr,"GST: %zu distinct surface charts require at least %llu two-sided constant nodes; budget %llu\n",
-                plans.size(),(unsigned long long)minimum,(unsigned long long)budget);
-            throw std::runtime_error("GST chart count exceeds even the minimum two-sided basis budget");
+        uint64_t used=2ull*plans.size();
+        if(used>budget)throw std::runtime_error("GST chart count exceeds minimum two-sided basis budget");
+        // Start with two constant nodes per chart. Spend each remaining node
+        // on the most valuable *local* resolution improvement, not a global
+        // scale that is dictated by hundreds of thousands of tiny ornaments.
+        struct Upgrade{double score,scale;uint64_t cost;uint32_t index;};
+        auto less=[](const Upgrade &a,const Upgrade &b){
+            return a.score==b.score?a.index>b.index:a.score<b.score;
+        };
+        std::priority_queue<Upgrade,std::vector<Upgrade>,decltype(less)> queue(less);
+        std::vector<double> scales(plans.size(),1.);
+        std::vector<uint64_t> counts(plans.size(),2u);
+        auto propose=[&](uint32_t i){
+            const auto &p=plans[i];
+            if(p.coarse<=p.base*1.01)return;
+            auto next=p;next.linear=true;
+            double scale=p.linear?std::max(1.,scales[i]*.5):p.coarse/p.base;
+            if(p.linear&&scale>=scales[i])return;
+            uint64_t count=node_bound(next,scale);
+            uint64_t cost=count>counts[i]?count-counts[i]:0u;
+            // Rectangular chart bounds are conservative; favor large charts
+            // and upgrades with the largest reduction in spatial cell area.
+            double old_step=p.linear?p.base*scales[i]:p.coarse*2.;
+            double new_step=p.base*scale;
+            double benefit=p.area*std::max(0.,old_step-new_step)/p.base;
+            queue.push({benefit/double(std::max<uint64_t>(1u,cost)),scale,cost,i});
+        };
+        for(uint32_t i=0;i<plans.size();++i)propose(i);
+        while(!queue.empty()){
+            auto u=queue.top();queue.pop();
+            if(u.cost>budget-used)continue;
+            auto &p=plans[u.index];
+            p.linear=true;scales[u.index]=u.scale;
+            counts[u.index]+=u.cost;used+=u.cost;
+            propose(u.index);
         }
-        // Preserve P1 on all charts whenever possible. If even one cell
-        // per chart exceeds the cap, give larger charts priority and retain
-        // a separate constant basis for the remaining small charts.
-        if(total_bound(coarsest)>budget){
-            std::sort(plans.begin(),plans.end(),[](const auto &a,const auto &b){
-                return a.area==b.area?a.id<b.id:a.area>b.area;
-            });
-            uint64_t used=minimum;
-            for(auto &p:plans){
-                uint64_t extra=node_bound(p,coarsest)-2u;
-                if(extra<=budget-used)used+=extra;
-                else p.linear=false;
-            }
-        }
-        // Find the finest globally affordable scale. Doubling/bisection
-        // chooses a common coarsening factor, with small charts clamped
-        // to their one-cell resolution rather than vanishing.
-        double multiplier=1.;
-        if(total_bound(multiplier)>budget){
-            double low_scale=1.,high_scale=2.;
-            while(high_scale<coarsest&&total_bound(high_scale)>budget)
-                high_scale=std::min(coarsest,high_scale*2.);
-            for(uint32_t i=0;i<32u;++i){
-                double mid=(low_scale+high_scale)*.5;
-                if(total_bound(mid)<=budget)high_scale=mid;else low_scale=mid;
-            }
-            multiplier=high_scale;
-        }
-        t.stats.basis_scale=multiplier;
-        t.stats.basis_node_bound=total_bound(multiplier);
-        if(t.stats.basis_node_bound>budget)throw std::runtime_error("GST basis allocation could not satisfy node budget");
-        for(const auto &p:plans){
-            t.materials[p.id].grid=grid_for(p,multiplier);
+        t.stats.basis_node_bound=used;
+        double weighted_scale=0.,linear_area=0.;
+        for(uint32_t i=0;i<plans.size();++i){
+            const auto &p=plans[i];
+            t.materials[p.id].grid=grid_for(p,scales[i]);
             if(!p.linear)++t.stats.constant_charts;
-            else if(multiplier>1.&&std::min(p.coarse,p.base*multiplier)>p.base*(1.+1.e-6))
-                ++t.stats.coarsened_charts;
+            else{
+                weighted_scale+=p.area*scales[i];linear_area+=p.area;
+                if(scales[i]>1.+1.e-6)++t.stats.coarsened_charts;
+            }
         }
+        double multiplier=linear_area>0.?weighted_scale/linear_area:1.;
+        t.stats.basis_scale=multiplier;
         for(const auto &m:t.materials){
             t.basis_meta.push_back(m.grid);t.basis_meta.push_back(m.orientation);
         }
@@ -858,7 +842,7 @@ struct Transport {
         t.patches.reserve(size_t(t.stats.basis_node_bound));
         std::vector<ChartPlan>().swap(plans);
         // Geometry-first exact lumped P1 mass. All nonzero supports are
-        // participants in the same reciprocal transport solve.
+        // participants in the same receiver-space transport solve.
         visit([&](const Triangle &tri){
             t.integrate_mass(tri,[&](V p,V n,double area){
                 for(uint32_t side=0;side<2u;++side){
@@ -900,99 +884,13 @@ struct Transport {
         std::fprintf(stderr,"GST: %llu surface charts, %zu budgeted basis nodes, %llu mass pieces, relative mass error %.8g\n",
             (unsigned long long)t.stats.charts,t.patches.size(),(unsigned long long)t.stats.mass_pieces,t.stats.mass_error);
         t.quality.assign(t.patches.size(),0.f);
-        dropped_mass.assign(t.patches.size(),0.);
-        std::vector<double> projected_mass(t.patches.size(),0.);
+        // Every node will receive an independently integrated row. No global
+        // projected-pixel hash and no first-come first-served pair limit.
+        const auto &node_ids=ids;
         auto existing=[&](uint32_t key,uint32_t domain){
-            auto it=ids.find((uint64_t(domain)<<32)|key);
-            return it==ids.end()?invalid:it->second;
+            auto it=node_ids.find((uint64_t(domain)<<32)|key);
+            return it==node_ids.end()?invalid:it->second;
         };
-        struct Hit {float z,nx,ny,nz;uint32_t material;bool front;};
-        size_t pixels=size_t(config.footprint)*config.footprint;
-        std::vector<Hit> hits(pixels*config.layers);
-        std::vector<uint8_t> counts(pixels),overflow(pixels);
-        const double q=1./std::sqrt(3.);
-        const std::vector<std::pair<double,double>> quadrature=config.angular_order==4
-            ?std::vector<std::pair<double,double>>{
-                {-.8611363115940526,.3478548451374538},{-.3399810435848563,.6521451548625461},
-                { .3399810435848563,.6521451548625461},{ .8611363115940526,.3478548451374538}}
-            :config.angular_order==3
-                ?std::vector<std::pair<double,double>>{{-std::sqrt(3./5.),5./9.},{0.,8./9.},{std::sqrt(3./5.),5./9.}}
-                :std::vector<std::pair<double,double>>{{-q,1.},{q,1.}};
-        const uint32_t direction_count=3u*config.angular_order*config.angular_order;
-        // Integrate an unoriented family of lines. Each opaque sheet has two
-        // distinct sides; no energy passes through it. This matches Nanite's
-        // two-sided rasterization even for reversed or inconsistent winding.
-        for(int chart=0;chart<3;++chart)for(auto [a,wa]:quadrature)for(auto [b,wb]:quadrature){
-            V d=chart==0?V{1,a,b}:chart==1?V{a,1,b}:V{a,b,1};
-            auto p=t.projection(d,config.footprint);
-            const double w=wa*wb*p.dx*p.dy/(pi*std::pow(1.+a*a+b*b,1.5));
-            std::fill(counts.begin(),counts.end(),0);std::fill(overflow.begin(),overflow.end(),0);
-            t.raster(p,visit,[&](uint32_t px,float z,uint32_t key,uint32_t m,bool f,V normal,V){
-                if(overflow[px])return;
-                auto &n=counts[px];
-                if(n==config.layers){overflow[px]=1;return;}
-                hits[size_t(px)*config.layers+n++]={z,float(normal.x),float(normal.y),float(normal.z),m,f};
-            });
-            for(size_t px=0;px<pixels;++px){
-                if(overflow[px]){++t.stats.overflow_columns;continue;}
-                auto *h=hits.data()+px*config.layers;
-                uint32_t n=counts[px];if(!n)continue;
-                std::sort(h,h+n,[](const Hit &a,const Hit &b){
-                    return a.z==b.z?a.material<b.material:a.z<b.z;
-                });
-                struct Endpoint{uint32_t node;double weight;};
-                struct Layer{std::array<Endpoint,192> positive{},negative{};uint32_t np=0,nn=0;};
-                Layer previous{},current{};
-                const double x=p.x0+(double(px%p.size)+.5)*p.dx;
-                const double y=p.y0+(double(px/p.size)+.5)*p.dy;
-                for(uint32_t first=0;first<n;){
-                    uint32_t last=first+1;
-                    double tol=std::max(t.cell*1.e-6,std::abs(double(h[first].z))*4.e-7);
-                    while(last<n&&double(h[last].z)-h[first].z<=tol)++last;
-                    current.np=current.nn=0;
-                    uint32_t unique=0;
-                    for(uint32_t j=first;j<last;++j){
-                        if(j>first&&h[j].material==h[j-1].material)continue;
-                        ++unique;++t.stats.samples;
-                        V world=p.center+p.u*x+p.v*y+p.d*double(h[j].z);
-                        V normal{h[j].nx,h[j].ny,h[j].nz};if(!h[j].front)normal=normal*(-1.);
-                        auto add=[&](auto &list,uint32_t &count,V nn){
-                            auto b=t.basis(world,nn,h[j].material);
-                            for(uint32_t k=0;k<3u;++k){
-                                if(b.weight[k]<=1.e-12)continue;
-                                uint32_t node=existing(b.key[k],h[j].material);
-                                if(node==invalid){++t.stats.refinement_unmapped;continue;}
-                                list[count++]={node,b.weight[k]};
-                            }
-                        };
-                        add(current.positive,current.np,normal);
-                        add(current.negative,current.nn,normal*(-1.));
-                    }
-                    if(unique>1u)++t.stats.coincident_layers;
-                    double factor=1./std::max(1u,unique);
-                    for(uint32_t j=0;j<current.np;++j){
-                        current.positive[j].weight*=factor;
-                        projected_mass[current.positive[j].node]+=w*current.positive[j].weight;
-                    }
-                    for(uint32_t j=0;j<current.nn;++j){
-                        current.negative[j].weight*=factor;
-                        projected_mass[current.negative[j].node]+=w*current.negative[j].weight;
-                    }
-                    if(first!=0u)for(uint32_t i=0;i<previous.np;++i)
-                        for(uint32_t j=0;j<current.nn;++j)
-                            exchange(previous.positive[i].node,current.negative[j].node,
-                                w*previous.positive[i].weight*current.negative[j].weight);
-                    previous=current;first=last;
-                }
-            }
-            ++t.stats.directions;
-            std::fprintf(stderr,"GST: projected direction %u/%u, %zu patches\n",t.stats.directions,direction_count,t.patches.size());
-        }
-        // The large per-direction scratch is no longer needed during shadow
-        // construction. Do not retain both peak allocations.
-        std::vector<Hit>().swap(hits);
-        std::vector<uint8_t>().swap(counts);
-        std::vector<uint8_t>().swap(overflow);
         // Four matched solar directions. The conservative triangle beam
         // cache accelerates exact visibility; unresolved beams use the BVH.
         // No approximate shadow atlas is built or sampled.
@@ -1016,7 +914,7 @@ struct Transport {
         // samples drawn from each nodal mass; no coarse sun projection.
         std::atomic<uint32_t> next_node{0};
         std::atomic<uint64_t> solar_rays{0};
-        std::vector<float> solar_variation(t.patches.size(),0.f);
+
         auto inject=[&]{
             uint64_t rays=0;
             for(;;){
@@ -1024,7 +922,7 @@ struct Transport {
                 if(first>=t.patches.size())break;
                 for(uint32_t i=first;i<std::min<size_t>(size_t(first)+128u,t.patches.size());++i){
                     auto &p=t.patches[i];
-                    double sun=0.,min_sun=1.,max_sun=0.;
+                    double sun=0.;
                     for(uint32_t sample=0;sample<spatial_samples;++sample){
                         V normal=unit(Visibility::point(p.point_normals[sample]));
                         V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
@@ -1037,10 +935,8 @@ struct Transport {
                             if(!t.visibility.trace_cpu(origin,direction,limit,eps*.1,true).hit)
                                 sample_sun+=cosine*.25;
                         }
-                        min_sun=std::min(min_sun,sample_sun);max_sun=std::max(max_sun,sample_sun);
                         sun+=sample_sun/(double(spatial_samples)*pi);
                     }
-                    solar_variation[i]=float(max_sun-min_sun);
                     p.sun=p.area*sun;
                 }
             }
@@ -1052,155 +948,164 @@ struct Transport {
         t.stats.solar_quadrature_rays=solar_rays.load();
         std::fprintf(stderr,"GST: exact-geometry solar source, %llu quadrature rays\n",
             (unsigned long long)t.stats.solar_quadrature_rays);
-        // Adaptive receiver-domain exchange refinement. Exact original
-        // first-hit geometry supplies source nodal weights. Replace old
-        // incident edges rather than adding duplicate energy.
-        std::vector<uint32_t> candidates;
-        auto priority=[&](uint32_t i){
-            const auto &p=t.patches[i];
-            double error=std::abs(projected_mass[i]-p.area)/p.area;
-            double dropped=dropped_mass[i]/p.area;
-            return std::max({std::min(4.,error),std::min(4.,dropped),double(solar_variation[i])});
+        // Direct row construction. Each cosine-weighted ray represents
+        // exactly 1/N incoming hemispherical measure. Misses are physical
+        // escape; hits use the exact source chart and its nodal basis.
+        const uint32_t n=uint32_t(t.patches.size());
+        const uint64_t link_budget=2ull*config.max_pairs;
+        if(link_budget<n)throw std::runtime_error("GST row budget smaller than node count");
+        // Allocate before tracing, so late charts never lose transport due to
+        // insertion order. Six guaranteed entries, plus area-weighted extras.
+        const uint32_t minimum=uint32_t(std::min<uint64_t>(6u,link_budget/n));
+        std::vector<double> importance(n);
+        double total_importance=0.;
+        for(uint32_t i=0;i<n;++i){
+            importance[i]=std::sqrt(t.patches[i].area);
+            total_importance+=importance[i];
+        }
+        std::vector<uint32_t> offsets(size_t(n)+1u,0u),lengths(n,0u);
+        uint64_t extra=link_budget-uint64_t(minimum)*n;
+        for(uint32_t i=0;i<n;++i){
+            uint32_t quota=minimum+uint32_t(std::min(96.,std::floor(double(extra)*importance[i]/std::max(total_importance,1.e-30))));
+            offsets[i+1u]=offsets[i]+quota;
+        }
+        std::vector<double>().swap(importance);
+        t.col.resize(offsets.back());t.value.resize(offsets.back());
+        std::vector<float> escape(n),missing(n),compression(n);
+        std::atomic<uint64_t> rays{0},unmapped{0};
+        std::atomic<uint32_t> compressed{0};
+        if(uint64_t(config.refinement_ray_budget)<6ull*n)throw std::runtime_error("GST requires at least six rays per receiver node");
+        const uint32_t ray_base=std::min(12u,config.refinement_ray_budget/n);
+        const uint64_t extra_rays=config.refinement_ray_budget>uint64_t(ray_base)*n?
+            config.refinement_ray_budget-uint64_t(ray_base)*n:0u;
+        uint64_t extra_slots=offsets.back()-uint64_t(minimum)*n;
+        auto radical_inverse=[](uint32_t x){
+            x=(x<<16u)|(x>>16u);
+            x=((x&0x55555555u)<<1u)|((x&0xaaaaaaaau)>>1u);
+            x=((x&0x33333333u)<<2u)|((x&0xccccccccu)>>2u);
+            x=((x&0x0f0f0f0fu)<<4u)|((x&0xf0f0f0f0u)>>4u);
+            x=((x&0x00ff00ffu)<<8u)|((x&0xff00ff00u)>>8u);
+            return double(x)/4294967296.;
         };
-        for(uint32_t i=0;i<t.patches.size();++i){
-            const auto &p=t.patches[i];
-            t.stats.projected_area+=projected_mass[i];
-            double error=std::abs(projected_mass[i]-p.area)/p.area;
-            t.quality[i]=float(std::clamp(std::max(error,dropped_mass[i]/p.area),0.,1.));
-            if(priority(i)>.05)candidates.push_back(i);
-        }
-        // Spend the fixed ray budget on measured coverage deficits, discarded
-        // exchange and sharp solar gradients, not only missing projected area.
-        std::sort(candidates.begin(),candidates.end(),[&](uint32_t a,uint32_t b){
-            double x=priority(a),y=priority(b);
-            return x==y?(t.patches[a].area==t.patches[b].area?a<b:t.patches[a].area>t.patches[b].area):x>y;
-        });
-        const uint32_t refined=std::min(uint32_t(candidates.size()),
-            config.refinement_ray_budget/(spatial_samples*refinement_directions));
-        t.stats.refinement_skipped=candidates.size()-refined;
-        std::vector<uint8_t> selected(t.patches.size(),0);
-        for(uint32_t i=0;i<refined;++i){selected[candidates[i]]=1;dropped_mass[candidates[i]]=0.;}
-        for(auto it=edges.begin();it!=edges.end();){
-            if(selected[uint32_t(it->first>>32)]||selected[uint32_t(it->first)])it=edges.erase(it);
-            else ++it;
-        }
-        struct RefinedRow{std::vector<std::pair<uint32_t,double>> weights;double missing=0.;uint64_t rays=0,unmapped=0;};
-        // Batch CPU refinement to bound scratch memory independently of the ray budget.
-        constexpr uint32_t refinement_batch=512u;
-        std::vector<RefinedRow> rows;
-        uint32_t batch_begin=0u;
-        auto refine=[&]{
-            // Stratified cosine-weighted hemisphere quadrature. A fixed
-            // low-discrepancy azimuth sequence avoids the old 12/27-ray
-            // axis-aligned lobes. Every hit has the same normalized weight.
-            const double weight=1./double(spatial_samples*refinement_directions);
-            auto radical_inverse=[](uint32_t x){
-                x=(x<<16u)|(x>>16u);
-                x=((x&0x55555555u)<<1u)|((x&0xaaaaaaaau)>>1u);
-                x=((x&0x33333333u)<<2u)|((x&0xccccccccu)>>2u);
-                x=((x&0x0f0f0f0fu)<<4u)|((x&0xf0f0f0f0u)>>4u);
-                x=((x&0x00ff00ffu)<<8u)|((x&0xff00ff00u)>>8u);
-                return double(x)/4294967296.;
-            };
+        next_node.store(0);
+        auto integrate_rows=[&]{
+            uint64_t local_rays=0,local_unmapped=0;uint32_t local_compressed=0;
+            std::vector<std::pair<uint32_t,double>> entries,compact;
+            entries.reserve(384);compact.reserve(128);
             for(;;){
-                uint32_t index=next_node.fetch_add(1u);
-                if(index>=rows.size())break;
-                uint32_t i=candidates[batch_begin+index];
-                const auto &p=t.patches[i];
-                auto &row=rows[index];
-                for(uint32_t sample=0;sample<spatial_samples;++sample){
-                    V n=unit(Visibility::point(p.point_normals[sample]));
-                    V origin=Visibility::point(p.points[sample])+n*(eps*3.);
-                    V tangent=unit(cross(std::abs(n.y)>.9?V{1,0,0}:V{0,1,0},n));
-                    V bitangent=cross(n,tangent);
-                    for(uint32_t j=0;j<refinement_directions;++j){
-                        double u=(double(j)+.5)/refinement_directions;
-                        double phi=2.*pi*(radical_inverse(j)+double(sample)*.6180339887498949);
-                        V d=unit(tangent*(std::sqrt(u)*std::cos(phi))+
-                            bitangent*(std::sqrt(u)*std::sin(phi))+n*std::sqrt(1.-u));
-                        ++row.rays;
+                uint32_t first=next_node.fetch_add(32u);
+                if(first>=n)break;
+                for(uint32_t i=first;i<std::min(n,first+32u);++i){
+                    const auto &p=t.patches[i];
+                    uint32_t quota=offsets[i+1u]-offsets[i];
+                    uint32_t count=ray_base+uint32_t(std::min(84.,std::floor(double(extra_rays)*(quota-minimum)/std::max(1.,double(extra_slots)))));
+                    // Divide directions into interleaved spatial samples;
+                    // stratify radius over the whole hemisphere at each site.
+                    entries.clear();compact.clear();
+                    double escaped=0.,lost=0.,half_sun[2]{},half_count[2]{};
+                    double phase=double(hash(i+1u,0x83a21f41u))/4294967296.;
+                    for(uint32_t j=0;j<count;++j){
+                        uint32_t sample=j%spatial_samples,angular=j/spatial_samples;
+                        uint32_t angular_count=(count+spatial_samples-1u-sample)/spatial_samples;
+                        V normal=unit(Visibility::point(p.point_normals[sample]));
+                        V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
+                        V tangent=unit(cross(std::abs(normal.y)>.9?V{1,0,0}:V{0,1,0},normal));
+                        V bitangent=cross(normal,tangent);
+                        double u=(angular+.5)/angular_count;
+                        double phi=2.*pi*(radical_inverse(angular)+phase+sample*.6180339887498949);
+                        V d=unit(tangent*(std::sqrt(u)*std::cos(phi))+bitangent*(std::sqrt(u)*std::sin(phi))+normal*std::sqrt(1.-u));
                         auto hit=t.visibility.trace_cpu(origin,d,limit,eps*.1);
-                        if(!hit.hit)continue; // physically escaped energy
-                        V q=origin+d*hit.distance+t.lo;
-                        auto basis=t.basis(q,hit.normal,hit.material);
+                        ++local_rays;uint32_t half=(sample+angular)&1u;
+                        half_count[half]+=1.;
+                        const double w=1./count;
+                        if(!hit.hit){escaped+=w;continue;}
+                        auto b=t.basis(origin+d*hit.distance+t.lo,hit.normal,hit.material);
                         for(uint32_t k=0;k<3u;++k){
-                            double w=weight*basis.weight[k];
-                            if(w<=1.e-12)continue;
-                            uint32_t target=existing(basis.key[k],hit.material);
-                            if(target==invalid){row.missing+=w;++row.unmapped;}
-                            else row.weights.emplace_back(target,p.area*w);
+                            double f=b.weight[k];if(f<=1.e-12)continue;
+                            uint32_t target=existing(b.key[k],hit.material);
+                            if(target==invalid){lost+=w*f;++local_unmapped;continue;}
+                            entries.emplace_back(target,w*f);
+                            const auto &q=t.patches[target];
+                            half_sun[half]+=f*q.sun/std::max(q.area,1.e-30)*pi;
                         }
                     }
+                    std::sort(entries.begin(),entries.end(),[](auto a,auto b){return a.first<b.first;});
+                    for(auto e:entries){
+                        if(!compact.empty()&&compact.back().first==e.first)compact.back().second+=e.second;
+                        else compact.push_back(e);
+                    }
+                    double retained=0.;for(auto e:compact)retained+=e.second;
+                    double error=0.;
+                    uint32_t at=offsets[i];
+                    if(compact.size()<=quota){
+                        for(auto e:compact){t.col[at]=e.first;t.value[at++]=float(e.second);}
+                    }else{
+                        ++local_compressed;
+                        // Preserve the strongest half of each row exactly.
+                        // Systematically resample the remaining coefficient
+                        // mass, preserving total incoming measure (no darkening).
+                        std::sort(compact.begin(),compact.end(),[](auto a,auto b){
+                            return a.second==b.second?a.first<b.first:a.second>b.second;
+                        });
+                        uint32_t keep=quota/2u,slots=quota-keep;
+                        double tail=retained;
+                        for(uint32_t k=0;k<keep;++k){
+                            auto e=compact[k];t.col[at]=e.first;t.value[at++]=float(e.second);tail-=e.second;
+                        }
+                        double step=tail/slots,cumulative=compact[keep].second;
+                        uint32_t k=keep,previous=invalid;
+                        for(uint32_t j=0;j<slots;++j){
+                            double target=(j+phase)*step;
+                            while(k+1u<compact.size()&&target>=cumulative)cumulative+=compact[++k].second;
+                            auto id=compact[k].first;
+                            if(id==previous)t.value[at-1u]+=float(step);
+                            else {t.col[at]=id;t.value[at++]=float(step);previous=id;}
+                        }
+                        // Exact L1 coefficient distortion for the compressed tail.
+                        uint32_t j=offsets[i]+keep;
+                        for(uint32_t k=keep;k<compact.size();++k){
+                            double actual=0.;
+                            if(j<at&&t.col[j]==compact[k].first)actual=t.value[j++];
+                            error+=std::abs(actual-compact[k].second);
+                        }
+                    }
+                    lengths[i]=at-offsets[i];
+                    escape[i]=float(escaped);missing[i]=float(lost);compression[i]=float(error);
+                    // The split estimate is a sampled first-bounce solar
+                    // diagnostic, not a claim of exact transport convergence.
+                    double split=std::abs(half_sun[0]/std::max(1.,half_count[0])-half_sun[1]/std::max(1.,half_count[1]));
+                    t.quality[i]=float(std::clamp(std::max({lost,split,error*.5}),0.,1.));
                 }
-                // Compact repeated targets before inserting reciprocal links.
-                std::sort(row.weights.begin(),row.weights.end(),[](auto a,auto b){return a.first<b.first;});
-                size_t used=0;
-                for(auto entry:row.weights){
-                    if(used&&row.weights[used-1u].first==entry.first)row.weights[used-1u].second+=entry.second;
-                    else row.weights[used++]=entry;
-                }
-                row.weights.resize(used);
             }
+            rays.fetch_add(local_rays);unmapped.fetch_add(local_unmapped);compressed.fetch_add(local_compressed);
         };
-        for(batch_begin=0;batch_begin<refined;batch_begin+=refinement_batch){
-            rows.clear();rows.resize(std::min(refinement_batch,refined-batch_begin));
-            next_node.store(0);
-            threads.clear();
-            for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(refine);
-            refine();for(auto &thread:threads)thread.join();
-            for(uint32_t index=0;index<rows.size();++index){
-                uint32_t i=candidates[batch_begin+index];auto &row=rows[index];
-                t.quality[i]=float(std::clamp(row.missing,0.,1.));
-                t.stats.refinement_rays+=row.rays;t.stats.refinement_unmapped+=row.unmapped;
-                for(auto [j,w]:row.weights){
-                    // Both refined directions represent the same reciprocal pair.
-                    if(selected[j])w*=.5;
-                    exchange(i,j,w);
-                }
-                ++t.stats.integrated_seeds;
+        threads.clear();
+        for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(integrate_rows);
+        integrate_rows();for(auto &thread:threads)thread.join();
+        // Pack the fixed reservations in place. Forward compaction cannot
+        // overwrite an unconsumed row since every length <= its reservation.
+        t.row.resize(size_t(n)+1u);
+        uint32_t cursor=0;
+        double escaped_mass=0.,missing_mass=0.,compression_mass=0.;
+        for(uint32_t i=0;i<n;++i){
+            t.row[i]=cursor;
+            for(uint32_t j=0;j<lengths[i];++j){
+                t.col[cursor]=t.col[offsets[i]+j];t.value[cursor]=t.value[offsets[i]+j];++cursor;
             }
+            escaped_mass+=t.patches[i].area*escape[i];missing_mass+=t.patches[i].area*missing[i];
+            compression_mass+=t.patches[i].area*compression[i];
+            if(t.quality[i]>.01f)++t.stats.unresolved_seeds;
         }
-        for(uint32_t i=0;i<t.patches.size();++i)
-            t.quality[i]=std::max(t.quality[i],float(std::clamp(dropped_mass[i]/t.patches[i].area,0.,1.)));
-        std::vector<RefinedRow>().swap(rows);
-        std::vector<double>().swap(dropped_mass);
-        std::vector<float>().swap(solar_variation);
-        std::vector<double>().swap(projected_mass);
-        for(float q:t.quality)if(q>.01f)++t.stats.unresolved_seeds;
-        std::fprintf(stderr,"GST: %llu adaptively refined nodes, %llu deferred, %llu geometric rays, %llu unresolved nodes\n",
-            (unsigned long long)t.stats.integrated_seeds,(unsigned long long)t.stats.refinement_skipped,
-            (unsigned long long)t.stats.refinement_rays,(unsigned long long)t.stats.unresolved_seeds);
-        // Enforce the row bound without destroying reciprocity. Scaling one
-        // undirected exchange by min(endpoint factors) bounds both rows.
-        // This is a conservative correction, not an exact integration proof.
-        std::vector<double> row_mass(t.patches.size(),0.);
-        for(auto [k,w]:edges){
-            uint32_t a=uint32_t(k>>32),b=uint32_t(k);
-            row_mass[a]+=w;if(a!=b)row_mass[b]+=w;
-        }
-        for(uint32_t i=0;i<row_mass.size();++i){
-            if(row_mass[i]>t.patches[i].area&&row_mass[i]>0.){
-                row_mass[i]=t.patches[i].area/row_mass[i];++t.stats.scaled_rows;
-                t.quality[i]=std::max(t.quality[i],float(1.-row_mass[i]));
-            }else row_mass[i]=1.;
-        }
-        for(auto &[k,w]:edges)w*=std::min(row_mass[uint32_t(k>>32)],row_mass[uint32_t(k)]);
-        std::vector<double>().swap(row_mass);
-        t.stats.unresolved_seeds=0;for(float q:t.quality)if(q>.01f)++t.stats.unresolved_seeds;
-        const uint32_t n=uint32_t(t.patches.size());
-        t.row.assign(size_t(n)+1,0);
-        std::vector<std::pair<uint64_t,double>> sorted(edges.begin(),edges.end());
-        std::unordered_map<uint64_t,double>().swap(edges);
+        t.row[n]=cursor;t.col.resize(cursor);t.value.resize(cursor);
+        t.block_row={0u};t.incident_row.assign(size_t(n)+1u,0u);
+        t.stats.mean_escape=escaped_mass/mass;t.stats.mean_missing=missing_mass/mass;
+        t.stats.mean_compression_l1=compression_mass/mass;
+        t.stats.integrated_seeds=n;t.stats.refinement_rays=rays.load();
+        t.stats.refinement_unmapped=unmapped.load();t.stats.compressed_rows=compressed.load();
+        std::fprintf(stderr,"GST: %u receiver rows, %u links, %llu rays, %llu compressed rows; area-weighted escape %.6f missing %.6f compression L1 %.6f\n",
+            n,cursor,(unsigned long long)t.stats.refinement_rays,(unsigned long long)t.stats.compressed_rows,
+            t.stats.mean_escape,t.stats.mean_missing,t.stats.mean_compression_l1);
         std::unordered_map<uint64_t,uint32_t>().swap(ids);
-        t.compress_far(sorted);
-        std::sort(sorted.begin(),sorted.end(),[](auto &a,auto &b){return a.first<b.first;});
-        for(auto [k,w]:sorted){uint32_t a=uint32_t(k>>32),b=uint32_t(k);++t.row[a+1];if(a!=b)++t.row[b+1];}
-        for(uint32_t i=0;i<n;++i)t.row[i+1]+=t.row[i];
-        t.col.resize(t.row.back());t.value.resize(t.row.back());auto next=t.row;
-        auto put=[&](uint32_t a,uint32_t b,double w){
-            uint32_t i=next[a]++;t.col[i]=b;t.value[i]=float(w/std::max(t.patches[a].area,1.e-30));
-        };
-        for(auto [k,w]:sorted){uint32_t a=uint32_t(k>>32),b=uint32_t(k);put(a,b,w);if(a!=b)put(b,a,w);}
         for(uint32_t i=0;i<n;++i){
             const auto &p=t.patches[i];const auto &m=t.material(p.material);
             t.rho.push_back(m.rho);t.emission.push_back(m.emission);
@@ -1208,7 +1113,7 @@ struct Transport {
             double sum=0.;for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=t.value[j];
             for(uint32_t j=t.incident_row[i];j<t.incident_row[i+1];++j)sum+=t.incident_weights[j];
             t.stats.max_row=std::max(t.stats.max_row,sum);
-            if(sum>1.00001)throw std::runtime_error("GST nonconservative footprint row");
+            if(sum>1.00001)throw std::runtime_error("GST nonconservative receiver row");
             t.injection.push_back(float(sun));
         }
         for(const auto &m:t.materials){t.source_rho.push_back(m.rho);t.source_emission.push_back(m.emission);}
@@ -1227,7 +1132,6 @@ struct Transport {
         // Keep the visibility accelerator within a separately reported budget.
         // If a scene exceeds it, the old projected visibility remains explicit;
         // never advertise exact visibility when the original model is absent.
-        std::vector<std::pair<uint64_t,double>>().swap(sorted);
         std::fprintf(stderr,"GST: model visibility %s, %llu triangles, %.2f MiB\n",
             t.stats.visibility_available?"enabled":"UNAVAILABLE (budget or empty geometry)",
             (unsigned long long)t.stats.visibility_triangles,
@@ -1426,7 +1330,7 @@ public:
         for(auto &b:b_)release(b);
         // Every basis node participated in the same transport solve. No
         // post-solve neighbor gather or repaired radiance buffer is used.
-        std::fprintf(stderr,"GST: %u native basis nodes, %llu nodes with quadrature deficit\n",
+        std::fprintf(stderr,"GST: %u native basis nodes, %llu nodes with sampling/compression warning\n",
             native_,(unsigned long long)stats.unresolved_seeds);
     }
     size_t device_bytes() const{return bytes_;}
