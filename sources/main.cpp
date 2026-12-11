@@ -1063,7 +1063,7 @@ namespace renderer
             ImGui::Text("%.1f FPS",ImGui::GetIO().Framerate);
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
-            ImGui::Text("GST: %u directions / two-sided static transport",GI->stats.directions);
+            ImGui::Text("GST: %u projected directions (unused) / receiver-space transport",GI->stats.directions);
             ImGui::Text("Frame shading: %s",exact_frame?"exact solar (slow)":"P1 nodal / bounded solar beams");
             ImGui::Text("Solar pages: %u / %u",GI->stats.shadow_pages,GI->stats.shadow_candidates);
             ImGui::Text("Solar beams: %llu complete / %llu overflow",
