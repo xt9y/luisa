@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/scene.h"
+#include <gst_chart.h>
 
 #include <algorithm>
 #include <memory>
@@ -54,6 +55,7 @@ namespace model
                 // GST surface domain: stable source mesh index, not transient cluster ID.
                 // The original material is still used for the base color below.
                 mesh.material_id = static_cast<uint32_t>(meshIds.size());
+                mesh.surface_charts = source.surface_charts.data();
 
                 const scene::Material *material = source.material_id < _source.materials.size()
                     ? &_source.materials[source.material_id]
@@ -75,15 +77,15 @@ namespace model
             {
                 if (instance.mesh_id >= meshIds.size())
                     throw std::runtime_error("USD importer produced an invalid mesh reference");
-                check(nanite_add_spatial_instance(
+                check(nanite_add_spatial_instance_domain(
                     built.get(), meshIds[instance.mesh_id], instance.transform.data(),
-                    instance.chunk_size));
+                    instance.chunk_size, instance.domain_base));
             }
             _nanite = std::move(built);
         }
 
     public:
-        explicit Scene(scene::Data source) : _source(std::move(source)) {}
+        explicit Scene(scene::Data source) : _source(std::move(source)) {gst_chart::prepare(_source);}
         Scene(Scene &&) noexcept = default;
         Scene &operator=(Scene &&) noexcept = default;
         Scene(const Scene &) = delete;
