@@ -22,6 +22,7 @@ namespace world_chunks {
     struct Window {
         Cell cell{};
         uint32_t radius{};
+        std::array<uint32_t,3> axes{}; // archive streaming semiaxes, in chunks
         bool operator==(const Window &) const = default;
         uint64_t count() const {
             const uint64_t side = 2ull * radius + 1ull;
