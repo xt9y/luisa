@@ -33,28 +33,43 @@ namespace world_chunks {
             return ring(cell, other.cell) + other.radius <= radius;
         }
     };
-    // The resident square is an anchor, not a camera-following sphere.
-    // Grow one ring at a time; don't discard it for ordinary cell crossings.
+    // Coverage is monotone: a new snapshot must contain every previous
+    // cell. Camera movement changes detail, not whether geometry exists.
+    inline Window unite(Window a, Window b) {
+        const int64_t lo_x = std::min(a.cell.x - int64_t(a.radius), b.cell.x - int64_t(b.radius));
+        const int64_t hi_x = std::max(a.cell.x + int64_t(a.radius), b.cell.x + int64_t(b.radius));
+        const int64_t lo_z = std::min(a.cell.z - int64_t(a.radius), b.cell.z - int64_t(b.radius));
+        const int64_t hi_z = std::max(a.cell.z + int64_t(a.radius), b.cell.z + int64_t(b.radius));
+        const uint64_t radius = uint64_t(std::max(hi_x - lo_x, hi_z - lo_z) + 1) / 2u;
+        if (radius > std::numeric_limits<uint32_t>::max())
+            throw std::runtime_error("World coverage exceeds chunk index range");
+        return {{lo_x + (hi_x - lo_x) / 2, lo_z + (hi_z - lo_z) / 2}, uint32_t(radius)};
+    }
     inline Window next_window(Window resident, Cell player, uint32_t limit) {
-        const uint32_t near_radius = std::min(1u, limit);
-        const Window near{player, near_radius};
-        if (!resident.contains(player)) return near;
-        if (resident.radius > limit) return {player, limit};
+        const uint32_t near_radius = std::min(2u, limit);
+        const uint32_t guard = std::min(4u, limit);
+        if (!resident.contains(player))
+            return unite(resident, {player, near_radius});
+        if (resident.radius >= 1u && !resident.covers({player, std::min(1u, limit)}))
+            return unite(resident, {player, near_radius});
+        // First present c0, c1 and c2 in order. Thereafter use larger
+        // batches to avoid dozens of world-sized renderer recreations.
         if (resident.radius < limit) {
-            Window grow{resident.cell, resident.radius + 1u};
-            if (grow.covers(near)) return grow;
+            const uint32_t step = resident.radius < 2u ? 1u : std::max(1u, resident.radius / 2u);
+            const uint32_t radius = resident.radius + std::min(step, limit - resident.radius);
+            Window grown{resident.cell, radius};
+            if (resident.radius >= 2u && !grown.covers({player, guard}))
+                return unite(grown, {player, guard});
+            return grown;
         }
-        if (!resident.covers(near))
-            return {player, std::min(limit, std::max(resident.radius, near_radius))};
-        if (resident.radius < limit) return {resident.cell, resident.radius + 1u};
+        // The configured limit bounds proactive expansion, not already
+        // published coverage. Crossing it must not delete visible objects.
+        if (!resident.covers({player, near_radius}))
+            return unite(resident, {player, near_radius});
         return resident;
     }
-    inline bool can_publish(Window resident, Window candidate, Cell player, uint32_t limit) {
-        if (candidate == resident || candidate.radius > limit || !candidate.contains(player))
-            return false;
-        const Window near{player, std::min(1u, limit)};
-        // Never trade already-covered near cells for a stale snapshot.
-        return !resident.covers(near) || candidate.covers(near);
+    inline bool can_publish(Window resident, Window candidate, Cell, uint32_t) {
+        return candidate != resident && candidate.covers(resident);
     }
     inline Cell cell_at(double x, double z, double size) {
         auto axis = [size](double value) -> int64_t {
@@ -165,12 +180,21 @@ namespace world_chunks {
         check(ring({0, 0}, {-2, 1}) == 2);
         check(next_window({{0, 0}, 0}, {0, 0}, 8) == Window{{0, 0}, 1});
         check(next_window({{0, 0}, 1}, {0, 0}, 8) == Window{{0, 0}, 2});
-        check(next_window({{0, 0}, 2}, {1, 0}, 8) == Window{{0, 0}, 3});
+        check(next_window({{0, 0}, 2}, {0, 0}, 8).covers({{0, 0}, 2}));
         check(next_window({{0, 0}, 8}, {1, 1}, 8) == Window{{0, 0}, 8});
-        check(next_window({{0, 0}, 8}, {8, 0}, 8) == Window{{8, 0}, 8});
-        check(next_window({{0, 0}, 8}, {20, 0}, 8) == Window{{20, 0}, 1});
-        check(can_publish({{0, 0}, 2}, {{0, 0}, 3}, {1, 0}, 8));
+        check(next_window({{0, 0}, 8}, {20, 0}, 8).covers({{0, 0}, 8}));
+        check(can_publish({{0, 0}, 2}, {{0, 0}, 3}, {20, 0}, 8));
         check(!can_publish({{0, 0}, 2}, {{-2, 0}, 1}, {1, 0}, 8));
+        for (int x = -20; x <= 20; ++x) for (int z = -20; z <= 20; ++z) {
+            const Cell player{x, z};
+            for (uint32_t radius = 0; radius <= 8; ++radius) {
+                Window old{{0, 0}, radius};
+                Window next = next_window(old, player, 8);
+                check(next.covers(old));
+                check(next.contains(player));
+                check(next == old || can_publish(old, next, player, 8));
+            }
+        }
         check(center({-1, 0}, 8.)[0] == -4.);
         check(half_width(a, 8.) == 20.);
         const std::array<PointBound, 6> points{{
