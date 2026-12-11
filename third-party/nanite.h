@@ -16419,9 +16419,13 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         }
         if(culling) {
             commands << reset_draws().dispatch(draw_count);
-            commands << reset_blocks().dispatch(1u);
-            for(auto it=hierarchy_levels.rbegin();it!=hierarchy_levels.rend();++it)
-                commands << cull_blocks(it->x,it->y,eye,fwd,right,up).dispatch(it->y);
+            commands << reset_blocks().dispatch(hierarchy_level_count);
+            for(uint level=hierarchy_level_count;level-- >0u;) {
+                const uint next_first=level?hierarchy_levels[level-1u].x:0u;
+                commands << prepare_hierarchy(hierarchy_dispatch,level).dispatch(1u);
+                commands << cull_blocks(level,hierarchy_levels[level].x,next_first,eye,fwd,right,up)
+                    .dispatch(hierarchy_dispatch,0u,1u);
+            }
             commands << prepare_visible_blocks(visible_dispatch).dispatch(1u);
             commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
                 prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
