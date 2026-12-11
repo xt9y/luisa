@@ -70,6 +70,7 @@ struct Config {
     double residual_tolerance=1.e-4;
     bool physical_correction=true,gradient_reconstruction=true;
     uint32_t correction_iterations=12u;
+    uint32_t runtime_budget_mib=256u;
     uint32_t visibility_budget_mib=512;
 };
 struct Stats {
@@ -90,6 +91,7 @@ struct Stats {
     double max_row=0.,mean_escape=0.,mean_missing=0.,mean_compression_l1=0.,max_row_closure=0.;
     uint64_t compressed_rows=0,correction_rays=0,correction_nodes=0;
     double physical_residual_rms=0.,physical_residual_se=0.,correction_rms=0.;
+    bool gradients_active=false;
     uint32_t shadow_pages=0,shadow_candidates=0;
     uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0,solar_branches=0;
     std::array<uint32_t,2> iterations{};
@@ -1218,7 +1220,7 @@ class Gpu {
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
     float epsilon_,trace_distance_;
     uint32_t node_count_=0;
-    bool exact_visibility_=false,solar_cache_available_=false;
+    bool exact_visibility_=false,solar_cache_available_=false,gradients_ready_=false;
     size_t bytes_=0;
     lcompute::Buffer<uint4> table_;
     lcompute::Buffer<uint32_t> row_,col_,block_row_,block_nodes_,incident_row_,incident_side_;
@@ -1233,6 +1235,7 @@ class Gpu {
     lcompute::Buffer<float> residual_;
     lcompute::Buffer<float4> rho_,first_solar_,first_emission_,source_rho_,source_emission_,b_[2],response_[2],basis_meta_;
     lcompute::Buffer<float> node_quality_;
+    lcompute::Buffer<uint4> gradients_;
     template<class T> lcompute::Buffer<T> upload(const std::vector<T> &src){
         auto b=gpu_.create_buffer<T>(std::max<size_t>(1,src.size()));
         bytes_+=std::max<size_t>(1,src.size())*sizeof(T);
@@ -1576,8 +1579,52 @@ public:
         release(block_row_);release(block_nodes_);release(block_weights_);release(incident_row_);
         release(incident_side_);release(incident_weights_);release(block_means_);
         for(auto &b:b_)release(b);
-        // Every basis node participated in the same transport solve. No
-        // post-solve neighbor gather or repaired radiance buffer is used.
+        // Monotone chart-local Hermite slopes, quantized relative to the
+        // nodal radiance. Four packed words per node (16 bytes), no extra
+        // rays, no screen-space smoothing. Respect the runtime memory cap.
+        if(t.cfg.gradient_reconstruction&&bytes_+size_t(n_)*sizeof(uint4)<=size_t(t.cfg.runtime_budget_mib)*1048576u){
+            std::vector<uint4> packed(n_,make_uint4(0u));
+            auto lookup=[&](uint32_t key,uint32_t domain){
+                uint32_t mask=uint32_t(t.table.size()-1u),h=hash(key,domain);
+                for(uint32_t k=0;k<t.stats.max_probe;++k){
+                    auto e=t.table[(h+k)&mask];if(!e.z)break;
+                    if(e.x==key&&e.y==domain)return e.z-1u;
+                }
+                return invalid;
+            };
+            auto encode=[](const float4 &v,const float4 &a,const float4 &b){
+                uint32_t bits=0u;
+                for(uint32_t c=0;c<3u;++c){
+                    double x=double(v[c])-a[c],y=double(b[c])-v[c];
+                    double slope=x*y>0.?std::copysign(std::min(std::abs(x),std::abs(y)),x):0.;
+                    double q=std::clamp(slope/std::max(double(v[c]),1.e-20),-2.,2.);
+                    uint32_t byte=uint32_t(std::lround(q*63.5+127.));
+                    bits|=byte<<(c*8u);
+                }
+                return bits;
+            };
+            constexpr uint32_t zero=0x007f7f7fu;
+            for(uint32_t mode=0;mode<2u;++mode){
+                std::vector<float4> field(n_);
+                stream_<<response_[mode].copy_to(field.data())<<lcompute::synchronize();
+                for(uint32_t i=0;i<n_;++i){
+                    const auto &p=t.patches[i];
+                    uint32_t x=p.key&16383u,y=(p.key>>14u)&16383u,side=(p.key>>28u)&1u;
+                    auto derivative=[&](bool vertical){
+                        uint32_t coord=vertical?y:x;
+                        if(!coord||coord>=16383u)return zero;
+                        uint32_t step=vertical?1u<<14u:1u;
+                        uint32_t a=lookup(p.key-step,p.material),b=lookup(p.key+step,p.material);
+                        if(a==invalid||b==invalid)return zero;
+                        return encode(field[i],field[a],field[b]);
+                    };
+                    packed[i][mode*2u]=derivative(false);
+                    packed[i][mode*2u+1u]=derivative(true);
+                }
+            }
+            gradients_=upload(packed);gradients_ready_=stats.gradients_active=true;
+        }
+        // Every basis node participated in the same transport solve.
         std::fprintf(stderr,"GST: %u native basis nodes, %llu nodes with sampling/compression warning\n",
             native_,(unsigned long long)stats.unresolved_seeds);
     }
@@ -1784,20 +1831,60 @@ public:
                 if_(v>u,[&]{
                     k1=ix|((iy+1u)<<14u)|side;w0=1.f-v;w1=v-u;w2=u;
                 });
-                auto add=[&](UInt key,Float w){
+                std::array<Float3,3> sv{lcompute::make_float3(0.f),lcompute::make_float3(0.f),lcompute::make_float3(0.f)};
+                std::array<Float3,3> ev=sv;
+                std::array<UInt4,3> grad{lcompute::make_uint4(0x007f7f7fu),lcompute::make_uint4(0x007f7f7fu),lcompute::make_uint4(0x007f7f7fu)};
+                auto add=[&](UInt key,Float w,uint32_t slot){
                     if_(w>1.e-7f,[&]{
                         UInt4 entry=lookup_cell(key,domain);
                         if_(entry.z!=0u,[&]{
                             UInt patch=entry.z-1u;
-                            solar+=response_[0]->read(patch).xyz()*w;
-                            emissive+=response_[1]->read(patch).xyz()*w;
+                            sv[slot]=response_[0]->read(patch).xyz();
+                            ev[slot]=response_[1]->read(patch).xyz();
+                            solar+=sv[slot]*w;emissive+=ev[slot]*w;
+                            if(gradients_ready_)grad[slot]=gradients_->read(patch);
                             missing+=node_quality_->read(patch)*w;
                             if(read_residual)res+=residual_->read(patch)*w;
                             total+=w;
                         }).else_([&]{missing+=w;});
                     });
                 };
-                add(k0,w0);add(k1,w1);add(k2,w2);
+                add(k0,w0,0u);add(k1,w1,1u);add(k2,w2,2u);
+                if(gradients_ready_){
+                    // Cubic triangular Bernstein reconstruction. Edge
+                    // controls are derived from limited nodal slopes.
+                    // Clamp to the available nodal range to avoid ringing.
+                    if_((total>.99999f)&(grid.w>0.f),[&]{
+                        std::array<Float,3> weights{w0,w1,w2};
+                        std::array<UInt,3> keys{k0,k1,k2};
+                        auto decode=[](UInt bits,Float3 value){
+                            return value*lcompute::make_float3(
+                                (cast<float>(bits&255u)-127.f)/63.5f,
+                                (cast<float>((bits>>8u)&255u)-127.f)/63.5f,
+                                (cast<float>((bits>>16u)&255u)-127.f)/63.5f);
+                        };
+                        auto reconstruct=[&](const std::array<Float3,3> &values,uint32_t mode,Float3 linear){
+                            Float3 result=linear,interior=lcompute::make_float3(0.f);
+                            Float3 low=lcompute::make_float3(1.e30f),high=lcompute::make_float3(0.f);
+                            for(uint32_t i=0;i<3u;++i){
+                                if_(weights[i]>1.e-7f,[&]{low=min(low,values[i]);high=max(high,values[i]);});
+                                Float3 dx=decode(grad[i][mode*2u],values[i]);
+                                Float3 dy=decode(grad[i][mode*2u+1u],values[i]);
+                                for(uint32_t j=0;j<3u;++j)if(i!=j){
+                                    Float x=cast<float>(keys[j]&16383u)-cast<float>(keys[i]&16383u);
+                                    Float y=cast<float>((keys[j]>>14u)&16383u)-cast<float>((keys[i]>>14u)&16383u);
+                                    Float3 delta=dx*x+dy*y-(values[j]-values[i]);
+                                    result+=delta*(weights[i]*weights[i]*weights[j]);
+                                    interior+=delta;
+                                }
+                            }
+                            result+=interior*(weights[0]*weights[1]*weights[2]/3.f);
+                            return clamp(result,low,high);
+                        };
+                        solar=reconstruct(sv,0u,solar);
+                        emissive=reconstruct(ev,1u,emissive);
+                    });
+                }
                 // Missing basis mass is not invented by sampling a different
                 // surface. Renormalize only the same chart's available nodes.
                 if_(total>1.e-7f,[&]{solar/=total;emissive/=total;res/=total;});
