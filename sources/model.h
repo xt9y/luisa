@@ -345,11 +345,10 @@ namespace model
                     chunk.aggregate_output_part_bound = prior.aggregate_output_part_bound;
                     chunk.aggregate_group_state_bound = prior.aggregate_group_state_bound;
                     chunk.aggregate_root_work_bound = prior.aggregate_root_work_bound;
+                    chunk.aggregate_proxy_bytes = prior.aggregate_proxy_bytes;
+                    dst.spatial_proxy_bytes += prior.aggregate_proxy_bytes;
                     ++_reused_chunks;
                 }
-                // Conservatively charge all previously accounted proxy bytes.
-                // Reused aggregates must not bypass the per-scene budget.
-                if (_reused_chunks) dst.spatial_proxy_bytes = old->data->spatial_proxy_bytes;
             }
             checkpoint();
             _previous_mesh_remap = std::move(old_mesh);
