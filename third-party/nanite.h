@@ -131,6 +131,8 @@ typedef struct nanite_config {
     float streaming_radius;
     /* Horizontal world chunk size; zero preserves ordinary screen-error LOD. */
     float world_chunk_size;
+    /* Horizontal square render radius, in chunks; zero means unlimited. */
+    uint32_t world_chunk_radius;
 } nanite_config;
 
 typedef struct nanite_camera {
@@ -144,6 +146,7 @@ typedef struct nanite_scene_info {
     size_t clusters, groups, nodes, pages;
     size_t source_triangles, stored_triangles;
     float bounds_min[3], bounds_max[3];
+    size_t voxel_proxy_meshes, voxel_proxy_triangles;
 } nanite_scene_info;
 
 typedef struct nanite_chunk_info {
@@ -233,6 +236,7 @@ int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer
                             const uint32_t *mesh_remap, size_t mesh_count);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
+void nanite_set_world_chunk_radius(nanite_renderer *renderer, uint32_t radius);
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius);
 /* Actual radius after bounded-workload fallback (zero = unlimited). */
 float nanite_get_effective_streaming_radius(const nanite_renderer *renderer);
@@ -15399,13 +15403,12 @@ static auto setup(
     const bool disable_assembly_proxies = env_enabled("NANITE_DISABLE_ASSEMBLY_PROXIES");
     const bool strict_lod = env_enabled("NANITE_STRICT_LOD");
     const float world_chunk_size = config.world_chunk_size;
-    // World-space distance to the bounding sphere, including altitude.
-    // The chunk size is merely a scale unit; integer chunk boundaries
-    // have no role in the LOD decision.
+    // Independent metric distance scale. Changing the chunk dimensions
+    // must not change the visual LOD policy.
     auto distance_band = [world_chunk_size](Float4 bounds, Float4 eye) -> Float {
         if (world_chunk_size <= 0.f) return 2.f;
         Float3 delta = make_float3(bounds.x-eye.x, bounds.y-eye.y, bounds.z-eye.z);
-        return max(length(delta) - bounds.w, 0.f) / world_chunk_size;
+        return max(length(delta) - bounds.w, 0.f) / 8.f;
     };
     auto distance_threshold = [](Float band, Float pixels) -> Float {
         // Continuous, never force all source leaves just because a player
@@ -17366,7 +17369,8 @@ static auto setup(
             previous_streaming_radius = std::numeric_limits<float>::quiet_NaN(),
             previous_residency_revision = pages.revision,
             request_epoch = 0u](
-        const nanite_camera &camera, float lod_pixels, float streaming_radius) mutable {
+        const nanite_camera &camera, float lod_pixels, float streaming_radius,
+        uint world_chunk_radius) mutable {
         (void)keep_alive;
 
         auto eye = f4(camera.position[0], camera.position[1], camera.position[2], camera.near_plane);
@@ -17440,6 +17444,13 @@ static auto setup(
             };
             std::vector<VisibleChunk> visible_chunks;
             visible_chunks.reserve(4096u);
+            // Render coverage is centered on the current cell every frame,
+            // even while a new CPU/GPU snapshot is being prepared. Use AABB
+            // overlap so large authored objects crossing a cell are retained.
+            const bool limit_square = world_chunk_size > 0.f && world_chunk_radius > 0u;
+            const double half = (double(world_chunk_radius) + .5) * world_chunk_size;
+            const double center_x = limit_square ? (std::floor(double(camera.position[0])/world_chunk_size)+.5)*world_chunk_size : 0.;
+            const double center_z = limit_square ? (std::floor(double(camera.position[2])/world_chunk_size)+.5)*world_chunk_size : 0.;
             auto consider_chunk = [&](uint chunk_id) {
                 if (!scene.chunks[chunk_id].has_bounds)
                     return;
@@ -17451,15 +17462,15 @@ static auto setup(
                 if (!sphere_in_frustum_cpu(camera_frustum, bounds))
                     return;
                 const auto &chunk = scene.chunks[chunk_id];
+                if (limit_square && (chunk.hi.x < center_x-half || chunk.lo.x > center_x+half ||
+                                     chunk.hi.z < center_z-half || chunk.lo.z > center_z+half)) return;
                 float ring = 2.f;
                 if (world_chunk_size > 0.f) {
-                    float d2 = 0.f;
-                    for (int axis = 0; axis < 3; ++axis) {
-                        const float p = camera.position[axis];
-                        const float d = std::max({chunk.lo[axis]-p, p-chunk.hi[axis], 0.f});
-                        d2 += d*d;
-                    }
-                    ring = std::sqrt(d2) / world_chunk_size;
+                    const float x = camera.position[0], y = camera.position[1], z = camera.position[2];
+                    const float dx = std::max({chunk.lo.x-x, x-chunk.hi.x, 0.f});
+                    const float dy = std::max({chunk.lo.y-y, y-chunk.hi.y, 0.f});
+                    const float dz = std::max({chunk.lo.z-z, z-chunk.hi.z, 0.f});
+                    ring = std::sqrt(dx*dx+dy*dy+dz*dz) / 8.f;
                 }
                 bool use_aggregate = false;
                 float aggregate_error_pixels =
@@ -18173,7 +18184,7 @@ struct nanite_renderer {
     uint32_t indexed_reference_draws{};
     uint64_t indexed_reference_triangles{};
 #endif
-    std::function<void(const nanite_camera &, float, float)> dispatch;
+    std::function<void(const nanite_camera &, float, float, uint32_t)> dispatch;
     bool rendered = false;
     float effective_streaming_radius{};
     uint32_t radius_recovery_frames{};
@@ -18227,7 +18238,7 @@ nanite_config nanite_default_config(void)
 {
     // A hard spherical cutoff removes distant terrain and foliage even
     // when their coarse LOD is visible. Default to the full view frustum.
-    return {1280u, 720u, 64u, 1.f, 1'048'576u, 0.f, 0.f};
+    return {1280u, 720u, 64u, 1.f, 1'048'576u, 0.f, 0.f, 0u};
 }
 
 nanite_scene *nanite_scene_create(void)
@@ -18623,7 +18634,13 @@ int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info)
 
         *info = {clusters, groups, nodes, s.pages.size(),
                  s.source_triangles, s.stored_triangles,
-                 {s.lo.x, s.lo.y, s.lo.z}, {s.hi.x, s.hi.y, s.hi.z}};
+                 {s.lo.x, s.lo.y, s.lo.z}, {s.hi.x, s.hi.y, s.hi.z}, 0u, 0u};
+        for (size_t i = 0; i < s.assets.size(); ++i) {
+            if (!s.shared_mesh_usage[i] || !s.assets[i].voxel_proxy) continue;
+            ++info->voxel_proxy_meshes;
+            for (const auto &cluster : s.assets[i].clusters)
+                info->voxel_proxy_triangles += cluster.triangles;
+        }
         return 1;
     });
 }
@@ -18777,6 +18794,11 @@ void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels)
         renderer->config.lod_pixels = pixels;
 }
 
+void nanite_set_world_chunk_radius(nanite_renderer *renderer, uint32_t radius)
+{
+    if (renderer) renderer->config.world_chunk_radius = radius;
+}
+
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius)
 {
     if (renderer && std::isfinite(radius) && radius >= 0.f) {
@@ -18869,7 +18891,7 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
         if (renderer->config.world_chunk_size > 0.f) {
-            const double size = renderer->config.world_chunk_size;
+            const double size = 8.; // metric LOD prefetch, independent of chunk size
             const double x = camera->position[0], y = camera->position[1], z = camera->position[2];
             const double dx = x-renderer->near_x, dy = y-renderer->near_y, dz = z-renderer->near_z;
             if (!renderer->near_cell_valid || dx*dx+dy*dy+dz*dz >= size*size*.0625) {
@@ -18898,7 +18920,8 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         }
         for (;;) {
             try {
-                renderer->dispatch(*camera, renderer->config.lod_pixels, radius);
+                renderer->dispatch(*camera, renderer->config.lod_pixels, radius,
+                                   renderer->config.world_chunk_radius);
                 break;
             } catch (const CapacityExceeded &) {
                 if (!allow_fallback || (radius > 0.f && radius <= .5f))
