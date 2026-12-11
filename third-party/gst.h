@@ -32,6 +32,7 @@ using luisa::make_uint4;
 constexpr uint32_t invalid = UINT32_MAX;
 constexpr uint32_t beam_branch=UINT32_MAX-1u;
 constexpr double pi = 3.14159265358979323846;
+constexpr uint32_t spatial_samples = 6u, refinement_directions = 32u;
 
 struct V {
     double x{}, y{}, z{};
@@ -63,7 +64,7 @@ struct Config {
     uint32_t solar_tiles=256,solar_max_candidates=24;
     uint32_t solar_subdivision=3;
     uint32_t max_iterations=32;
-    uint32_t refinement_ray_budget=3000000;
+    uint32_t refinement_ray_budget=12000000;
     double residual_tolerance=1.e-4;
     uint32_t visibility_budget_mib=512;
 };
@@ -111,7 +112,7 @@ struct Patch {
     double area=0.,sun=0.,geometry_area=0.;
     V position_sum{},normal_sum{},anchor{},anchor_normal{};
     double anchor_weight=0.;
-    std::array<V,3> points{},point_normals{};
+    std::array<float4,spatial_samples> points{},point_normals{};
     uint32_t samples=0;
 };
 
@@ -227,9 +228,9 @@ struct Visibility {
                     V h=cross(d,e2);double det=dot(e1,h);
                     if(std::abs(det)<1.e-20)continue;
                     V q=o-a;double u=dot(q,h)/det;
-                    if(u< -1.e-9||u>1.+1.e-9)continue;
+                    if(u< -1.e-6||u>1.+1.e-6)continue;
                     V r=cross(q,e1);double v=dot(d,r)/det;
-                    if(v< -1.e-9||u+v>1.+1.e-9)continue;
+                    if(v< -1.e-6||u+v>1.+1.e-6)continue;
                     double z=dot(e2,r)/det;
                     if(z<=eps||z>=result.distance)continue;
                     V normal=unit(cross(e1,e2));if(dot(normal,d)>0.)normal=normal*(-1.);
@@ -378,11 +379,11 @@ struct Transport {
         const uint32_t tiles=cfg.solar_tiles,cap=cfg.solar_max_candidates;
         const size_t count=size_t(tiles)*tiles,all=count*4u;
         const float empty=-std::numeric_limits<float>::max();
-        const double pad=std::max(cell*4.e-5,1.e-7);
+        const double pad=std::max({cell*4.e-5, std::sqrt(dot(hi-lo,hi-lo))*4.e-6,1.e-7});
         solar_beams.assign(all,make_uint4(std::bit_cast<uint32_t>(empty),
             std::bit_cast<uint32_t>(empty),0u,invalid));
         const size_t table_bytes=all*sizeof(uint4),budget=size_t(cfg.solar_cache_mib)*1048576u;
-        if(!stats.visibility_available||table_bytes>=budget)return;
+        if(!stats.visibility_available||table_bytes>=budget){solar_beams.clear();return;}
         // All child entries and triangle lists share one explicit memory budget.
         for(uint32_t k=0;k<4u;++k){
             const auto &p=solar_projections[k];
@@ -590,21 +591,28 @@ struct Transport {
             }
             return out;
         };
+        // Three degree-two quadrature points preserve the exact affine nodal
+        // mass while sampling the actual surface rather than its centroid.
+        auto triangle_mass=[&](V a,V b,V c,double area){
+            emit(a*(2./3.)+b*(1./6.)+c*(1./6.),n,area/3.);
+            emit(a*(1./6.)+b*(2./3.)+c*(1./6.),n,area/3.);
+            emit(a*(1./6.)+b*(1./6.)+c*(2./3.),n,area/3.);
+            ++stats.mass_pieces;
+        };
         auto integrate=[&](Poly p){
             if(p.count<3u)return;
             for(uint32_t j=1u;j+1u<p.count;++j){
                 V a=p.p[0],b=p.p[j],c=p.p[j+1u],v=cross(b-a,c-a);
                 double area=.5*std::sqrt(dot(v,v));
                 if(area<=1.e-30)continue;
-                V q=(a+b+c)*(1./3.);
-                emit(q,n,area);++stats.mass_pieces;
+                triangle_mass(a,b,c,area);
             }
         };
         // Most original detailed triangles are entirely inside one nodal
         // triangle. Avoid polygon clipping for those.
         auto ba=basis(tri.a,n,tri.material),bb=basis(tri.b,n,tri.material),bc=basis(tri.c,n,tri.material);
         if(ba.key==bb.key&&ba.key==bc.key){
-            emit((tri.a+tri.b+tri.c)*(1./3.),n,.5*std::sqrt(area2));++stats.mass_pieces;return;
+            triangle_mass(tri.a,tri.b,tri.c,.5*std::sqrt(area2));return;
         }
         Poly input;input.p[0]=tri.a;input.p[1]=tri.b;input.p[2]=tri.c;input.count=3;
         for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
@@ -614,8 +622,12 @@ struct Transport {
             p=clip(p,[&](V a){return y+1.-chart_coordinate(a,tri.material).y;});
             if(p.count<3u)continue;
             auto diagonal=[&](V a){V g=chart_coordinate(a,tri.material);return (g.x-x)-(g.y-y);};
-            integrate(clip(p,diagonal));
-            integrate(clip(p,[&](V a){return -diagonal(a);}));
+            // A nonzero 3D polygon can project onto the chart diagonal.
+            // Never integrate a coincident polygon twice.
+            bool positive=false,negative=false;
+            for(uint32_t j=0;j<p.count;++j){double d=diagonal(p.p[j]);positive|=d>0.;negative|=d<0.;}
+            if(!positive||!negative)integrate(p);
+            else {integrate(clip(p,diagonal));integrate(clip(p,[&](V a){return -diagonal(a);}));}
         }
     }
     Projection projection(V d,uint32_t size) const {
@@ -696,6 +708,7 @@ struct Transport {
         std::unordered_map<uint64_t,uint32_t> ids;
         std::unordered_map<uint64_t,double> edges;
         edges.reserve(std::min(config.max_pairs,100000u));
+        std::vector<double> dropped_mass;
         auto get_patch=[&](uint32_t key,uint32_t m) {
             const uint64_t k=(uint64_t(m)<<32)|key;
             auto it=ids.find(k);if(it!=ids.end())return it->second;
@@ -709,7 +722,11 @@ struct Transport {
             uint64_t k=(uint64_t(a)<<32)|b;
             auto it=edges.find(k);
             if(it==edges.end()){
-                if(edges.size()>=config.max_pairs){++t.stats.dropped_pairs;return;}
+                if(edges.size()>=config.max_pairs){
+                    ++t.stats.dropped_pairs;
+                    if(!dropped_mass.empty()){dropped_mass[a]+=w;dropped_mass[b]+=w;}
+                    return;
+                }
                 it=edges.emplace(k,0.).first;
             }
             it->second+=a==b?2.*w:w;
@@ -858,10 +875,10 @@ struct Transport {
                         // Deterministic weighted reservoir samples of the
                         // actual nodal mass; no centroid may float off surface.
                         uint32_t serial=++patch.samples;
-                        for(uint32_t k=0;k<3u;++k){
+                        for(uint32_t k=0;k<spatial_samples;++k){
                             uint32_t h=hash(serial+k*0x9e3779b9u,id+1u);
                             if(serial==1u||double(h)/4294967296.<w/patch.geometry_area){
-                                patch.points[k]=p-t.lo;patch.point_normals[k]=nn;
+                                patch.points[k]=vec4(p-t.lo);patch.point_normals[k]=vec4(nn);
                             }
                         }
                     }
@@ -879,6 +896,7 @@ struct Transport {
         std::fprintf(stderr,"GST: %llu surface charts, %zu budgeted basis nodes, %llu mass pieces, relative mass error %.8g\n",
             (unsigned long long)t.stats.charts,t.patches.size(),(unsigned long long)t.stats.mass_pieces,t.stats.mass_error);
         t.quality.assign(t.patches.size(),0.f);
+        dropped_mass.assign(t.patches.size(),0.);
         std::vector<double> projected_mass(t.patches.size(),0.);
         auto existing=[&](uint32_t key,uint32_t domain){
             auto it=ids.find((uint64_t(domain)<<32)|key);
@@ -971,85 +989,15 @@ struct Transport {
         std::vector<Hit>().swap(hits);
         std::vector<uint8_t>().swap(counts);
         std::vector<uint8_t>().swap(overflow);
-        // Four matched solar directions, dense coarse levels and sparse
-        // static fine pages. Pages are selected by depth discontinuity and
-        // curvature; unallocated pages explicitly fall back to coarse depth.
-        // Fine resolution is 8x coarse; one page is 64x64 (8x8 coarse).
+        // Four matched solar directions. The conservative triangle beam
+        // cache accelerates exact visibility; unresolved beams use the BVH.
+        // No approximate shadow atlas is built or sampled.
         t.shadow_projection=t.projection(sun_direction(),config.shadow);
         const auto &sp=t.shadow_projection;
-        const uint32_t coarse=config.shadow,tiles=coarse/8u,fine=coarse*8u;
-        const size_t sn=size_t(coarse)*coarse,tn=size_t(tiles)*tiles;
-        const float empty=-std::numeric_limits<float>::max();
-        t.shadow_depth.assign(sn*4u,empty);
-        t.shadow_pages.assign(tn*4u,invalid);
-        struct PageScore{double score;uint32_t id;};
-        std::vector<PageScore> scores;
         for(uint32_t k=0;k<4u;++k){
             int sx=(k&1u)?1:-1,sy=(k&2u)?1:-1;
-            auto p=t.projection(unit(sp.d+(sp.u*double(sx)+sp.v*double(sy))*.0023213),coarse);
-            t.solar_projections[k]=p;
-            float *depth=t.shadow_depth.data()+sn*k;
-            t.raster(p,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
-                depth[px]=std::max(depth[px],z);
-            });
-            // Sub-texel silhouettes can be entirely absent from the coarse
-            // depth map. Score tiny potentially visible casters from original
-            // geometry as well, instead of relying only on coarse gradients.
-            std::vector<float> detail(tn,0.f);
-            visit([&](const Triangle &tri){
-                V a=p.project(tri.a),b=p.project(tri.b),c=p.project(tri.c);
-                double x0=(std::min({a.x,b.x,c.x})-p.x0)/p.dx;
-                double x1=(std::max({a.x,b.x,c.x})-p.x0)/p.dx;
-                double y0=(std::min({a.y,b.y,c.y})-p.y0)/p.dy;
-                double y1=(std::max({a.y,b.y,c.y})-p.y0)/p.dy;
-                double width=x1-x0,height=y1-y0;
-                if(!std::isfinite(width)||!std::isfinite(height)||width<1.e-7||height<1.e-7||
-                   (width>4.&&height>4.)||x1<0.||y1<0.||x0>=coarse||y0>=coarse)return;
-                uint32_t x=uint32_t(std::clamp(std::floor((x0+x1)*.5),0.,double(coarse-1u)));
-                uint32_t y=uint32_t(std::clamp(std::floor((y0+y1)*.5),0.,double(coarse-1u)));
-                const float front=depth[size_t(y)*coarse+x];
-                if(std::max({a.z,b.z,c.z})<double(front)-t.cell*.10)return;
-                auto &score=detail[size_t(y/8u)*tiles+x/8u];
-                score=std::min(128.f,score+float(std::min(4.,1.+width*height)));
-            });
-            for(uint32_t ty=0;ty<tiles;++ty)for(uint32_t tx=0;tx<tiles;++tx){
-                double score=detail[size_t(ty)*tiles+tx];
-                for(uint32_t y=ty*8u;y<(ty+1u)*8u;++y)
-                for(uint32_t x=tx*8u;x<(tx+1u)*8u;++x){
-                    const float z=depth[size_t(y)*coarse+x];
-                    auto compare=[&](uint32_t xx,uint32_t yy){
-                        const float q=depth[size_t(yy)*coarse+xx];
-                        if((z==empty)!=(q==empty))score+=4.;
-                        else if(z!=empty)score+=std::min(4.,std::abs(double(z)-q)/std::max(t.cell*.02,1.e-10));
-                    };
-                    if(x+1u<coarse)compare(x+1u,y);
-                    if(y+1u<coarse)compare(x,y+1u);
-                }
-                if(score>0.)scores.push_back({score,uint32_t(k*tn+ty*tiles+tx)});
-            }
+            t.solar_projections[k]=t.projection(unit(sp.d+(sp.u*double(sx)+sp.v*double(sy))*.0023213),config.shadow);
         }
-        t.stats.shadow_candidates=uint32_t(scores.size());
-        std::sort(scores.begin(),scores.end(),[](auto a,auto b){
-            return a.score==b.score?a.id<b.id:a.score>b.score;
-        });
-        const uint32_t cap=uint32_t(size_t(config.shadow_page_budget_mib)*1048576u/(64u*64u*sizeof(float)));
-        t.stats.shadow_pages=std::min(cap,uint32_t(scores.size()));
-        for(uint32_t i=0;i<t.stats.shadow_pages;++i)t.shadow_pages[scores[i].id]=i;
-        t.shadow_fine.assign(size_t(t.stats.shadow_pages)*4096u,empty);
-        for(uint32_t k=0;k<4u;++k){
-            auto p=t.solar_projections[k];p.size=fine;p.dx/=8.;p.dy/=8.;
-            const uint32_t *pages=t.shadow_pages.data()+tn*k;
-            t.raster(p,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
-                uint32_t x=px%fine,y=px/fine;
-                uint32_t page=pages[(y/64u)*tiles+x/64u];
-                if(page==invalid)return;
-                size_t id=size_t(page)*4096u+(y%64u)*64u+x%64u;
-                t.shadow_fine[id]=std::max(t.shadow_fine[id],z);
-            },pages);
-            std::fprintf(stderr,"GST: solar map %u/4 complete\n",k+1u);
-        }
-        std::fprintf(stderr,"GST: %u/%u refined solar pages, %u virtual resolution, %.2f MiB fine depth\n",
-            t.stats.shadow_pages,t.stats.shadow_candidates,fine,double(t.shadow_fine.size()*sizeof(float))/1048576.);
         // Original visibility is mandatory for the continuous solver. The
         // old coarse projection source is deliberately not substituted.
         t.stats.visibility_available=build_visibility(t.visibility,t.lo,t.cell,
@@ -1064,6 +1012,7 @@ struct Transport {
         // samples drawn from each nodal mass; no coarse sun projection.
         std::atomic<uint32_t> next_node{0};
         std::atomic<uint64_t> solar_rays{0};
+        std::vector<float> solar_variation(t.patches.size(),0.f);
         auto inject=[&]{
             uint64_t rays=0;
             for(;;){
@@ -1071,18 +1020,23 @@ struct Transport {
                 if(first>=t.patches.size())break;
                 for(uint32_t i=first;i<std::min<size_t>(size_t(first)+128u,t.patches.size());++i){
                     auto &p=t.patches[i];
-                    double sun=0.;
-                    for(uint32_t sample=0;sample<3u;++sample){
-                        V normal=p.point_normals[sample];
-                        V origin=p.points[sample]+normal*(eps*3.);
+                    double sun=0.,min_sun=1.,max_sun=0.;
+                    for(uint32_t sample=0;sample<spatial_samples;++sample){
+                        V normal=unit(Visibility::point(p.point_normals[sample]));
+                        V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
+                        double sample_sun=0.;
                         for(const auto &solar:t.solar_projections){
-                            double cosine=dot(normal,solar.d);
-                            if(cosine<=0.)continue;
+                            V direction=Visibility::point(vec4(solar.d));
+                            double cosine=dot(normal,direction);
+                            if(cosine<=1.e-4)continue;
                             ++rays;
-                            if(!t.visibility.trace_cpu(origin,solar.d,limit,eps*.1,true).hit)
-                                sun+=cosine/(12.*pi);
+                            if(!t.visibility.trace_cpu(origin,direction,limit,eps*.1,true).hit)
+                                sample_sun+=cosine*.25;
                         }
+                        min_sun=std::min(min_sun,sample_sun);max_sun=std::max(max_sun,sample_sun);
+                        sun+=sample_sun/(double(spatial_samples)*pi);
                     }
+                    solar_variation[i]=float(max_sun-min_sun);
                     p.sun=p.area*sun;
                 }
             }
@@ -1098,87 +1052,88 @@ struct Transport {
         // first-hit geometry supplies source nodal weights. Replace old
         // incident edges rather than adding duplicate energy.
         std::vector<uint32_t> candidates;
-        for(uint32_t i=0;i<t.patches.size();++i){
+        auto priority=[&](uint32_t i){
             const auto &p=t.patches[i];
             double error=std::abs(projected_mass[i]-p.area)/p.area;
-            t.stats.projected_area+=projected_mass[i];
-            if(error>.18)candidates.push_back(i);
-            t.quality[i]=float(std::clamp(1.-projected_mass[i]/p.area,0.,1.));
-        }
-        auto priority=[&](uint32_t i){
-            double ratio=projected_mass[i]/t.patches[i].area;
-            return ratio<=1.e-8?4.:std::min(3.,std::abs(ratio-1.));
+            double dropped=dropped_mass[i]/p.area;
+            return std::max({std::min(4.,error),std::min(4.,dropped),double(solar_variation[i])});
         };
+        for(uint32_t i=0;i<t.patches.size();++i){
+            const auto &p=t.patches[i];
+            t.stats.projected_area+=projected_mass[i];
+            double error=std::abs(projected_mass[i]-p.area)/p.area;
+            t.quality[i]=float(std::clamp(std::max(error,dropped_mass[i]/p.area),0.,1.));
+            if(priority(i)>.05)candidates.push_back(i);
+        }
+        // Spend the fixed ray budget on measured coverage deficits, discarded
+        // exchange and sharp solar gradients, not only missing projected area.
         std::sort(candidates.begin(),candidates.end(),[&](uint32_t a,uint32_t b){
             double x=priority(a),y=priority(b);
             return x==y?(t.patches[a].area==t.patches[b].area?a<b:t.patches[a].area>t.patches[b].area):x>y;
         });
-        // Three origins, up to 12+27 directions per origin. Fixed global
-        // ray budget bounds construction independent of scene complexity.
-        const uint32_t refined=std::min(uint32_t(candidates.size()),config.refinement_ray_budget/117u);
+        const uint32_t refined=std::min(uint32_t(candidates.size()),
+            config.refinement_ray_budget/(spatial_samples*refinement_directions));
         t.stats.refinement_skipped=candidates.size()-refined;
         std::vector<uint8_t> selected(t.patches.size(),0);
-        for(uint32_t i=0;i<refined;++i)selected[candidates[i]]=1;
+        for(uint32_t i=0;i<refined;++i){selected[candidates[i]]=1;dropped_mass[candidates[i]]=0.;}
         for(auto it=edges.begin();it!=edges.end();){
             if(selected[uint32_t(it->first>>32)]||selected[uint32_t(it->first)])it=edges.erase(it);
             else ++it;
         }
-        const std::array<double,2> x2{-1./std::sqrt(3.),1./std::sqrt(3.)};
-        const std::array<double,3> x3{-std::sqrt(3./5.),0.,std::sqrt(3./5.)};
-        const std::array<double,3> w3{5./9.,8./9.,5./9.};
         struct RefinedRow{std::vector<std::pair<uint32_t,double>> weights;double missing=0.;uint64_t rays=0,unmapped=0;};
         std::vector<RefinedRow> rows(refined);
         next_node.store(0);
         auto refine=[&]{
+            // Stratified cosine-weighted hemisphere quadrature. A fixed
+            // low-discrepancy azimuth sequence avoids the old 12/27-ray
+            // axis-aligned lobes. Every hit has the same normalized weight.
+            const double weight=1./double(spatial_samples*refinement_directions);
+            auto radical_inverse=[](uint32_t x){
+                x=(x<<16u)|(x>>16u);
+                x=((x&0x55555555u)<<1u)|((x&0xaaaaaaaau)>>1u);
+                x=((x&0x33333333u)<<2u)|((x&0xccccccccu)>>2u);
+                x=((x&0x0f0f0f0fu)<<4u)|((x&0xf0f0f0f0u)>>4u);
+                x=((x&0x00ff00ffu)<<8u)|((x&0xff00ff00u)>>8u);
+                return double(x)/4294967296.;
+            };
             for(;;){
                 uint32_t index=next_node.fetch_add(1u);
                 if(index>=refined)break;
                 uint32_t i=candidates[index];
                 const auto &p=t.patches[i];
                 auto &row=rows[index];
-                for(uint32_t sample=0;sample<3u;++sample){
-                    V n=p.point_normals[sample],origin=p.points[sample]+n*(eps*3.);
-                    std::vector<std::pair<uint32_t,double>> hits;
-                    double missing=0.;
-                    auto integrate=[&](uint32_t order){
-                        hits.clear();missing=0.;double total=0.;
-                        uint32_t first_domain=invalid;bool first=true,discontinuity=false;
-                        double near_hit=limit;
-                        for(uint32_t chart=0;chart<3u;++chart)
-                        for(uint32_t a=0;a<order;++a)for(uint32_t b=0;b<order;++b){
-                            double x=order==2u?x2[a]:x3[a],y=order==2u?x2[b]:x3[b];
-                            double wa=order==2u?1.:w3[a],wb=order==2u?1.:w3[b];
-                            V d=chart==0?V{1.,x,y}:chart==1?V{x,1.,y}:V{x,y,1.};
-                            double l2=dot(d,d);d=unit(d);
-                            double cosine=dot(d,n);
-                            if(cosine<0.){d=d*(-1.);cosine=-cosine;}
-                            double w=wa*wb*cosine/(pi*l2*std::sqrt(l2));
+                for(uint32_t sample=0;sample<spatial_samples;++sample){
+                    V n=unit(Visibility::point(p.point_normals[sample]));
+                    V origin=Visibility::point(p.points[sample])+n*(eps*3.);
+                    V tangent=unit(cross(std::abs(n.y)>.9?V{1,0,0}:V{0,1,0},n));
+                    V bitangent=cross(n,tangent);
+                    for(uint32_t j=0;j<refinement_directions;++j){
+                        double u=(double(j)+.5)/refinement_directions;
+                        double phi=2.*pi*(radical_inverse(j)+double(sample)*.6180339887498949);
+                        V d=unit(tangent*(std::sqrt(u)*std::cos(phi))+
+                            bitangent*(std::sqrt(u)*std::sin(phi))+n*std::sqrt(1.-u));
+                        ++row.rays;
+                        auto hit=t.visibility.trace_cpu(origin,d,limit,eps*.1);
+                        if(!hit.hit)continue; // physically escaped energy
+                        V q=origin+d*hit.distance+t.lo;
+                        auto basis=t.basis(q,hit.normal,hit.material);
+                        for(uint32_t k=0;k<3u;++k){
+                            double w=weight*basis.weight[k];
                             if(w<=1.e-12)continue;
-                            total+=w;++row.rays;
-                            auto hit=t.visibility.trace_cpu(origin,d,limit,eps*.1);
-                            uint32_t domain=hit.hit?hit.material:invalid;
-                            if(first){first=false;first_domain=domain;}
-                            else if(domain!=first_domain)discontinuity=true;
-                            if(!hit.hit)continue;
-                            near_hit=std::min(near_hit,hit.distance);
-                            V q=origin+d*hit.distance+t.lo;
-                            auto basis=t.basis(q,hit.normal,hit.material);
-                            for(uint32_t k=0;k<3u;++k){
-                                double weight=w*basis.weight[k];
-                                if(weight<=1.e-12)continue;
-                                uint32_t target=existing(basis.key[k],hit.material);
-                                if(target==invalid){missing+=weight;++row.unmapped;}
-                                else hits.emplace_back(target,weight);
-                            }
+                            uint32_t target=existing(basis.key[k],hit.material);
+                            if(target==invalid){row.missing+=w;++row.unmapped;}
+                            else row.weights.emplace_back(target,p.area*w);
                         }
-                        return std::pair{total,discontinuity||near_hit<t.cell*2.};
-                    };
-                    auto [total,difficult]=integrate(2u);
-                    if(difficult)total=integrate(3u).first;
-                    if(total<=1.e-30){row.missing+=1./3.;continue;}
-                    row.missing+=missing/(3.*total);
-                    for(auto [j,w]:hits)row.weights.emplace_back(j,p.area*w/(3.*total));
+                    }
                 }
+                // Compact repeated targets before inserting reciprocal links.
+                std::sort(row.weights.begin(),row.weights.end(),[](auto a,auto b){return a.first<b.first;});
+                size_t used=0;
+                for(auto entry:row.weights){
+                    if(used&&row.weights[used-1u].first==entry.first)row.weights[used-1u].second+=entry.second;
+                    else row.weights[used++]=entry;
+                }
+                row.weights.resize(used);
             }
         };
         threads.clear();
@@ -1195,7 +1150,11 @@ struct Transport {
             }
             ++t.stats.integrated_seeds;
         }
+        for(uint32_t i=0;i<t.patches.size();++i)
+            t.quality[i]=std::max(t.quality[i],float(std::clamp(dropped_mass[i]/t.patches[i].area,0.,1.)));
         std::vector<RefinedRow>().swap(rows);
+        std::vector<double>().swap(dropped_mass);
+        std::vector<float>().swap(solar_variation);
         std::vector<double>().swap(projected_mass);
         for(float q:t.quality)if(q>.01f)++t.stats.unresolved_seeds;
         std::fprintf(stderr,"GST: %llu adaptively refined nodes, %llu deferred, %llu geometric rays, %llu unresolved nodes\n",
@@ -1277,7 +1236,7 @@ class Gpu {
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
     float shadow_bias_,epsilon_,trace_distance_;
     uint32_t node_count_=0;
-    bool exact_visibility_=false;
+    bool exact_visibility_=false,solar_cache_available_=false;
     size_t bytes_=0;
     lcompute::Buffer<uint4> table_;
     lcompute::Buffer<uint32_t> row_,col_,block_row_,block_nodes_,incident_row_,incident_side_;
@@ -1324,7 +1283,7 @@ public:
          epsilon_(float(std::max(t.cell*1.e-5,1.e-7))),
          trace_distance_(float(std::sqrt(dot(t.hi-t.lo,t.hi-t.lo))+t.cell*2.)),
          node_count_(uint32_t(t.visibility.nodes.size()/2)),
-         exact_visibility_(t.stats.visibility_available),stats(t.stats) {
+         exact_visibility_(t.stats.visibility_available),solar_cache_available_(!t.solar_beams.empty()),stats(t.stats) {
         using namespace lcompute;
         table_=upload(t.table);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
         basis_meta_=upload(t.basis_meta);node_quality_=upload(t.quality);
@@ -1350,7 +1309,7 @@ public:
         }
         for(auto &b:b_)b=alloc<float4>(n_);
         for(auto &b:response_)b=alloc<float4>(n_);
-        // The P0 nonnegative basis has diagonal area mass. For fixed reflectance
+        // The mass-lumped P1 nonnegative basis has diagonal area mass. For fixed reflectance
         // transport is linear, so independently solve unit sun and imported
         // emission responses once, then combine them in the image shader.
         auto prepare=gpu_.compile<1>([&](UInt mode){
@@ -1790,7 +1749,7 @@ public:
     SolarBeam beam_visibility(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt k)const{
         using namespace lcompute;
         Bool resolved=false,visible=false;
-        if(exact_visibility_){
+        if(exact_visibility_&&solar_cache_available_){
             Float4 origin=lo_,center=shadow_center_;
             Float3 o=p-origin.xyz()+n*(epsilon_*3.f);
             Float3 q=o-(center.xyz()-origin.xyz());
@@ -1800,6 +1759,7 @@ public:
             Float x=(dot(q,u)-rect.x)*rect.z*float(solar_tiles_)/float(shadow_size_);
             Float y=(dot(q,v)-rect.y)*rect.w*float(solar_tiles_)/float(shadow_size_);
             Float z=dot(q,d);
+            Float guard=max(epsilon_*4.f,trace_distance_*1.e-6f);
             if_((x>=0.f)&(y>=0.f)&(x<float(solar_tiles_))&(y<float(solar_tiles_)),[&]{
                 UInt index=k*solar_tiles_*solar_tiles_+cast<uint32_t>(y)*solar_tiles_+cast<uint32_t>(x);
                 UInt4 e=solar_beams_->read(index);
@@ -1808,15 +1768,15 @@ public:
                     if_(e.w!=beam_branch,[&]{break_();});
                     // Descend only when neither conservative bound resolves
                     // the ray. The complete leaf remains strictly bounded.
-                    if_((z>as<float>(e.y)+epsilon_)|(z+epsilon_<as<float>(e.x)),[&]{break_();});
+                    if_((z>as<float>(e.y)+guard)|(z+guard<as<float>(e.x)),[&]{break_();});
                     fx*=2.f;fy*=2.f;
                     UInt cx=cast<uint32_t>(fx),cy=cast<uint32_t>(fy);
                     e=solar_beams_->read(e.z+cx+cy*2u);
                     fx-=cast<float>(cx);fy-=cast<float>(cy);
                 }
-                if_(z>as<float>(e.y)+epsilon_,[&]{resolved=true;visible=true;})
+                if_(z>as<float>(e.y)+guard,[&]{resolved=true;visible=true;})
                 .else_([&]{
-                    if_(z+epsilon_<as<float>(e.x),[&]{resolved=true;visible=false;})
+                    if_(z+guard<as<float>(e.x),[&]{resolved=true;visible=false;})
                     .else_([&]{
                         if_((e.w!=invalid)&(e.w!=beam_branch),[&]{
                             resolved=true;visible=true;
@@ -1856,76 +1816,31 @@ public:
     }
     lcompute::Float solar_visibility(lcompute::Float3 p,lcompute::Float3 normal,lcompute::Float3 shading,bool cosine_weighted,bool realtime=false) const {
         using namespace lcompute;
-        Float4 center=shadow_center_,u=shadow_u_,v=shadow_v_,d=shadow_d_,rect=shadow_rect_;
-        if(exact_visibility_&&!realtime){
-            Float vis=0.f;Float4 origin=lo_;
-            // Four deterministic directions across the physical solar disk
-            // (angular radius ~0.266 degrees), not a receiver-position blur.
-            for(auto j:lcompute::dynamic_range(4u)){
-                Float sx=-1.f,sy=-1.f;
-                if_((j&1u)!=0u,[&]{sx=1.f;});if_((j&2u)!=0u,[&]{sy=1.f;});
-                Float3 direction=solar_params_->read(j*4u+2u).xyz();
+        Float vis=0.f;
+        Float4 origin=lo_;
+        if(exact_visibility_){
+            for(auto k:lcompute::dynamic_range(4u)){
+                Float3 direction=solar_params_->read(k*4u+2u).xyz();
                 if_(dot(normal,direction)>1.e-4f,[&]{
-                    auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),direction,
-                        trace_distance_,0u,lcompute::make_float3(0.f),false,true);
-                    if_(!h.hit,[&]{
+                    Bool resolved=false,visible=false;
+                    if(realtime){
+                        auto beam=beam_visibility(p,normal,k);
+                        resolved=beam.resolved;visible=beam.visible;
+                    }
+                    // An overflow, incomplete list or ambiguous depth is
+                    // never a filtered shadow lookup. Use exactly the same
+                    // original-triangle visibility as the reference.
+                    if_(!resolved,[&]{
+                        auto h=trace(p-origin.xyz()+normal*(epsilon_*3.f),direction,
+                            trace_distance_,0u,lcompute::make_float3(0.f),false,true);
+                        visible=!h.hit;
+                    });
+                    if_(visible,[&]{
                         if(cosine_weighted)vis+=.25f*max(0.f,dot(shading,direction));
                         else vis+=.25f;
                     });
                 });
             }
-            return vis;
-        }
-        Float vis=0.f;
-        const uint32_t tiles=shadow_size_/8u,fine_size=shadow_size_*8u;
-        Float3 q=p-center.xyz();
-        for(auto k:lcompute::dynamic_range(4u)){
-            Float3 u=solar_params_->read(k*4u).xyz(),v=solar_params_->read(k*4u+1u).xyz();
-            Float3 d=solar_params_->read(k*4u+2u).xyz();
-            Float4 rect=solar_params_->read(k*4u+3u);
-            Float x=(dot(q,u)-rect.x)*rect.z,y=(dot(q,v)-rect.y)*rect.w;
-            Float depth=dot(q,d),cosine=dot(normal,d);
-            if_((x>=0.f)&(y>=0.f)&(x<float(shadow_size_))&(y<float(shadow_size_))&(cosine>1.e-4f),[&]{
-                auto beam=beam_visibility(p,normal,k);
-                if_(beam.resolved,[&]{
-                    if_(beam.visible,[&]{vis+=.25f*(cosine_weighted?max(0.f,dot(shading,d)):Float(1.f));});
-                }).else_([&]{
-                UInt tx=cast<uint32_t>(x)/8u,ty=cast<uint32_t>(y)/8u;
-                UInt page=shadow_pages_->read(k*tiles*tiles+ty*tiles+tx);
-                Float scale=1.f;
-                if_(page!=invalid,[&]{scale=8.f;});
-                Float fx=x*scale-.5f,fy=y*scale-.5f;
-                Float lx=floor(fx),ly=floor(fy),fracx=fx-lx,fracy=fy-ly;
-                Float shadow=0.f;
-                for(auto j:lcompute::dynamic_range(4u)){
-                    UInt bx=j&1u,by=j>>1u;
-                    Float xx=clamp(lx+cast<float>(bx),0.f,float(shadow_size_)*scale-1.f);
-                    Float yy=clamp(ly+cast<float>(by),0.f,float(shadow_size_)*scale-1.f);
-                    UInt ix=cast<uint32_t>(xx),iy=cast<uint32_t>(yy);
-                    Float z=0.f,samplex=(xx+.5f)/scale,sampley=(yy+.5f)/scale;
-                    Float bias=shadow_bias_;
-                    if_(page!=invalid,[&]{
-                        UInt other=shadow_pages_->read(k*tiles*tiles+(iy/64u)*tiles+ix/64u);
-                        if_(other!=invalid,[&]{
-                            z=shadow_fine_->read(other*4096u+(iy%64u)*64u+ix%64u);
-                            bias/=8.f;
-                        }).else_([&]{
-                            z=shadow_->read(k*shadow_size_*shadow_size_+(iy/8u)*shadow_size_+ix/8u);
-                            samplex=cast<float>(ix/8u)+.5f;sampley=cast<float>(iy/8u)+.5f;
-                        });
-                    }).else_([&]{
-                        z=shadow_->read(k*shadow_size_*shadow_size_+iy*shadow_size_+ix);
-                    });
-                    Float du=(x-samplex)/rect.z,dv=(y-sampley)/rect.w;
-                    Float receiver=depth+(dot(normal,u)*du+dot(normal,v)*dv)/cosine;
-                    Float wx=1.f-fracx,wy=1.f-fracy;
-                    if_(bx!=0u,[&]{wx=fracx;});if_(by!=0u,[&]{wy=fracy;});
-                    if_(receiver+bias>=z,[&]{shadow+=wx*wy;});
-                }
-                if(cosine_weighted)shadow*=max(0.f,dot(shading,d));
-                vis+=shadow*.25f;
-                });
-            });
         }
         return vis;
     }
