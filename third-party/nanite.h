@@ -17958,8 +17958,9 @@ static auto setup(
                 if (!sphere_in_frustum_cpu(camera_frustum, bounds))
                     return;
                 const auto &chunk = scene.chunks[chunk_id];
-                if (limit_square && (chunk.hi.x < center_x-half || chunk.lo.x > center_x+half ||
-                                     chunk.hi.z < center_z-half || chunk.lo.z > center_z+half)) return;
+                if (!force_proxy && limit_square &&
+                    (chunk.hi.x < center_x-half || chunk.lo.x > center_x+half ||
+                     chunk.hi.z < center_z-half || chunk.lo.z > center_z+half)) return;
                 float ring = 2.f;
                 if (world_chunk_size > 0.f) {
                     const float x = camera.position[0], y = camera.position[1], z = camera.position[2];
@@ -18015,9 +18016,18 @@ static auto setup(
                     const auto &node = scene.chunks[id];
                     const auto &bounds = shared_chunk_bounds_cpu[id];
                     if (!node.has_bounds || !sphere_in_frustum_cpu(camera_frustum, bounds)) return true;
-                    if (limit_square && (node.hi.x < center_x-half || node.lo.x > center_x+half ||
-                        node.hi.z < center_z-half || node.lo.z > center_z+half)) return true;
+                    const bool outside_detail = limit_square &&
+                        (node.hi.x < center_x-half || node.lo.x > center_x+half ||
+                         node.hi.z < center_z-half || node.lo.z > center_z+half);
                     if (node.world_children.empty()) {
+                        // The slider bounds source-detail residency, not
+                        // the horizon. Never expand an outside-detail leaf.
+                        if (outside_detail) {
+                            if (node.aggregate_assembly != INVALID) {
+                                if (request_proxy(node)) consider_chunk(id, true);
+                            }
+                            return true;
+                        }
                         const size_t before = visible_chunks.size();
                         consider_chunk(id);
                         if (!need_ready || visible_chunks.size() == before) return true;
@@ -18033,10 +18043,10 @@ static auto setup(
                     const float dz = std::max({node.lo.z-z, z-node.hi.z, 0.f});
                     const float distance = std::sqrt(dx*dx+dy*dy+dz*dz);
                     const bool has_proxy = node.aggregate_assembly != INVALID;
-                    const bool eligible = has_proxy &&
-                        distance >= std::max(8.f, scene.spatial_chunk_size * .5f) &&
-                        projected_error_cpu(bounds, node.aggregate_error, camera, height) <=
-                            lod_pixels * world_lod_scale * std::clamp(distance / 64.f, 1.f, 16.f);
+                    const bool eligible = has_proxy && (outside_detail ||
+                        (distance >= std::max(8.f, scene.spatial_chunk_size * .5f) &&
+                         projected_error_cpu(bounds, node.aggregate_error, camera, height) <=
+                            lod_pixels * world_lod_scale * std::clamp(distance / 64.f, 1.f, 16.f)));
                     if (eligible && request_proxy(node)) {
                         consider_chunk(id, true);
                         return true;
