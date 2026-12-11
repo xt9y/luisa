@@ -1293,6 +1293,9 @@ namespace renderer
             ImGui::Text("Applied defect RMS %.5g | gradients %s",GI->stats.correction_rms,GI->stats.gradients_active?"on":"off");
             ImGui::Text("Solar source fit: %llu nodes | SE %.5g | change RMS %.5g",
                 (unsigned long long)GI->stats.source_fit_nodes[0],GI->stats.source_noise_rms[0],GI->stats.source_fit_rms[0]);
+            ImGui::Text("Source split holdout RMS: raw %.5g / fit %.5g",GI->stats.source_holdout_raw_rms,GI->stats.source_holdout_fit_rms);
+            ImGui::Text("Holdout nodes %llu | rejected charts %llu",(unsigned long long)GI->stats.source_holdout_nodes,
+                (unsigned long long)GI->stats.source_fit_rejected_charts);
             ImGui::Text("Solar field fit: %llu nodes | change RMS %.5g",
                 (unsigned long long)GI->stats.field_fit_nodes[0],GI->stats.field_fit_rms[0]);
             ImGui::Text("Local detail cells %llu / %llu candidates | coefficient RMS %.5g",
