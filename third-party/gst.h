@@ -48,9 +48,12 @@ struct Material {
 };
 struct Triangle { V a,b,c; uint32_t material=invalid; };
 struct Config {
-    uint32_t cells=56, footprint=192, shadow=2048, layers=64;
+    uint32_t cells=56, footprint=224, shadow=1024, layers=64;
     uint32_t max_patches=393216, max_pairs=3000000;
     uint32_t angular_order=4;
+    uint32_t shadow_page_budget_mib=32;
+    uint32_t max_iterations=32;
+    double residual_tolerance=1.e-4;
     uint32_t visibility_budget_mib=512;
 };
 struct Stats {
@@ -61,6 +64,9 @@ struct Stats {
     uint64_t visibility_triangles=0,visibility_bytes=0;
     bool visibility_available=false;
     double max_row=0.;
+    uint32_t shadow_pages=0,shadow_candidates=0;
+    std::array<uint32_t,2> iterations{};
+    std::array<double,2> residual{};
 };
 inline uint32_t hash(uint32_t key,uint32_t material) {
     uint32_t h=key^(material*0x9e3779b9u);h^=h>>16;h*=0x7feb352du;
@@ -172,7 +178,9 @@ struct Transport {
     std::vector<float4> rho,emission,source_rho,source_emission,centroids,normals,anchors,anchor_normals;
     Visibility visibility;
     std::vector<float> injection;
-    std::vector<float> shadow_depth;
+    std::vector<float> shadow_depth,shadow_fine;
+    std::vector<uint32_t> shadow_pages;
+    std::array<Projection,4> solar_projections;
     Projection shadow_projection;
 
     const Material &material(uint32_t id) const {
@@ -212,7 +220,8 @@ struct Transport {
     // column retains all depth layers up to its cap; overflowing columns are
     // excluded rather than inventing unobstructed paths.
     template<class Visit,class HitFn>
-    void raster(const Projection &p,const Visit &visit,HitFn &&hit) const {
+    void raster(const Projection &p,const Visit &visit,HitFn &&hit,
+                const uint32_t *pages=nullptr) const {
         visit([&](const Triangle &t) {
             V n=cross(t.b-t.a,t.c-t.a);
             const double n2=dot(n,n);
@@ -235,7 +244,14 @@ struct Transport {
             int y0=low(std::min({a.y,b.y,c.y}),p.y0,p.dy);
             int y1=high(std::max({a.y,b.y,c.y}),p.y0,p.dy);
             const uint32_t f=axis(n);
-            for(int y=y0;y<=y1;++y)for(int x=x0;x<=x1;++x){
+            // A sparse 64x64 fine page is visited only if resident.
+            // Avoid scanning empty regions of the virtual texture.
+            const int tile=pages?64:int(p.size);
+            for(int ty=y0/tile;ty<=y1/tile&&y0<=y1;++ty)
+            for(int tx=x0/tile;tx<=x1/tile&&x0<=x1;++tx){
+            if(pages&&pages[ty*(p.size/64u)+tx]==invalid)continue;
+            for(int y=std::max(y0,ty*tile);y<=std::min(y1,(ty+1)*tile-1);++y)
+            for(int x=std::max(x0,tx*tile);x<=std::min(x1,(tx+1)*tile-1);++x){
                 double px=p.x0+(x+.5)*p.dx,py=p.y0+(y+.5)*p.dy;
                 double u=((px-a.x)*acy-(py-a.y)*acx)/det;
                 double v=(abx*(py-a.y)-aby*(px-a.x))/det;
@@ -243,6 +259,7 @@ struct Transport {
                 double z=a.z+u*(b.z-a.z)+v*(c.z-a.z);
                 V world=p.center+p.u*px+p.v*py+p.d*z;
                 hit(uint32_t(y)*p.size+uint32_t(x),float(z),key(world,f,n),t.material,facing>0.,n,world);
+            }
             }
         });
     }
@@ -253,7 +270,7 @@ struct Transport {
         if(!finite(low)||!finite(high)||high.x<low.x||high.y<low.y||high.z<low.z)
             throw std::runtime_error("GST invalid scene bounds");
         if(config.cells<2||config.cells>64||config.footprint<8||config.footprint>256||
-           config.shadow<8||config.shadow>4096||config.layers<2||config.layers>64||
+           config.shadow<8||config.shadow>2048||config.shadow%8u!=0u||config.layers<2||config.layers>64||
            config.max_patches<1||config.max_patches>524288||config.max_pairs<1||
            config.max_pairs>3000000||(config.angular_order<2||config.angular_order>4))
             throw std::runtime_error("GST invalid transport limits");
@@ -408,31 +425,74 @@ struct Transport {
         std::vector<Hit>().swap(hits);
         std::vector<uint8_t>().swap(counts);
         std::vector<uint8_t>().swap(overflow);
-        // One independent light-direction depth sweep provides direct shadows.
-        // The same nearest-surface samples inject the sunlight into GST.
+        // Four matched solar directions, dense coarse levels and sparse
+        // static fine pages. Pages are selected by depth discontinuity and
+        // curvature; unallocated pages explicitly fall back to coarse depth.
+        // Fine resolution is 8x coarse; one page is 64x64 (8x8 coarse).
         t.shadow_projection=t.projection(sun_direction(),config.shadow);
-        auto &sp=t.shadow_projection;
-        const size_t sn=size_t(sp.size)*sp.size;
-        t.shadow_depth.assign(sn,-std::numeric_limits<float>::max());
-        // High-resolution shadow visibility and transport injection are
-        // independent. The former needs a single depth value; the latter
-        // must distribute sunlight to all coincident visible supports.
-        t.raster(sp,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
-            t.shadow_depth[px]=std::max(t.shadow_depth[px],z);
+        const auto &sp=t.shadow_projection;
+        const uint32_t coarse=config.shadow,tiles=coarse/8u,fine=coarse*8u;
+        const size_t sn=size_t(coarse)*coarse,tn=size_t(tiles)*tiles;
+        const float empty=-std::numeric_limits<float>::max();
+        t.shadow_depth.assign(sn*4u,empty);
+        t.shadow_pages.assign(tn*4u,invalid);
+        struct PageScore{double score;uint32_t id;};
+        std::vector<PageScore> scores;
+        for(uint32_t k=0;k<4u;++k){
+            int sx=(k&1u)?1:-1,sy=(k&2u)?1:-1;
+            auto p=t.projection(unit(sp.d+(sp.u*double(sx)+sp.v*double(sy))*.0023213),coarse);
+            t.solar_projections[k]=p;
+            float *depth=t.shadow_depth.data()+sn*k;
+            t.raster(p,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
+                depth[px]=std::max(depth[px],z);
+            });
+            for(uint32_t ty=0;ty<tiles;++ty)for(uint32_t tx=0;tx<tiles;++tx){
+                double score=0.;
+                for(uint32_t y=ty*8u;y<(ty+1u)*8u;++y)
+                for(uint32_t x=tx*8u;x<(tx+1u)*8u;++x){
+                    const float z=depth[size_t(y)*coarse+x];
+                    auto compare=[&](uint32_t xx,uint32_t yy){
+                        const float q=depth[size_t(yy)*coarse+xx];
+                        if((z==empty)!=(q==empty))score+=4.;
+                        else if(z!=empty)score+=std::min(4.,std::abs(double(z)-q)/std::max(t.cell*.02,1.e-10));
+                    };
+                    if(x+1u<coarse)compare(x+1u,y);
+                    if(y+1u<coarse)compare(x,y+1u);
+                }
+                if(score>0.)scores.push_back({score,uint32_t(k*tn+ty*tiles+tx)});
+            }
+        }
+        t.stats.shadow_candidates=uint32_t(scores.size());
+        std::sort(scores.begin(),scores.end(),[](auto a,auto b){
+            return a.score==b.score?a.id<b.id:a.score>b.score;
         });
-        // Match the four solar-disk directions used for direct shading.
-        for(int sx:{-1,1})for(int sy:{-1,1}){
-            auto injection_projection=t.projection(unit(sp.d+(sp.u*double(sx)+sp.v*double(sy))*.0023213),std::min(512u,config.footprint*3u));
-            const auto &ip=injection_projection;
-            const size_t in=size_t(ip.size)*ip.size;
-            std::vector<float> sun_depth(in,-std::numeric_limits<float>::max());
-            std::vector<uint32_t> sun_count(in,0u);
+        const uint32_t cap=uint32_t(size_t(config.shadow_page_budget_mib)*1048576u/(64u*64u*sizeof(float)));
+        t.stats.shadow_pages=std::min(cap,uint32_t(scores.size()));
+        for(uint32_t i=0;i<t.stats.shadow_pages;++i)t.shadow_pages[scores[i].id]=i;
+        t.shadow_fine.assign(size_t(t.stats.shadow_pages)*4096u,empty);
+        for(uint32_t k=0;k<4u;++k){
+            auto p=t.solar_projections[k];p.size=fine;p.dx/=8.;p.dy/=8.;
+            const uint32_t *pages=t.shadow_pages.data()+tn*k;
+            t.raster(p,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
+                uint32_t x=px%fine,y=px/fine;
+                uint32_t page=pages[(y/64u)*tiles+x/64u];
+                if(page==invalid)return;
+                size_t id=size_t(page)*4096u+(y%64u)*64u+x%64u;
+                t.shadow_fine[id]=std::max(t.shadow_fine[id],z);
+            },pages);
+            std::fprintf(stderr,"GST: solar map %u/4 complete\n",k+1u);
+        }
+        std::fprintf(stderr,"GST: %u/%u refined solar pages, %u virtual resolution, %.2f MiB fine depth\n",
+            t.stats.shadow_pages,t.stats.shadow_candidates,fine,double(t.shadow_fine.size()*sizeof(float))/1048576.);
+        // Inject sunlight at the same coarse 1024^2 resolution used by the
+        // direct maps (formerly <=512^2); the fine pages refine display shadows.
+        for(uint32_t k=0;k<4u;++k){
+            const auto &ip=t.solar_projections[k];
+            const float *sun_depth=t.shadow_depth.data()+sn*k;
+            std::vector<uint32_t> sun_count(sn,0u);
             auto tied=[&](float z,float top){
                 return std::abs(double(z)-top)<=std::max(t.cell*1.e-6,std::abs(double(top))*4.e-7);
             };
-            t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
-                if(z>sun_depth[px])sun_depth[px]=z;
-            });
             t.raster(ip,visit,[&](uint32_t px,float z,uint32_t,uint32_t,bool,V,V){
                 if(tied(z,sun_depth[px]))++sun_count[px];
             });
@@ -443,8 +503,6 @@ struct Transport {
                     t.patches[it->second].sun+=ip.dx*ip.dy/(4.*pi*double(sun_count[px]));
                 else ++t.stats.unmapped_sun_samples;
             });
-            std::vector<float>().swap(sun_depth);
-            std::vector<uint32_t>().swap(sun_count);
         }
         if(t.patches.empty()){
             // A geometry/coverage failure must not masquerade as working GI.
@@ -568,7 +626,9 @@ class Gpu {
     size_t bytes_=0;
     lcompute::Buffer<uint4> table_;
     lcompute::Buffer<uint32_t> row_,col_,support_ids_,seed_domains_;
-    lcompute::Buffer<float> value_,shadow_;
+    lcompute::Buffer<float> value_,shadow_,shadow_fine_;
+    lcompute::Buffer<uint32_t> shadow_pages_;
+    lcompute::Buffer<float4> solar_params_;
     lcompute::Buffer<float4> visibility_nodes_,visibility_vertices_,anchors_,anchor_normals_;
     lcompute::Buffer<uint4> visibility_triangles_;
     lcompute::Buffer<float> injection_,seed_quality_;
@@ -610,6 +670,13 @@ public:
         table_=upload(t.table);support_ids_=upload(t.support_ids);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
+        shadow_fine_=upload(t.shadow_fine);shadow_pages_=upload(t.shadow_pages);
+        std::vector<float4> solar_params;
+        for(const auto &p:t.solar_projections){
+            solar_params.push_back(vec4(p.u));solar_params.push_back(vec4(p.v));solar_params.push_back(vec4(p.d));
+            solar_params.push_back(make_float4(float(p.x0),float(p.y0),float(1./p.dx),float(1./p.dy)));
+        }
+        solar_params_=upload(solar_params);
         centroids_=upload(t.centroids);normals_=upload(t.normals);
         anchors_=upload(t.anchors);anchor_normals_=upload(t.anchor_normals);
         if(exact_visibility_){
@@ -643,28 +710,37 @@ public:
             if_(mode==1u,[&]{response_[1]->write(i,r);});
 
         });
-        for(uint32_t mode=0;mode<2;++mode){
-            uint32_t iterations=mode==1?6u:5u;
-            stream_<<prepare(mode).dispatch(n_);
-            for(uint32_t j=0;j<iterations;++j)stream_<<step[j%2](mode).dispatch(n_);
-            stream_<<finish(mode,iterations%2).dispatch(n_);
-        }
-        stream_<<lcompute::synchronize();
-        // Validate the actual GPU responses against the same CPU operator.
+        // Determine the required bounce count using the residual of the
+        // actual discrete operator; then execute and verify that GPU solve.
         for(uint32_t mode=0;mode<2;++mode){
             std::vector<float4> d(n_),b(n_),next(n_),actual(n_);
             for(uint32_t i=0;i<n_;++i){
                 d[i]=mode==1?t.emission[i]:t.rho[i]*t.injection[i];
                 b[i]=d[i];
             }
-            for(uint32_t k=0;k<(mode==1?6u:5u);++k){
+            uint32_t iterations=0;
+            double residual=0.;
+            for(uint32_t k=0;k<=t.cfg.max_iterations;++k){
+                double diff=0.,scale=0.;
                 for(uint32_t i=0;i<n_;++i){
                     auto sum=luisa::make_float4(0.f);
                     for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=b[t.col[j]]*t.value[j];
                     next[i]=d[i]+t.rho[i]*sum;
+                    for(uint32_t c=0;c<3u;++c){
+                        double delta=double(next[i][c])-b[i][c];
+                        diff+=delta*delta;scale+=double(next[i][c])*next[i][c];
+                    }
                 }
-                b.swap(next);
+                residual=std::sqrt(diff/std::max(scale,1.e-20));
+                if(residual<=t.cfg.residual_tolerance||k==t.cfg.max_iterations)break;
+                b.swap(next);++iterations;
             }
+            stats.iterations[mode]=iterations;stats.residual[mode]=residual;
+            std::fprintf(stderr,"GST: response %u, %u iterations, residual %.8g%s\n",
+                mode,iterations,residual,residual>t.cfg.residual_tolerance?" (cap reached)":"");
+            stream_<<prepare(mode).dispatch(n_);
+            for(uint32_t j=0;j<iterations;++j)stream_<<step[j%2](mode).dispatch(n_);
+            stream_<<finish(mode,iterations%2).dispatch(n_)<<lcompute::synchronize();
             stream_<<response_[mode].copy_to(actual.data())<<lcompute::synchronize();
             double e=0.,r=0.;
             for(uint32_t i=0;i<n_;++i)for(uint32_t c=0;c<3;++c){
@@ -1173,32 +1249,52 @@ public:
             }
             return vis;
         }
-        Float3 q=p-center.xyz();
-        Float x=(dot(q,u.xyz())-rect.x)*rect.z;
-        Float y=(dot(q,v.xyz())-rect.y)*rect.w;
-        Float depth=dot(q,d.xyz());
-        Float cosine=dot(normal,d.xyz());
         Float vis=0.f;
-        if_((x>=0.f)&(y>=0.f)&(x<float(shadow_size_))&(y<float(shadow_size_))&(cosine>1.e-4f),[&]{
-            // Bilinear reconstruction of four independent, receiver-plane
-            // corrected visibility samples. No large blur kernel or history.
-            Float fx=x-.5f,fy=y-.5f;
-            Float lx=floor(fx),ly=floor(fy);
-            Float tx=fx-lx,ty=fy-ly;
-            for(auto j:lcompute::dynamic_range(4u)){
-                UInt bx=j&1u,by=(j>>1u)&1u;
-                Float xx=lx+cast<float>(bx),yy=ly+cast<float>(by);
-                UInt ix=cast<uint32_t>(clamp(xx,0.f,float(shadow_size_-1)));
-                UInt iy=cast<uint32_t>(clamp(yy,0.f,float(shadow_size_-1)));
-                Float du=(x-cast<float>(ix)-.5f)/rect.z;
-                Float dv=(y-cast<float>(iy)-.5f)/rect.w;
-                Float receiver=depth+(dot(normal,u.xyz())*du+dot(normal,v.xyz())*dv)/cosine;
-                Float wx=1.f-tx,wy=1.f-ty;
-                if_(bx!=0u,[&]{wx=tx;});if_(by!=0u,[&]{wy=ty;});
-                if_(receiver+shadow_bias_>=shadow_->read(iy*shadow_size_+ix),[&]{vis+=wx*wy;});
-            }
-        });
-        if(cosine_weighted)vis*=max(0.f,dot(shading,d.xyz()));
+        const uint32_t tiles=shadow_size_/8u,fine_size=shadow_size_*8u;
+        Float3 q=p-center.xyz();
+        for(auto k:lcompute::dynamic_range(4u)){
+            Float3 u=solar_params_->read(k*4u).xyz(),v=solar_params_->read(k*4u+1u).xyz();
+            Float3 d=solar_params_->read(k*4u+2u).xyz();
+            Float4 rect=solar_params_->read(k*4u+3u);
+            Float x=(dot(q,u)-rect.x)*rect.z,y=(dot(q,v)-rect.y)*rect.w;
+            Float depth=dot(q,d),cosine=dot(normal,d);
+            if_((x>=0.f)&(y>=0.f)&(x<float(shadow_size_))&(y<float(shadow_size_))&(cosine>1.e-4f),[&]{
+                UInt tx=cast<uint32_t>(x)/8u,ty=cast<uint32_t>(y)/8u;
+                UInt page=shadow_pages_->read(k*tiles*tiles+ty*tiles+tx);
+                Float scale=1.f;
+                if_(page!=invalid,[&]{scale=8.f;});
+                Float fx=x*scale-.5f,fy=y*scale-.5f;
+                Float lx=floor(fx),ly=floor(fy),fracx=fx-lx,fracy=fy-ly;
+                Float shadow=0.f;
+                for(auto j:lcompute::dynamic_range(4u)){
+                    UInt bx=j&1u,by=j>>1u;
+                    Float xx=clamp(lx+cast<float>(bx),0.f,float(shadow_size_)*scale-1.f);
+                    Float yy=clamp(ly+cast<float>(by),0.f,float(shadow_size_)*scale-1.f);
+                    UInt ix=cast<uint32_t>(xx),iy=cast<uint32_t>(yy);
+                    Float z=0.f,samplex=(xx+.5f)/scale,sampley=(yy+.5f)/scale;
+                    Float bias=shadow_bias_;
+                    if_(page!=invalid,[&]{
+                        UInt other=shadow_pages_->read(k*tiles*tiles+(iy/64u)*tiles+ix/64u);
+                        if_(other!=invalid,[&]{
+                            z=shadow_fine_->read(other*4096u+(iy%64u)*64u+ix%64u);
+                            bias/=8.f;
+                        }).else_([&]{
+                            z=shadow_->read(k*shadow_size_*shadow_size_+(iy/8u)*shadow_size_+ix/8u);
+                            samplex=cast<float>(ix/8u)+.5f;sampley=cast<float>(iy/8u)+.5f;
+                        });
+                    }).else_([&]{
+                        z=shadow_->read(k*shadow_size_*shadow_size_+iy*shadow_size_+ix);
+                    });
+                    Float du=(x-samplex)/rect.z,dv=(y-sampley)/rect.w;
+                    Float receiver=depth+(dot(normal,u)*du+dot(normal,v)*dv)/cosine;
+                    Float wx=1.f-fracx,wy=1.f-fracy;
+                    if_(bx!=0u,[&]{wx=fracx;});if_(by!=0u,[&]{wy=fracy;});
+                    if_(receiver+bias>=z,[&]{shadow+=wx*wy;});
+                }
+                if(cosine_weighted)shadow*=max(0.f,dot(shading,d));
+                vis+=shadow*.25f;
+            });
+        }
         return vis;
     }
     lcompute::Float shadow_visibility(lcompute::Float3 p,lcompute::Float3 normal) const {
