@@ -64,6 +64,7 @@ typedef struct nanite_mesh {
     const uint32_t *indices; /* triangles; NULL for nonindexed geometry */
     uint32_t material_id;
     float base_color[4];
+    const uint32_t *surface_charts; /* optional per-vertex topology chart IDs */
 } nanite_mesh;
 
 typedef struct nanite_config {
@@ -136,6 +137,8 @@ int nanite_add_chunk_instance(nanite_scene *scene, uint32_t chunk_id,
 /* Assigns the instance to a Nanite-owned spatial cell of chunk_size units. */
 int nanite_add_spatial_instance(nanite_scene *scene, uint32_t mesh_id,
                                 const float transform[16], float chunk_size);
+int nanite_add_spatial_instance_domain(nanite_scene *scene, uint32_t mesh_id,
+                                const float transform[16], float chunk_size, uint32_t domain_base);
 int nanite_get_chunk_info(const nanite_scene *scene, uint32_t chunk_id,
                           nanite_chunk_info *info);
 int nanite_get_scene_info(const nanite_scene *scene, nanite_scene_info *info);
@@ -11667,6 +11670,7 @@ struct ChunkInstance {
     uint mesh;
     std::array<float, 12> transform;
     float4 bounds;
+    uint domain_base = INVALID;
 };
 
 struct Chunk {
@@ -11805,7 +11809,7 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
     a.color = f4(p.base_color[0], p.base_color[1], p.base_color[2], p.base_color[3]);
 
     if (!p.positions || !p.vertex_count || p.vertex_count >= INVALID ||
-        p.vertex_count > std::numeric_limits<size_t>::max() / 5)
+        p.vertex_count > std::numeric_limits<size_t>::max() / 6)
         throw std::runtime_error("Invalid positions");
 
     const float *positions = p.positions;
@@ -11861,7 +11865,7 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
 
     const float *normal = p.normals;
     const float *uv = p.uvs;
-    std::vector<float> attrs(p.vertex_count * 5, 0.f);
+    std::vector<float> attrs(p.vertex_count * 6, 0.f);
 
     auto read_attribute = [&](const float *values, size_t components, size_t offset)
     {
@@ -11872,15 +11876,19 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
                 float v = values[i * components + k];
                 if (!std::isfinite(v))
                     throw std::runtime_error("Nonfinite attribute");
-                attrs[i * 5 + offset + k] = v;
+                attrs[i * 6 + offset + k] = v;
             }
     };
 
     read_attribute(normal, 3, 0);
     read_attribute(uv, 2, 3);
+    if(p.surface_charts)for(size_t i=0;i<p.vertex_count;++i){
+        if(p.surface_charts[i]>=0x00ffffffu)throw std::runtime_error("Invalid surface chart");
+        attrs[i*6u+5u]=float(p.surface_charts[i]);
+    }
 
-    const float weights[5] = {
-        .25f, .25f, .25f, 1.f, 1.f
+    const float weights[6] = {
+        .25f, .25f, .25f, 1.f, 1.f, 1.f
     };
 
     nanite_clodMesh mesh{};
@@ -11893,11 +11901,11 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
     mesh.vertex_positions_stride = 3 * sizeof(float);
 
     mesh.vertex_attributes = attrs.data();
-    mesh.vertex_attributes_stride = 5 * sizeof(float);
+    mesh.vertex_attributes_stride = 6 * sizeof(float);
 
     mesh.attribute_weights = weights;
-    mesh.attribute_count = 5;
-    mesh.attribute_protect_mask = (normal || uv) ? 31u : 0u;
+    mesh.attribute_count = 6;
+    mesh.attribute_protect_mask = ((normal || uv) ? 31u : 0u) | (p.surface_charts?32u:0u);
 
     auto config = nanite_clodDefaultConfig(LANES);
 
@@ -11944,7 +11952,7 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
             for (size_t k = 0; k < nv; ++k)
             {
                 const float *v = positions + 3 * vertices[k];
-                const float *attr = attrs.data() + 5 * vertices[k];
+                const float *attr = attrs.data() + 6 * vertices[k];
 
                 words[base + k] = u4(
                     bits(v[0]),
@@ -11956,7 +11964,7 @@ static Asset cluster(const nanite_mesh &p, Scene &scene)
                     pack_normal(attr[0], attr[1], attr[2]),
                     bits(attr[3]),
                     bits(attr[4]),
-                    (normal ? 1u : 0u) | (uv ? 2u : 0u)
+                    (normal ? 1u : 0u) | (uv ? 2u : 0u) | (uint(attr[5])<<2u)
                 );
             }
 
@@ -13233,7 +13241,7 @@ static size_t required_root_pool_mib(const Scene &scene)
 }
 
 static void insert_chunk_instance(
-    Scene &scene, uint chunk_id, uint mesh_id, const float transform[16])
+    Scene &scene, uint chunk_id, uint mesh_id, const float transform[16],uint domain_base=INVALID)
 {
     require(chunk_id < scene.chunks.size(), "Invalid chunk ID");
     require(mesh_id < scene.assets.size(), "Invalid mesh ID");
@@ -13250,6 +13258,7 @@ static void insert_chunk_instance(
 
     ChunkInstance instance{};
     instance.mesh = mesh_id;
+    instance.domain_base = domain_base;
     for (int row = 0; row < 3; ++row) {
         instance.transform[row * 4 + 0] = transform[row];
         instance.transform[row * 4 + 1] = transform[row + 4];
@@ -13811,7 +13820,7 @@ static auto setup(
             UInt4 info = shared_cluster_info->read(cluster_id);
             vis.clusters->write(dst, cluster);
             vis.cluster_info->write(dst,
-                make_uint4(info.x, instance_id, info.z, info.y));
+                make_uint4(info.x, instance_id, info.z, select(info.y,instance.w,instance.w!=INVALID)));
             vis.cluster_bounds->write(dst, bounds);
             selected->write(dst, dst);
         }).else_([&] {
@@ -14250,7 +14259,7 @@ static auto setup(
                     unpack_transform(instance, transform);
                     frame_shared_instances.push_back(u4(
                         instance.mesh, instance_active_base,
-                        uint(transform_supports_cone_culling(transform)), chunk_id));
+                        uint(transform_supports_cone_culling(transform)), instance.domain_base));
                     frame_shared_instance_scales.push_back(
                         transform_scale(transform));
                     for (uint row = 0u; row < 3u; ++row)
@@ -14574,6 +14583,26 @@ int nanite_add_spatial_instance(
             require(mesh_id < scene->data->assets.size(), "Invalid mesh ID");
             uint chunk_id = spatial_chunk_for(*scene->data, transform, chunk_size);
             insert_chunk_instance(*scene->data, chunk_id, mesh_id, transform);
+            return 1;
+        } catch (...) {
+            scene->failed = true;
+            throw;
+        }
+    });
+}
+
+int nanite_add_spatial_instance_domain(
+    nanite_scene *scene, uint32_t mesh_id, const float transform[16],
+    float chunk_size,uint32_t domain_base)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(scene && transform && !scene->sealed && !scene->failed,
+                "Invalid or frozen scene");
+        try {
+            require(mesh_id < scene->data->assets.size(), "Invalid mesh ID");
+            uint chunk_id = spatial_chunk_for(*scene->data, transform, chunk_size);
+            insert_chunk_instance(*scene->data, chunk_id, mesh_id, transform,domain_base);
             return 1;
         } catch (...) {
             scene->failed = true;
