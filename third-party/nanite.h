@@ -12175,6 +12175,12 @@ struct Scene {
     bool archive_cook = false;
     bool basic_flat = false; // resident source triangles, no streaming or LOD at draw time
     std::array<int32_t,4> basic_cell_center_radius{}; // immutable loader selection
+    struct BasicDraw {
+        uint first_cluster{},cluster_count{};
+        uint64_t triangles{};
+        std::vector<uint> instances;
+    };
+    std::vector<BasicDraw> basic_draws;
     // The cooker owns these callbacks only until the placement and page
     // streams are finalized. Bounds and capacity accounting stay unchanged.
     std::function<void(uint, const ChunkInstance &)> spool_instance;
@@ -13958,13 +13964,23 @@ layout(location = 2) out vec3 fragment_world;
 void main() {
     uint triangle = uint(gl_VertexIndex) / 3u;
     uint corner = uint(gl_VertexIndex) % 3u;
+#if NANITE_BASIC_CELLS
+    // A draw covers all clusters of a prototype, instanced once per
+    // placement. No expanded per-instance cluster records are necessary.
+    uint raster_index = camera.padding.x + triangle / 128u;
+    triangle = triangle % 128u;
+    uint transform_index = bucket_offsets.values[camera.padding.y + uint(gl_InstanceIndex)];
+#else
 #if NANITE_INDIRECT_BASE_INSTANCE
     uint raster_index = uint(gl_InstanceIndex);
 #else
     uint raster_index = bucket_offsets.values[camera.padding.x] + uint(gl_InstanceIndex);
 #endif
-    uvec4 raster_cluster = raster_clusters.values[
-        raster_index];
+#endif
+    uvec4 raster_cluster = raster_clusters.values[raster_index];
+#if !NANITE_BASIC_CELLS
+    uint transform_index = raster_cluster.y;
+#endif
     if (raster_cluster.x == 0xffffffffu || triangle >= raster_cluster.z) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         camera_z = 0.0;
@@ -13978,9 +13994,9 @@ void main() {
     uint vertex_index = (packed >> (corner * 8u)) & 255u;
     vec3 local_position = uintBitsToFloat(
         page_pool.values[raster_cluster.x + vertex_index].xyz);
-    vec4 r0 = transforms.values[raster_cluster.y * 3u + 0u];
-    vec4 r1 = transforms.values[raster_cluster.y * 3u + 1u];
-    vec4 r2 = transforms.values[raster_cluster.y * 3u + 2u];
+    vec4 r0 = transforms.values[transform_index * 3u + 0u];
+    vec4 r1 = transforms.values[transform_index * 3u + 1u];
+    vec4 r2 = transforms.values[transform_index * 3u + 2u];
     vec3 world_position = vec3(
         dot(r0.xyz, local_position) + r0.w,
         dot(r1.xyz, local_position) + r1.w,
@@ -16036,38 +16052,40 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     require(scene.clusters.size() == scene.cluster_info.size(), "Invalid basic raster list");
     require(scene.clusters.size() < size_t(INVALID) / LANES, "Basic visibility ID capacity exceeded");
 
-    std::array<std::vector<uint4>, RASTER_TRIANGLE_BUCKET_COUNT> buckets;
-    for (uint id = 0u; id < scene.clusters.size(); ++id) {
-        const auto &c = scene.clusters[id];
-        const auto &info = scene.cluster_info[id];
-        require(c.x < pages.offsets.size() && pages.offsets[c.x] != INVALID,
-                "Basic chunk has an unresident geometry page");
-        require(info.x > 0u && info.x <= LANES, "Invalid source cluster size");
-        const uint bucket = (info.x - 1u) / RASTER_TRIANGLES_PER_BUCKET;
-        buckets[bucket].push_back(u4((pages.offsets[c.x] + c.y) * WORDS_PER_CLUSTER,
-                                     info.y, info.x, id * LANES));
-    }
     std::vector<uint4> records;
     records.reserve(scene.clusters.size());
-    std::vector<uint> offsets(RASTER_TRIANGLE_BUCKET_COUNT, 0u);
-    std::vector<uint> args(RASTER_TRIANGLE_BUCKET_COUNT * 4u, 0u);
-    for (uint i = 0u; i < RASTER_TRIANGLE_BUCKET_COUNT; ++i) {
-        offsets[i] = narrow(records.size());
-        args[i * 4u] = (i + 1u) * RASTER_TRIANGLES_PER_BUCKET * 3u;
-        args[i * 4u + 1u] = narrow(buckets[i].size());
-        records.insert(records.end(), buckets[i].begin(), buckets[i].end());
+    for (uint id = 0u; id < scene.clusters.size(); ++id) {
+        const auto &c=scene.clusters[id];
+        const auto &info=scene.cluster_info[id];
+        require(c.x<pages.offsets.size()&&pages.offsets[c.x]!=INVALID,
+                "Basic chunk has an unresident geometry page");
+        require(info.x>0u&&info.x<=LANES,"Invalid source cluster size");
+        records.push_back(u4((pages.offsets[c.x]+c.y)*WORDS_PER_CLUSTER,0u,info.x,id*LANES));
     }
-    auto raster_list = upload(gpu, upload_stream, records);
-    auto bucket_offsets = upload(gpu, upload_stream, offsets);
-    auto draw_args = upload(gpu, upload_stream, args);
-    std::array<uint,4> count_values{narrow(records.size()), narrow(records.size()), 0u, 0u};
+    struct Draw {
+        uint first_cluster,instance_offset;
+    };
+    std::vector<Draw> draws;
+    std::vector<uint> instances,args;
+    instances.reserve(scene.colors.size());
+    for(const auto &d:scene.basic_draws) {
+        require(d.cluster_count && !d.instances.empty(),"Empty basic draw");
+        require(uint64_t(d.first_cluster)+d.cluster_count<=records.size(),"Invalid basic draw range");
+        require(uint64_t(d.cluster_count)*LANES*3u<=INVALID,"Basic draw vertex count exceeded");
+        draws.push_back({d.first_cluster,narrow(instances.size())});
+        args.push_back(d.cluster_count*LANES*3u);
+        args.push_back(narrow(d.instances.size()));
+        args.push_back(0u);args.push_back(0u);
+        instances.insert(instances.end(),d.instances.begin(),d.instances.end());
+    }
+    auto raster_list=upload(gpu,upload_stream,records);
+    auto instance_ids=upload(gpu,upload_stream,instances);
+    auto draw_args=upload(gpu,upload_stream,args);
+    std::array<uint,4> count_values{narrow(records.size()),narrow(records.size()),0u,0u};
     std::array<uint,38> debug_values{};
     upload_stream << vis.counts.copy_from(count_values.data())
                   << vis.debug_counts.copy_from(debug_values.data())
                   << synchronize();
-    std::array<bool, RASTER_TRIANGLE_BUCKET_COUNT> nonempty{};
-    for (uint i = 0u; i < RASTER_TRIANGLE_BUCKET_COUNT; ++i)
-        nonempty[i] = !buckets[i].empty();
 
     auto raster_shader = create_hardware_raster_shader(gpu, false, true);
     const auto cell_center_radius=scene.basic_cell_center_radius;
@@ -16091,8 +16109,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         RasterState state{.cull_mode = CullMode::None,
                           .depth_state = DepthState{true, Comparison::Less, true}};
         MeshFormat format;
-        for (uint bucket = 0u; bucket < RASTER_TRIANGLE_BUCKET_COUNT; ++bucket) {
-            if (!nonempty[bucket]) continue;
+        for (uint draw = 0u; draw < draws.size(); ++draw) {
             BasicRasterCameraConstants uniform{};
             auto &constants=uniform.camera;
             std::copy(cell_center_radius.begin(),cell_center_radius.end(),uniform.cell_center_radius);
@@ -16106,7 +16123,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             constants.up[3] = camera.tan_half_fov_y;
             constants.width = width;
             constants.height = height;
-            constants.padding[0] = bucket;
+            constants.padding[0] = draws[draw].first_cluster;
+            constants.padding[1] = draws[draw].instance_offset;
             auto launcher = raster_shader->launcher();
             auto bindings = raster_shader->bindings();
             for (uint i = 0u; i < bindings.size(); ++i) {
@@ -16116,7 +16134,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                         case 0u: launcher.add_buffer_by_index(i, raster_list.view(), Usage::READ); break;
                         case 4u: launcher.add_buffer_by_index(i, pages.pool.view(), Usage::READ); break;
                         case 5u: launcher.add_buffer_by_index(i, vis.transforms.view(), Usage::READ); break;
-                        case 8u: launcher.add_buffer_by_index(i, bucket_offsets.view(), Usage::READ); break;
+                        case 8u: launcher.add_buffer_by_index(i, instance_ids.view(), Usage::READ); break;
                         default: throw std::runtime_error("Unexpected basic raster SRV");
                     }
                 } else if (binding.kind == NativeShaderResourceKind::RWStructuredBuffer && binding.register_index == 6u) {
@@ -16127,7 +16145,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             luisa::vector<RasterMesh> meshes;
             meshes.emplace_back(luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
             commands << std::move(launcher).draw_indirect(std::move(meshes),
-                draw_args.view(size_t(bucket) * 4u, 4u), format,
+                draw_args.view(size_t(draw) * 4u, 4u), format,
                 Viewport{0u, 0u, width, height}, state, &depth, target.view());
         }
         commands << copy().dispatch(pixels);

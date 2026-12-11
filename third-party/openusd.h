@@ -1144,14 +1144,18 @@ namespace openusd
                     accelerations.empty() && positions.size() == protoIndices.size() &&
                     (scales.empty() || scales.size() == positions.size()) &&
                     !std::getenv("NANITE_REGION_EXACT_SCAN");
-                auto point_bound = [&](size_t i) {
+                auto point_bound_3d = [&](size_t i) {
                     const auto center = instancerToWorld.Transform(GfVec3d(std::as_const(positions)[i]));
                     double scale = 1.0;
                     if (!scales.empty())
                         scale = std::max({std::abs(double(std::as_const(scales)[i][0])),
                             std::abs(double(std::as_const(scales)[i][1])), std::abs(double(std::as_const(scales)[i][2]))});
                     const double reach = prototypeRadii[std::as_const(protoIndices)[i]] * scale * worldNorm;
-                    return world_chunks::PointBound{center[0], center[2], reach * 1.001 + 1.e-4};
+                    return std::array<double,4>{center[0],center[1],center[2],reach*1.001+1.e-4};
+                };
+                auto point_bound = [&](size_t i) {
+                    const auto p=point_bound_3d(i);
+                    return world_chunks::PointBound{p[0],p[2],p[3]};
                 };
                 const bool capture_group_bounds = bounded_region && broadPhase && stage_index &&
                     !index.point_group_bounds.count(instancer_key);
@@ -1172,19 +1176,27 @@ namespace openusd
                 };
                 auto may_intersect = [&](size_t i) {
                     if (!broadPhase) return true;
-                    const auto p = point_bound(i);
+                    const auto xyzr=point_bound_3d(i);
+                    const world_chunks::PointBound p{xyzr[0],xyzr[2],xyzr[3]};
                     record_group_bound(p);
                     if (!std::isfinite(p.reach) || !std::isfinite(p.x) || !std::isfinite(p.z))
                         return true;
                     if (bounded_region) {
                         const double dx = std::abs(p.x - region->center[0]);
                         const double dz = std::abs(p.z - region->center[2]);
-                        const double dy = region->vertical ? std::abs(
-                            instancerToWorld.Transform(GfVec3d(std::as_const(positions)[i]))[1] -
-                            region->center[1]) : 0.;
+                        const double dy = region->vertical ? std::abs(xyzr[1]-region->center[1]) : 0.;
                         const double limit = region->radius + p.reach;
                         if (region->square ? (dx > limit || dy > limit || dz > limit)
                             : (dx * dx + dy * dy + dz * dz > limit * limit)) return false;
+                        // Reject a point before transform/mesh expansion when
+                        // its conservative prototype sphere cannot touch
+                        // any of the actual missing cells (not their AABB).
+                        if(region->cell_filter&&std::isfinite(xyzr[1])) {
+                            const PlacementBounds box{p.x-p.reach,p.z-p.reach,
+                                p.x+p.reach,p.z+p.reach,true,
+                                xyzr[1]-p.reach,xyzr[1]+p.reach,true};
+                            if(!region->cell_filter(box))return false;
+                        }
                     }
                     // If the entire conservative sphere lies in the old
                     // square, this placement is already in the retained set.

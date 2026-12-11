@@ -448,7 +448,10 @@ namespace world_archive {
         };
         uint64_t page_bytes=0u;
         const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
-        const size_t cluster_budget=config.visible_cluster_capacity;
+        // A draw group references one prototype cluster range and many
+        // transforms. The legacy visible-cluster limit does not apply.
+        std::map<uint,uint> draw_by_page;
+        uint64_t expanded_clusters=0u;
         size_t placements=0u,cell_count=0u,duplicate_placements=0u;
         // Identical prototypes may appear in packs from different visits.
         // Match their actual compressed bytes (hash is only a lookup aid).
@@ -529,20 +532,33 @@ namespace world_archive {
                 if(!placed.emplace(mesh.page_base,p.transform,mesh.color).second) {
                     ++duplicate_placements;continue;
                 }
-                if(mesh.clusters.size()>cluster_budget-std::min(cluster_budget,s.clusters.size()))
-                    throw std::runtime_error("Full-detail chunk sphere exceeds cluster capacity; reduce render distance or increase NANITE_VISIBLE_CLUSTER_CAPACITY");
                 const uint instance_id=narrow(s.colors.size());
                 s.colors.push_back(f4(mesh.color[0],mesh.color[1],mesh.color[2],mesh.color[3]));
                 for(unsigned row=0;row<3;++row) {
                     const auto *v=p.transform.data()+row*4u;
                     s.transforms.push_back(f4(v[0],v[1],v[2],v[3]));
                 }
-                for(const auto &c:mesh.clusters) {
-                    check(c.refined==INVALID,"Unexpected simplified cluster");
-                    s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
-                    s.cluster_info.push_back(u4(c.triangles,instance_id,0u,mesh.material));
-                    s.source_triangles+=c.triangles;
+                auto [draw_it,inserted]=draw_by_page.try_emplace(mesh.page_base,narrow(s.basic_draws.size()));
+                if(inserted) {
+                    const uint first=narrow(s.clusters.size());
+                    check(mesh.clusters.size()<=size_t(INVALID)/LANES-first,
+                          "Unique prototype visibility ID range exceeded");
+                    s.basic_draws.push_back({first,narrow(mesh.clusters.size()),0u,{}});
+                    auto &draw=s.basic_draws.back();
+                    for(const auto &c:mesh.clusters) {
+                        check(c.refined==INVALID,"Unexpected simplified cluster");
+                        s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
+                        // Representative transform for legacy cluster debug;
+                        // actual instance transform comes from the draw list.
+                        s.cluster_info.push_back(u4(c.triangles,instance_id,0u,mesh.material));
+                        draw.triangles+=c.triangles;
+                    }
+                    s.stored_triangles+=draw.triangles;
                 }
+                auto &draw=s.basic_draws.at(draw_it->second);
+                draw.instances.push_back(instance_id);
+                expanded_clusters+=draw.cluster_count;
+                s.source_triangles+=draw.triangles;
                 ++placements;
             }
             const float size=archive->chunk_size;
@@ -558,7 +574,8 @@ namespace world_archive {
             throw std::runtime_error("Full-detail chunk sphere needs "+std::to_string((page_bytes+1048575u)/1048576u)+
                 " MiB of unique GPU geometry; configured budget is "+std::to_string(config.page_pool_mib)+
                 " MiB (NANITE_PAGE_POOL_MIB)");
-        s.stored_triangles=s.source_triangles;
+        std::fprintf(stderr,"[chunks] %zu unique clusters, %llu instanced clusters, %zu prototype draws, %zu transforms\n",
+            s.clusters.size(),(unsigned long long)expanded_clusters,s.basic_draws.size(),placements);
         result->prepared=result->sealed=true;
         std::fprintf(stderr,"[chunks] center=(%lld,%lld,%lld) radius=%u occupied=%zu placements=%zu triangles=%zu geometry=%.2f MiB\n",
             (long long)center[0],(long long)center[1],(long long)center[2],radius,
