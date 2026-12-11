@@ -85,7 +85,7 @@ namespace init
         {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u},
         {"Sun visibility", 7u}, {"Depth consistency", 8u},
         {"GST energy", 10u},
-        {"GST recovery", 11u}, {"Source correspondence", 12u}, {"GST residual",17u}
+        {"GST recovery", 11u}, {"Source correspondence", 12u}, {"GST residual",17u}, {"Solar cache coverage",18u}, {"Surface chart consistency",19u}
     };
     Nanite *NANITE;
 
@@ -196,24 +196,28 @@ namespace renderer
     {
         const auto &data = SCENE->source();
         std::vector<gst::Material> materials;
-        materials.reserve(data.meshes.size());
+        uint64_t domain_count=0;
+        for(const auto &inst:data.instances)domain_count+=data.meshes.at(inst.mesh_id).chart_count;
+        materials.reserve(size_t(domain_count));
         const scene::Material default_material{};
-        for (const auto &mesh : data.meshes)
+        for (const auto &inst : data.instances)
         {
+            const auto &mesh=data.meshes.at(inst.mesh_id);
             const auto &m = mesh.material_id < data.materials.size()
                 ? data.materials[mesh.material_id] : default_material;
             auto safe = [](float v, float hi) {
                 return std::isfinite(v) ? std::clamp(v, 0.f, hi) : 0.f;
             };
             const float diffuse = 1.f - safe(m.metallic, 1.f);
-            materials.push_back({
+            gst::Material mat{
                 luisa::make_float4(
                     safe(m.base_color[0], .98f) * diffuse,
                     safe(m.base_color[1], .98f) * diffuse,
                     safe(m.base_color[2], .98f) * diffuse, 0.f),
                 luisa::make_float4(safe(m.emission[0], 1.e6f),
                     safe(m.emission[1], 1.e6f), safe(m.emission[2], 1.e6f), 0.f)
-            });
+            };
+            for(uint32_t chart=0;chart<mesh.chart_count;++chart)materials.push_back(mat);
         }
         auto visit = [&](auto &&emit)
         {
@@ -235,9 +239,13 @@ namespace renderer
                         double(a[2])*p[0]+double(a[6])*p[1]+double(a[10])*p[2]+a[14]};
                 };
                 auto index = [&](size_t i) { return m.indices.empty() ? i : size_t(m.indices[i]); };
-                for (size_t i=0; i+2<count; i+=3)
-                    emit(gst::Triangle{position(index(i)), position(index(i+1)),
-                                       position(index(i+2)), inst.mesh_id});
+                for (size_t i=0; i+2<count; i+=3){
+                    size_t ia=index(i),ib=index(i+1),ic=index(i+2);
+                    uint32_t chart=m.surface_charts.at(ia);
+                    if(m.surface_charts.at(ib)!=chart||m.surface_charts.at(ic)!=chart)
+                        throw std::runtime_error("GST original triangle crosses chart");
+                    emit(gst::Triangle{position(ia),position(ib),position(ic),inst.domain_base+chart});
+                }
             }
         };
         gst::V lo{SCENE_INFO.bounds_min[0], SCENE_INFO.bounds_min[1], SCENE_INFO.bounds_min[2]};
@@ -275,13 +283,14 @@ namespace renderer
                 };
                 for(size_t i=0;i+2<indices;i+=3)
                     visibility.triangles.push_back(luisa::make_uint4(
-                        index(i),index(i+1u),index(i+2u),inst.mesh_id));
+                        index(i),index(i+1u),index(i+2u),
+                        inst.domain_base+mesh.surface_charts.at(index(i)-base)));
             }
             return visibility.finish(cell);
         };
         const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit, build_visibility);
         GI = std::make_unique<gst::Gpu>(init::GPU, init::STREAM, transport);
-        std::fprintf(stderr, "GST: %.2f MiB device payload (approximate diffuse footprint transport)\n",
+        std::fprintf(stderr, "GST: %.2f MiB device payload (chart P1 diffuse transport)\n",
                      double(GI->device_bytes()) / 1048576.);
     }
 
@@ -393,6 +402,17 @@ namespace renderer
                                 UInt4 na=pool->read(base+NANITE_CLUSTER_TRIANGLES+vertex_index(0u));
                                 UInt4 nb=pool->read(base+NANITE_CLUSTER_TRIANGLES+vertex_index(1u));
                                 UInt4 nc=pool->read(base+NANITE_CLUSTER_TRIANGLES+vertex_index(2u));
+                                UInt ca=na.w>>2u,cb=nb.w>>2u,cc=nc.w>>2u;
+                                Bool chart_consistent=(ca==cb)&(ca==cc);
+                                UInt chart=ca;
+                                Float bu=clamp(dot(cross(p-a,c-a),cross_n)/n2,0.f,1.f);
+                                Float bv=clamp(dot(cross(b-a,p-a),cross_n)/n2,0.f,1.f);
+                                Float bw=max(0.f,1.f-bu-bv);
+                                if_(!chart_consistent,[&]{
+                                    if_((bu>=bw)&(bu>=bv),[&]{chart=cb;})
+                                    .else_([&]{if_(bv>=bw,[&]{chart=cc;});});
+                                });
+                                UInt domain=meta.w+chart;
                                 if_(((na.w&nb.w&nc.w)&1u)!=0u,[&]{
                                     auto decode=[&](UInt bits){
                                         Float x=cast<float>(bits&65535u)*(2.f/65535.f)-1.f;
@@ -427,10 +447,18 @@ namespace renderer
                                     });
                                 });
                                 if (mode == 3u) color = shading*.5f+.5f;
-                                else if (mode == 6u) color = gi.material_rho(meta.w);
+                                else if (mode == 6u) color = gi.material_rho(domain);
+                                else if(mode==18u){
+                                    Float coverage=gi.solar_cache_coverage(p,geometric);
+                                    color=lcompute::make_float3(1.f-coverage,coverage,0.f);
+                                }
+                                else if(mode==19u){
+                                    color=lcompute::make_float3(.1f,.75f,.2f);
+                                    if_(!chart_consistent,[&]{color=lcompute::make_float3(1.f,0.f,1.f);});
+                                }
                                 else if (mode == 7u) {
                                     gst::Gpu::Receiver receiver{p,geometric,Bool(false)};
-                                    if(!realtime)receiver=gi.receiver(p,geometric,meta.w);
+                                    if(!realtime)receiver=gi.receiver(p,geometric,domain);
                                     Float shadow=gi.solar_visibility(receiver.position,receiver.normal,receiver.normal,false,realtime);
                                     color=lcompute::make_float3(shadow);
                                 }
@@ -441,7 +469,7 @@ namespace renderer
                                 }
                                 else {
                                     gst::Gpu::Receiver receiver{p,geometric,Bool(false)};
-                                    if(!realtime||mode==12u)receiver=gi.receiver(p,geometric,meta.w);
+                                    if(!realtime||mode==12u)receiver=gi.receiver(p,geometric,domain);
                                     if (mode == 12u) {
                                         color=lcompute::make_float3(.8f,.04f,.6f);
                                         if_(receiver.mapped,[&]{color=lcompute::make_float3(.08f,.75f,.2f);});
@@ -449,14 +477,14 @@ namespace renderer
                                     else {
                                     // Direct-only view never invokes indirect reconstruction.
                                     if (mode == 1u||mode==14u) {
-                                        color=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz(),realtime);
-                                        if(mode==14u)color+=gi.material_emission(meta.w);
+                                        color=gi.direct(receiver.position,receiver.normal,shading,domain,sun.xyz(),realtime);
+                                        if(mode==14u)color+=gi.material_emission(domain);
                                         color=max(color,lcompute::make_float3(0.f));
                                         if(mode==1u)color=pow(color/(1.f+color),lcompute::make_float3(1.f/2.2f));
                                     } else {
                                     auto sample=(realtime||mode==17u)
-                                        ?gi.sample_realtime(receiver.position,receiver.normal,meta.w,sun.xyz(),mode==17u)
-                                        :gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz());
+                                        ?gi.sample_realtime(receiver.position,receiver.normal,domain,sun.xyz(),mode==17u)
+                                        :gi.sample(receiver.position,receiver.normal,domain,sun.xyz());
                                     if(mode==17u){
                                         color=lcompute::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{
@@ -508,9 +536,9 @@ namespace renderer
                                     else {
                                         color=lcompute::make_float3(0.f);
                                         if (mode==0u||mode==1u||mode==13u)
-                                            color+=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz(),realtime);
+                                            color+=gi.direct(receiver.position,receiver.normal,shading,domain,sun.xyz(),realtime);
                                         if (mode==0u||mode==2u||mode==13u||mode==15u) color+=sample.indirect;
-                                        if (mode==0u||mode==13u) color+=gi.material_emission(meta.w);
+                                        if (mode==0u||mode==13u) color+=gi.material_emission(domain);
                                         color=max(color,lcompute::make_float3(0.f));
                                         if(mode!=13u&&mode!=15u)color=pow(color/(1.f+color),lcompute::make_float3(1.f/2.2f));
                                     }
@@ -548,12 +576,13 @@ namespace renderer
     using ReferenceShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,
         luisa::float4,luisa::float4,luisa::float4,luisa::uint2,uint32_t,uint32_t,uint32_t>;
     using MatchedShader=lcompute::Shader2D<lcompute::Image<float>,lcompute::Image<float>,luisa::float4,luisa::float4,
-        luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
+        luisa::float4,luisa::float4,luisa::float4,luisa::uint2,uint32_t>;
     using ErrorShader=lcompute::Shader2D<lcompute::Image<float>,lcompute::Image<float>,lcompute::Image<float>,
         luisa::uint2,float,uint32_t,uint32_t,uint32_t>;
     struct ReferenceViews {
         bool ready=false,diff_ready=false,valid=false,running=false,matched=true,gst_valid=false;
         bool cached_matched=true,matched_ready=false,nanite_ready=false,geometry_ready=false;
+        bool exact_direct=false,cached_exact_direct=false;
         using GeometryShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
         GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
@@ -622,16 +651,17 @@ namespace renderer
                 UInt2 xy=dispatch_id().xy();UInt index=xy.y*size.x+xy.x;
                 Float3 ray=ray_for(xy,size,vis.width,vis.height,fwd,right,up);
                 UInt seed=gst::Gpu::random_bits(index^gst::Gpu::random_bits(first+1u));
-                auto r=gi.reference_components(eye.xyz(),ray,sun.xyz(),seed,bounces);
+                auto r=gi.reference_components(eye.xyz(),ray,sun.xyz(),seed,bounces,first==0u);
                 Float3 d=r.direct,i=r.indirect;
                 Float3 variance=lcompute::make_float3(0.f);
                 if_(first>0u,[&]{
                     Float3 pd=mean_direct->read(index).xyz(),pi=mean_indirect->read(index).xyz();
-                    Float3 dd=d-pd,di=i-pi;
+                    d=pd; // direct component is evaluated exactly once per capture
+                    Float3 dd=lcompute::make_float3(0.f),di=i-pi;
                     d=pd+dd/cast<float>(first+1u);i=pi+di/cast<float>(first+1u);
                     variance=m2->read(index).xyz()+lcompute::make_float3(
-                        dot(dd+di,r.direct+r.indirect-d-i),
-                        dot(dd,r.direct-d),dot(di,r.indirect-i))/3.f;
+                        dot(di,r.indirect-i),
+                        0.f,dot(di,r.indirect-i))/3.f;
                 });
                 mean_direct->write(index,lcompute::make_float4(d,1.f));
                 mean_indirect->write(index,lcompute::make_float4(i,1.f));
@@ -709,21 +739,23 @@ namespace renderer
                 });
                 diff_ready=true;
             }
-            if(!gst_valid||cached_matched!=matched||(!matched&&cached_lod!=init::NANITE->config.lod_pixels)){
+            if(!gst_valid||cached_matched!=matched||cached_exact_direct!=exact_direct||(!matched&&cached_lod!=init::NANITE->config.lod_pixels)){
                 if(matched){
                     const auto vis=nanite_get_buffers(init::NANITE->renderer);
                     if(!matched_ready){
                         auto &gi=*GI;
                         matched_shader=init::GPU.compile<2>([&,vis](lcompute::ImageFloat gd,lcompute::ImageFloat giout,
                             lcompute::Float4 eye,lcompute::Float4 fwd,lcompute::Float4 right,lcompute::Float4 up,
-                            lcompute::Float4 sun,lcompute::UInt2 size){
+                            lcompute::Float4 sun,lcompute::UInt2 size,lcompute::UInt use_exact){
                             using namespace lcompute;
                             UInt2 xy=dispatch_id().xy();
                             auto ray=ray_for(xy,size,vis.width,vis.height,fwd,right,up);
                             auto h=gi.primary(eye.xyz(),ray);
                             Float3 d=lcompute::make_float3(0.f),i=lcompute::make_float3(0.f);
                             if_(h.hit,[&]{
-                                d=gi.direct(h.position,h.normal,h.normal,h.domain,sun.xyz(),true)+gi.material_emission(h.domain);
+                                if_(use_exact!=0u,[&]{d=gi.direct(h.position,h.normal,h.normal,h.domain,sun.xyz(),false);})
+                                .else_([&]{d=gi.direct(h.position,h.normal,h.normal,h.domain,sun.xyz(),true);});
+                                d+=gi.material_emission(h.domain);
                                 i=gi.sample_realtime(h.position,h.normal,h.domain,sun.xyz()).indirect;
                             });
                             gd.write(xy,lcompute::make_float4(d,1.f));giout.write(xy,lcompute::make_float4(i,1.f));
@@ -736,12 +768,12 @@ namespace renderer
                         view.tan_half_fov_y*float(vis.width)/float(vis.height));
                     auto up=luisa::make_float4(view.up[0],view.up[1],view.up[2],view.tan_half_fov_y);
                     auto sun=luisa::make_float4(key[14],key[15],key[16],0.f);
-                    init::STREAM<<matched_shader(gst_direct,gst_indirect,eye,fwd,right,up,sun,extent).dispatch(extent);
+                    init::STREAM<<matched_shader(gst_direct,gst_indirect,eye,fwd,right,up,sun,extent,uint32_t(exact_direct)).dispatch(extent);
                 }else{
                     if(!nanite_ready){direct_shader=compile_view(14u);indirect_shader=compile_view(15u);nanite_ready=true;}
                     draw(direct_shader,gst_direct,view);draw(indirect_shader,gst_indirect,view);
                 }
-                cached_matched=matched;cached_lod=init::NANITE->config.lod_pixels;gst_valid=true;
+                cached_matched=matched;cached_exact_direct=exact_direct;cached_lod=init::NANITE->config.lod_pixels;gst_valid=true;
             }
             if(error_kind==4){
                 // Original primary depth vs current Nanite visibility. No
@@ -852,6 +884,7 @@ namespace renderer
                 else {
                     ImGui::TextUnformatted(running?"Tracing | Enter to pause":"Paused | Enter to trace");
                     ImGui::Checkbox("Match original primary geometry",&matched);
+                    if(matched)ImGui::Checkbox("Exact BVH direct (validation)",&exact_direct);
                     ImGui::Combo("Component",&error_component,"Combined\0Direct + emission\0Indirect\0");
                     ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RMS (floor .005)\0Signed luminance (red over / blue under)\0PT standard error\0Geometry depth mismatch\0");
                     ImGui::SliderFloat("Error gain",&gain,.25f,16.f);
@@ -971,8 +1004,13 @@ namespace renderer
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
             ImGui::Text("GST: %u directions / two-sided static transport",GI->stats.directions);
-            ImGui::Text("Frame shading: %s",exact_frame?"exact (slow)":"bounded surface reconstruction");
+            ImGui::Text("Frame shading: %s",exact_frame?"exact solar (slow)":"P1 nodal / bounded solar beams");
             ImGui::Text("Solar pages: %u / %u",GI->stats.shadow_pages,GI->stats.shadow_candidates);
+            ImGui::Text("Solar beams: %llu complete / %llu overflow",
+                (unsigned long long)GI->stats.solar_complete_tiles,(unsigned long long)GI->stats.solar_overflow_tiles);
+            ImGui::Text("P1 charts: %llu | mass error %.3g",
+                (unsigned long long)GI->stats.charts,GI->stats.mass_error);
+            ImGui::Text("Solar injection rays: %llu",(unsigned long long)GI->stats.solar_quadrature_rays);
             ImGui::Text("Integrated missed supports: %llu | deferred: %llu",
                 (unsigned long long)GI->stats.integrated_seeds,(unsigned long long)GI->stats.refinement_skipped);
             ImGui::Text("Refinement rays: %llu | unmapped: %llu | scaled rows: %llu",
