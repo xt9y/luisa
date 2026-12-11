@@ -15,6 +15,9 @@ namespace world_chunks {
         int64_t x{}, z{};
         bool operator==(const Cell &) const = default;
     };
+    inline uint64_t ring(Cell a, Cell b) {
+        return uint64_t(std::max(std::abs(a.x - b.x), std::abs(a.z - b.z)));
+    }
     struct Window {
         Cell cell{};
         uint32_t radius{};
@@ -24,10 +27,35 @@ namespace world_chunks {
             return side * side;
         }
         bool contains(Cell other) const {
-            return std::abs(other.x - cell.x) <= int64_t(radius) &&
-                   std::abs(other.z - cell.z) <= int64_t(radius);
+            return ring(cell, other) <= radius;
+        }
+        bool covers(Window other) const {
+            return ring(cell, other.cell) + other.radius <= radius;
         }
     };
+    // The resident square is an anchor, not a camera-following sphere.
+    // Grow one ring at a time; don't discard it for ordinary cell crossings.
+    inline Window next_window(Window resident, Cell player, uint32_t limit) {
+        const uint32_t near_radius = std::min(1u, limit);
+        const Window near{player, near_radius};
+        if (!resident.contains(player)) return near;
+        if (resident.radius > limit) return {player, limit};
+        if (resident.radius < limit) {
+            Window grow{resident.cell, resident.radius + 1u};
+            if (grow.covers(near)) return grow;
+        }
+        if (!resident.covers(near))
+            return {player, std::min(limit, std::max(resident.radius, near_radius))};
+        if (resident.radius < limit) return {resident.cell, resident.radius + 1u};
+        return resident;
+    }
+    inline bool can_publish(Window resident, Window candidate, Cell player, uint32_t limit) {
+        if (candidate == resident || candidate.radius > limit || !candidate.contains(player))
+            return false;
+        const Window near{player, std::min(1u, limit)};
+        // Never trade already-covered near cells for a stale snapshot.
+        return !resident.covers(near) || candidate.covers(near);
+    }
     inline Cell cell_at(double x, double z, double size) {
         auto axis = [size](double value) -> int64_t {
             const double n = std::floor(value / size);
@@ -134,6 +162,15 @@ namespace world_chunks {
         check(overlap(a, {{10, -10}, 2}) == 0);
         check(overlap(a, {{0, 0}, 0}) == 1);
         check(overlap(a, a) == a.count());
+        check(ring({0, 0}, {-2, 1}) == 2);
+        check(next_window({{0, 0}, 0}, {0, 0}, 8) == Window{{0, 0}, 1});
+        check(next_window({{0, 0}, 1}, {0, 0}, 8) == Window{{0, 0}, 2});
+        check(next_window({{0, 0}, 2}, {1, 0}, 8) == Window{{0, 0}, 3});
+        check(next_window({{0, 0}, 8}, {1, 1}, 8) == Window{{0, 0}, 8});
+        check(next_window({{0, 0}, 8}, {8, 0}, 8) == Window{{8, 0}, 8});
+        check(next_window({{0, 0}, 8}, {20, 0}, 8) == Window{{20, 0}, 1});
+        check(can_publish({{0, 0}, 2}, {{0, 0}, 3}, {1, 0}, 8));
+        check(!can_publish({{0, 0}, 2}, {{-2, 0}, 1}, {1, 0}, 8));
         check(center({-1, 0}, 8.)[0] == -4.);
         check(half_width(a, 8.) == 20.);
         const std::array<PointBound, 6> points{{
