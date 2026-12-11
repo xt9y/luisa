@@ -12092,6 +12092,9 @@ struct Chunk {
     std::span<const AssemblyInstance> mapped_assemblies;
     std::vector<float4> archive_candidate_bounds;
     float4 archive_aggregate_bounds{};
+    // Nonempty only for synthetic HLOD parents. Leaf chunks remain the
+    // authoritative placement records; a parent is never drawn with its children.
+    std::vector<uint> world_children;
     std::span<const ChunkInstance> instances_view() const noexcept {
         return mapped_instances.empty() ? std::span<const ChunkInstance>{instances} : mapped_instances;
     }
@@ -12148,6 +12151,7 @@ struct Scene {
     std::vector<uint8_t> shared_mesh_usage;
     size_t shared_instance_count{};
     std::map<std::array<int64_t, 3>, uint> spatial_chunks;
+    std::vector<uint> world_roots;
     float spatial_chunk_size = 0.f;
 
     std::vector<Page> pages;
@@ -14900,7 +14904,8 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     const auto &chunk=scene.chunks[chunk_id];
     constexpr int n=16;
     constexpr size_t max_work = 2000000u;
-    if(chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
+    if(chunk.world_children.empty() &&
+       chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
     const double extent=std::max({double(chunk.hi.x)-chunk.lo.x,
         double(chunk.hi.y)-chunk.lo.y,double(chunk.hi.z)-chunk.lo.z});
     const double cell=extent/(n-2);
@@ -14961,14 +14966,38 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
         material_weights[asset.material]+=part_weight;
         return true;
     };
-    for(const auto &instance:chunk.instances_view())
-        if(!stamp(instance.mesh,instance.transform))return false;
-    for(const auto &instance:chunk.assemblies_view())
-        for(const auto &part:scene.assemblies[instance.assembly].parts) {
-            std::array<float,12> transform;
-            compose_transform(instance.transform,part.transform,transform);
-            if(!stamp(part.mesh,transform))return false;
+    // A parent is built from complete child representations where available,
+    // otherwise from original source placements. A failure anywhere rejects
+    // the whole parent, never a partial proxy with missing subregions.
+    float inherited_error = 0.f;
+    auto visit = [&](auto &self, uint id, bool allow_proxy) -> bool {
+        const auto &source = scene.chunks[id];
+        if (allow_proxy && source.aggregate_assembly != INVALID) {
+            const auto &a = scene.assemblies[source.aggregate_assembly];
+            inherited_error = std::max(inherited_error, source.aggregate_error);
+            for (const auto &part : a.proxy_parts) {
+                std::array<float,12> transform;
+                compose_transform(source.aggregate_instance.transform, part.transform, transform);
+                if (!stamp(part.mesh, transform)) return false;
+            }
+            return !a.proxy_parts.empty();
         }
+        if (!source.world_children.empty()) {
+            for (uint child : source.world_children)
+                if (!self(self, child, true)) return false;
+            return true;
+        }
+        for(const auto &instance:source.instances_view())
+            if(!stamp(instance.mesh,instance.transform))return false;
+        for(const auto &instance:source.assemblies_view())
+            for(const auto &part:scene.assemblies[instance.assembly].parts) {
+                std::array<float,12> transform;
+                compose_transform(instance.transform,part.transform,transform);
+                if(!stamp(part.mesh,transform))return false;
+            }
+        return true;
+    };
+    if (!visit(visit, chunk_id, false)) return false;
     if(weight<=0.||!std::isfinite(source_error))return false;
     for (int z=0;z<n;++z) for (int y=0;y<n;++y) for (int x=0;x<n;++x) {
         auto &value = difference[offset(x,y,z)];
@@ -15006,7 +15035,7 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     aggregate.root_work_count=chunk.root_work_bound;
     aggregate.proxy_root_work_count=root_work;
     aggregate.proxy_group_state_count=narrow(asset.groups.size());
-    aggregate.proxy_source_error=source_error+surface.error+asset.root_error;
+    aggregate.proxy_source_error=inherited_error+source_error+surface.error+asset.root_error;
     AssemblyPart part{};
     part.mesh=0u;part.cone_valid=1u;
     part.transform={1,0,0,0,0,1,0,0,0,0,1,0};
@@ -15189,6 +15218,80 @@ static void publish_chunk_proxy(Scene &scene, uint chunk_id, ChunkProxyBuild &re
     scene.assemblies.push_back(std::move(aggregate));
 }
 
+// Construct a sparse 4x spatial hierarchy without cloning placement arrays.
+// Nodes with no complete proxy are traversal-only and always descend.
+static void build_world_hlod(Scene &scene) {
+    if (!scene.archive_cook || scene.spatial_chunks.empty()) return;
+    using Cell = std::array<int64_t, 3>;
+    std::map<Cell, std::vector<uint>> level;
+    for (const auto &[cell, id] : scene.spatial_chunks) level[cell].push_back(id);
+    auto floor4 = [](int64_t n) {
+        return n / 4 - int64_t(n % 4 < 0);
+    };
+    VoxelPrototypeCache cache(scene);
+    const auto begin = std::chrono::steady_clock::now();
+    size_t attempted = 0u, published = 0u;
+    constexpr size_t max_attempts = 384u;
+    constexpr size_t max_hlod_bytes = 48u*1024u*1024u;
+    // 64m -> 256m -> 1024m -> 4096m with default archive cells.
+    for (unsigned depth = 0u; depth < 3u && level.size() > 1u; ++depth) {
+        std::map<Cell, std::vector<uint>> grouped;
+        for (auto &[cell, ids] : level) {
+            Cell parent{floor4(cell[0]), floor4(cell[1]), floor4(cell[2])};
+            auto &dst = grouped[parent];
+            dst.insert(dst.end(), ids.begin(), ids.end());
+        }
+        std::vector<uint> parents;
+        parents.reserve(grouped.size());
+        for (auto &[cell, children] : grouped) {
+            if (children.size() < 2u) continue;
+            Chunk node;
+            node.world_children = std::move(children);
+            for (uint id : node.world_children) {
+                const auto &child = scene.chunks[id];
+                node.lo = luisa::make_float3(std::min(node.lo.x, child.lo.x),
+                    std::min(node.lo.y, child.lo.y), std::min(node.lo.z, child.lo.z));
+                node.hi = luisa::make_float3(std::max(node.hi.x, child.hi.x),
+                    std::max(node.hi.y, child.hi.y), std::max(node.hi.z, child.hi.z));
+                node.output_part_bound += child.output_part_bound;
+                node.group_state_bound += child.group_state_bound;
+                node.root_work_bound += child.root_work_bound;
+                node.has_bounds = node.has_bounds || child.has_bounds;
+            }
+            const uint id = narrow(scene.chunks.size());
+            scene.chunks.push_back(std::move(node));
+            children = {id};
+            parents.push_back(id);
+        }
+        // Spend a bounded share of the cook on the most expensive regions.
+        std::sort(parents.begin(), parents.end(), [&](uint a, uint b) {
+            const auto x = scene.chunks[a].output_part_bound;
+            const auto y = scene.chunks[b].output_part_bound;
+            return x == y ? a < b : x > y;
+        });
+        const size_t level_attempt_limit = max_attempts * (depth + 1u) / 3u;
+        for (uint id : parents) {
+            if (attempted >= level_attempt_limit ||
+                scene.spatial_proxy_bytes >= max_hlod_bytes ||
+                std::chrono::steady_clock::now() - begin > std::chrono::seconds(6)) break;
+            ++attempted;
+            if (scene.load_progress) scene.load_progress("Cooking world HLOD hierarchy", attempted, max_attempts);
+            ChunkProxyBuild result;
+            if (prepare_dense_voxel_proxy(scene, id, result, cache)) {
+                publish_chunk_proxy(scene, id, result);
+                published += scene.chunks[id].aggregate_assembly != INVALID;
+            }
+        }
+        level = std::move(grouped);
+    }
+    for (const auto &[cell, ids] : level) {
+        (void)cell;
+        scene.world_roots.insert(scene.world_roots.end(), ids.begin(), ids.end());
+    }
+    std::fprintf(stderr, "[world] HLOD hierarchy: %zu roots, %zu/%zu parent proxies\n",
+        scene.world_roots.size(), published, attempted);
+}
+
 static void build_spatial_chunk_proxies(Scene &scene) {
     // Limit temporary memory and CPU contention with the active renderer.
     // The source scene is immutable until every worker in a batch has joined.
@@ -15204,7 +15307,7 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     for (uint id = 0; id < scene.chunks.size(); ++id) {
         const auto &chunk = scene.chunks[id];
         const size_t placements = chunk.instances_view().size() + chunk.assemblies_view().size();
-        if (chunk.aggregate_assembly == INVALID && chunk.has_bounds &&
+        if (chunk.world_children.empty() && chunk.aggregate_assembly == INVALID && chunk.has_bounds &&
             (scene.archive_cook ? (placements >= 32u || chunk.output_part_bound >= 64u ||
                 chunk.group_state_bound >= 4096u) : placements >= 64u))
             candidates.push_back(id);
@@ -19045,8 +19148,10 @@ int nanite_prepare_scene(nanite_scene *scene)
         try {
             if (has_shared_instances(*scene->data)) {
                 sort_chunk_assembly_instances_spatially(*scene->data);
-                if (!env_enabled("NANITE_DISABLE_CHUNK_PROXIES"))
+                if (!env_enabled("NANITE_DISABLE_CHUNK_PROXIES")) {
+                    if (scene->data->archive_cook) build_world_hlod(*scene->data);
                     build_spatial_chunk_proxies(*scene->data);
+                }
             }
             scene->prepared = true;
             scene->sealed = true;
