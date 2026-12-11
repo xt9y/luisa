@@ -15210,12 +15210,19 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     // Bound preparation work as well as retained memory. Skipped chunks
     // use source/prototype Nanite LOD and are never omitted from the scene.
     constexpr size_t max_proxy_candidates = 256u;
-    // Densest chunks yield the largest reduction in instance expansion.
-    std::stable_sort(candidates.begin(),candidates.end(),[&](uint a,uint b) {
-        return scene.chunks[a].output_part_bound > scene.chunks[b].output_part_bound;
-    });
+    // Select only the highest-impact candidates. Sorting the entire world
+    // to process a bounded prefix is unnecessary work and temporary memory.
     const size_t candidate_limit = std::min(candidates.size(),
         scene.archive_cook ? size_t(1024u) : max_proxy_candidates);
+    std::partial_sort(candidates.begin(), candidates.begin() + candidate_limit,
+        candidates.end(), [&](uint a, uint b) {
+            const auto &left = scene.chunks[a], &right = scene.chunks[b];
+            if (left.output_part_bound != right.output_part_bound)
+                return left.output_part_bound > right.output_part_bound;
+            if (left.group_state_bound != right.group_state_bound)
+                return left.group_state_bound > right.group_state_bound;
+            return a < b;
+        });
     const auto proxy_begin = std::chrono::steady_clock::now();
     const size_t proxy_budget = (scene.archive_cook ? 64u : 32u)*1024u*1024u;
     VoxelPrototypeCache cache(scene);
