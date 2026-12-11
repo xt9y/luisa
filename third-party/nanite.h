@@ -14875,7 +14875,7 @@ public:
         std::lock_guard lock(mutex);
         auto it=grids.find(id);
         if(it!=grids.end()) return it->second.resolution ? &it->second : nullptr;
-        if(grids.size()>=4096u) return nullptr;
+        if(!scene.archive_cook && grids.size()>=4096u) return nullptr;
         VoxelGrid grid;
         const auto &a=scene.assets[id];
         if(a.root_indices.size()/3u<=65536u)
@@ -14894,7 +14894,7 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     if(env_enabled("NANITE_DISABLE_VOXEL_LOD"))return false;
     const auto &chunk=scene.chunks[chunk_id];
     constexpr int n=16;
-    const size_t max_work = scene.archive_cook ? 16000000u : 2000000u;
+    const size_t max_work = scene.archive_cook ? 64000000u : 2000000u;
     if(!scene.archive_cook &&
        chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
     const double extent=std::max({double(chunk.hi.x)-chunk.lo.x,
@@ -14903,6 +14903,12 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     if(!(cell>1.e-10)||!std::isfinite(cell))return false;
     VoxelGrid grid{n,{double(chunk.lo.x)-cell*.5,double(chunk.lo.y)-cell*.5,
                      double(chunk.lo.z)-cell*.5},cell,std::vector<uint8_t>(n*n*n,0u)};
+    // A destination occupancy stamp is an axis-aligned voxel box.
+    // Difference-grid updates cost eight writes regardless of box size,
+    // instead of visiting thousands of cells for each dense foliage part.
+    constexpr int stride = n + 1;
+    std::array<int64_t, stride * stride * stride> difference{};
+    auto offset = [](int x, int y, int z) { return size_t((z*stride+y)*stride+x); };
     size_t work=0u;
     float source_error=0.f;
     double color[4]{}, weight=0.;
@@ -14940,11 +14946,10 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
                 mx[a]=int(std::clamp(std::floor(u+1.e-7),0.,double(n-1)));
             }
             if(outside)continue;
-            for(int wz=mn[2];wz<=mx[2];++wz)for(int wy=mn[1];wy<=mx[1];++wy)for(int wx=mn[0];wx<=mx[0];++wx) {
-                if(++work>max_work)return false;
-                grid.cells[size_t((wz*n+wy)*n+wx)]=1u;
-                part_weight+=1.;
-            }
+            for (int z=0;z<2;++z) for (int y=0;y<2;++y) for (int x=0;x<2;++x)
+                difference[offset(x ? mx[0]+1 : mn[0], y ? mx[1]+1 : mn[1],
+                                  z ? mx[2]+1 : mn[2])] += ((x+y+z)&1) ? -1 : 1;
+            part_weight += double(mx[0]-mn[0]+1) * (mx[1]-mn[1]+1) * (mx[2]-mn[2]+1);
         }
         color[0]+=asset.color.x*part_weight;color[1]+=asset.color.y*part_weight;
         color[2]+=asset.color.z*part_weight;color[3]+=asset.color.w*part_weight;
@@ -14961,6 +14966,17 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
             if(!stamp(part.mesh,transform))return false;
         }
     if(weight<=0.||!std::isfinite(source_error))return false;
+    for (int z=0;z<n;++z) for (int y=0;y<n;++y) for (int x=0;x<n;++x) {
+        auto &value = difference[offset(x,y,z)];
+        if (x) value += difference[offset(x-1,y,z)];
+        if (y) value += difference[offset(x,y-1,z)];
+        if (z) value += difference[offset(x,y,z-1)];
+        if (x && y) value -= difference[offset(x-1,y-1,z)];
+        if (x && z) value -= difference[offset(x-1,y,z-1)];
+        if (y && z) value -= difference[offset(x,y-1,z-1)];
+        if (x && y && z) value += difference[offset(x-1,y-1,z-1)];
+        grid.cells[size_t((z*n+y)*n+x)] = uint8_t(value > 0);
+    }
     auto surface=mesh_voxel_grid(std::move(grid),1024u);
     if(surface.indices.empty())return false;
     const auto material=std::max_element(material_weights.begin(),material_weights.end(),
@@ -14973,7 +14989,11 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     Asset asset=cluster(mesh,result.output,false);
     asset.voxel_proxy=true;
     const auto root_work=asset_root_work_count(asset);
-    if(root_work>=chunk.root_work_bound || asset.groups.size()>=chunk.group_state_bound) {
+    const bool reduces = root_work < chunk.root_work_bound ||
+        asset.groups.size() < chunk.group_state_bound || chunk.output_part_bound > 1u;
+    if(root_work>chunk.root_work_bound || asset.groups.size()>chunk.group_state_bound ||
+       !reduces || (!scene.archive_cook &&
+        (root_work==chunk.root_work_bound || asset.groups.size()==chunk.group_state_bound))) {
         result.output=Scene{};return false;
     }
     auto &aggregate=result.aggregate;
@@ -15003,7 +15023,8 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
     const size_t minimum_placements = scene.archive_cook ? 2u : 64u;
     if (chunk.aggregate_assembly != INVALID || !chunk.has_bounds ||
         (placement_count < minimum_placements &&
-         (!scene.archive_cook || chunk.output_part_bound < 8u))) return;
+         (!scene.archive_cook ||
+          (chunk.output_part_bound < 8u && chunk.group_state_bound < 128u)))) return;
 
     // Dense foliage uses the occupancy union above rather than expanded
     // triangle soup. If bounded voxel work fails, keep source instancing.
@@ -15181,8 +15202,8 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         const auto &chunk = scene.chunks[id];
         const size_t placements = chunk.instances_view().size() + chunk.assemblies_view().size();
         if (chunk.aggregate_assembly == INVALID && chunk.has_bounds &&
-            (scene.archive_cook ? (placements >= 2u || chunk.output_part_bound >= 8u) :
-                placements >= 64u))
+            (scene.archive_cook ? (placements >= 2u || chunk.output_part_bound >= 8u ||
+                chunk.group_state_bound >= 128u) : placements >= 64u))
             candidates.push_back(id);
     }
     workers = std::min(workers, std::max(1u, narrow(candidates.size())));
