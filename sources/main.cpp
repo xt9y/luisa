@@ -446,6 +446,17 @@ namespace renderer
                                         if_(dot(world,geometric)>.05f,[&]{shading=world;});
                                     });
                                 });
+                                // A mixed-chart LOD triangle cannot identify one
+                                // original surface by choosing its largest barycentric.
+                                // Resolve the original camera hit instead.
+                                if(mode!=19u&&mode!=8u){
+                                    if_(!chart_consistent,[&]{
+                                        auto h=gi.primary(eye.xyz(),ray);
+                                        if_(h.hit,[&]{
+                                            p=h.position;geometric=h.normal;shading=h.normal;domain=h.domain;
+                                        });
+                                    });
+                                }
                                 if (mode == 3u) color = shading*.5f+.5f;
                                 else if (mode == 6u) color = gi.material_rho(domain);
                                 else if(mode==18u){
@@ -477,7 +488,7 @@ namespace renderer
                                     else {
                                     // Direct-only view never invokes indirect reconstruction.
                                     if (mode == 1u||mode==14u) {
-                                        color=gi.direct(receiver.position,receiver.normal,shading,domain,sun.xyz(),realtime);
+                                        color=gi.direct(receiver.position,receiver.normal,receiver.normal,domain,sun.xyz(),realtime);
                                         if(mode==14u)color+=gi.material_emission(domain);
                                         color=max(color,lcompute::make_float3(0.f));
                                         if(mode==1u)color=pow(color/(1.f+color),lcompute::make_float3(1.f/2.2f));
@@ -485,6 +496,23 @@ namespace renderer
                                     auto sample=(realtime||mode==17u)
                                         ?gi.sample_realtime(receiver.position,receiver.normal,domain,sun.xyz(),mode==17u)
                                         :gi.sample(receiver.position,receiver.normal,domain,sun.xyz());
+                                    // A zero-weight query from a simplified
+                                    // triangle is a correspondence failure, not
+                                    // physical darkness. Retry the original hit
+                                    // without borrowing from another surface.
+                                    if(realtime){
+                                        if_(sample.weight<=1.e-8f,[&]{
+                                            auto h=gi.primary(eye.xyz(),ray);
+                                            if_(h.hit,[&]{
+                                                auto corrected=gi.sample_realtime(h.position,h.normal,h.domain,sun.xyz(),mode==17u);
+                                                receiver.position=h.position;receiver.normal=h.normal;domain=h.domain;
+                                                sample.indirect=corrected.indirect;sample.solar=corrected.solar;
+                                                sample.emissive=corrected.emissive;sample.weight=corrected.weight;
+                                                sample.unresolved=corrected.unresolved;sample.residual=corrected.residual;
+                                                sample.gathered=corrected.gathered;sample.repaired=corrected.repaired;
+                                            });
+                                        });
+                                    }
                                     if(mode==17u){
                                         color=lcompute::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{
@@ -536,7 +564,7 @@ namespace renderer
                                     else {
                                         color=lcompute::make_float3(0.f);
                                         if (mode==0u||mode==1u||mode==13u)
-                                            color+=gi.direct(receiver.position,receiver.normal,shading,domain,sun.xyz(),realtime);
+                                            color+=gi.direct(receiver.position,receiver.normal,receiver.normal,domain,sun.xyz(),realtime);
                                         if (mode==0u||mode==2u||mode==13u||mode==15u) color+=sample.indirect;
                                         if (mode==0u||mode==13u) color+=gi.material_emission(domain);
                                         color=max(color,lcompute::make_float3(0.f));
@@ -586,13 +614,15 @@ namespace renderer
         using GeometryShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
         GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
-        int max_bounces=8,spp_step=1,display_mode=0,error_component=0,error_kind=0;
-        float gain=4.f,cached_lod=-1.f;
+        int max_bounces=16,spp_step=1,display_mode=0,error_component=0,error_kind=0;
+        float gain=4.f,cached_lod=-1.f,cached_gain=-1.f;
+        nanite_camera captured_view{};
         luisa::uint2 extent{};
         std::array<float,20> key{};
         lcompute::Buffer<luisa::float4> mean_direct,mean_indirect,m2,metrics;
         lcompute::Image<float> preview,gst_direct,gst_indirect,error;
         ReferenceShader trace;
+        lcompute::Shader2D<lcompute::Image<float>,luisa::uint2,uint32_t,uint32_t> show_reference;
         MatchedShader matched_shader;
         ErrorShader compare;
         DrawShader direct_shader,indirect_shader;
@@ -609,7 +639,7 @@ namespace renderer
             if(preview_texture)init::WINDOW->unregister_texture(preview_texture);
             if(error_texture)init::WINDOW->unregister_texture(error_texture);
             preview_texture=error_texture=0;
-            trace=ReferenceShader{};compare=ErrorShader{};matched_shader=MatchedShader{};
+            trace=ReferenceShader{};show_reference=decltype(show_reference){};compare=ErrorShader{};matched_shader=MatchedShader{};
             direct_shader=DrawShader{};indirect_shader=DrawShader{};geometry_shader=GeometryShader{};
             preview=lcompute::Image<float>{};gst_direct=lcompute::Image<float>{};
             gst_indirect=lcompute::Image<float>{};error=lcompute::Image<float>{};
@@ -677,6 +707,23 @@ namespace renderer
                 display=pow(display/(1.f+display),lcompute::make_float3(1.f/2.2f));
                 image.write(xy,lcompute::make_float4(display,1.f));
             });
+            show_reference=init::GPU.compile<2>([&](lcompute::ImageFloat image,
+                lcompute::UInt2 size,lcompute::UInt samples,lcompute::UInt mode){
+                using namespace lcompute;
+                UInt2 xy=dispatch_id().xy();UInt index=xy.y*size.x+xy.x;
+                Float3 d=mean_direct->read(index).xyz(),i=mean_indirect->read(index).xyz();
+                Float3 display=d+i;
+                if_(mode==1u,[&]{display=d;});
+                if_(mode==2u,[&]{display=i;});
+                if_(mode==3u,[&]{
+                    Float variance=m2->read(index).x;
+                    Float se=sqrt(max(0.f,variance)/max(1.f,cast<float>(samples)*cast<float>(samples-1u)));
+                    display=lcompute::make_float3(se*10.f);
+                });
+                display=max(display,lcompute::make_float3(0.f));
+                display=pow(display/(1.f+display),lcompute::make_float3(1.f/2.2f));
+                image.write(xy,lcompute::make_float4(display,1.f));
+            });
             ready=true;valid=false;
         }
 
@@ -690,7 +737,7 @@ namespace renderer
                 camera.up[0],camera.up[1],camera.up[2],camera.tan_half_fov_y,0.f,
                 sun_color[0]*sun_intensity,sun_color[1]*sun_intensity,sun_color[2]*sun_intensity,
                 float(max_bounces),float(vis.width),float(vis.height)};
-            if(!valid||now!=key){spp=0;key=now;valid=true;gst_valid=report_valid=false;}
+            if(!valid||now!=key){spp=diff_spp=0;key=now;captured_view=camera;valid=true;gst_valid=report_valid=false;}
             auto eye=luisa::make_float4(camera.position[0],camera.position[1],camera.position[2],0.f);
             auto forward=luisa::make_float4(camera.forward[0],camera.forward[1],camera.forward[2],0.f);
             auto right=luisa::make_float4(camera.right[0],camera.right[1],camera.right[2],
@@ -818,7 +865,7 @@ namespace renderer
                 auto up=luisa::make_float4(view.up[0],view.up[1],view.up[2],view.tan_half_fov_y);
                 init::STREAM<<geometry_shader(error,eye,fwd,right,up,extent).dispatch(extent);
             }else init::STREAM<<compare(error,gst_direct,gst_indirect,extent,gain,uint32_t(error_component),uint32_t(error_kind),spp).dispatch(extent);
-            diff_spp=spp;cached_error_kind=error_kind;cached_component=error_component;
+            diff_spp=spp;cached_error_kind=error_kind;cached_component=error_component;cached_gain=gain;
         }
 
         void measure(){
@@ -862,10 +909,11 @@ namespace renderer
                 if(!GI->exact_visibility())ImGui::TextWrapped("Unavailable: original model visibility exceeds its budget.");
                 else {
                     ImGui::TextUnformatted(running?"Tracing | Enter to pause":"Paused | Enter to trace");
-                    ImGui::SliderInt("Bounces",&max_bounces,1,16);
+                    if(ImGui::SliderInt("Bounces",&max_bounces,1,32)){valid=false;gst_valid=report_valid=false;spp=diff_spp=0;}
                     ImGui::SliderInt("SPP / frame",&spp_step,1,4);
-                    ImGui::Combo("Reference component",&display_mode,"Combined\0Direct + emission\0Indirect\0Standard error (10x)\0");
-                    if(ImGui::Button("Reset accumulation"))valid=false;
+                    if(ImGui::Combo("Reference component",&display_mode,"Combined\0Direct + emission\0Indirect\0Standard error (10x)\0")&&ready&&spp)
+                        init::STREAM<<show_reference(preview,extent,spp,uint32_t(display_mode)).dispatch(extent);
+                    if(ImGui::Button("Reset accumulation")){valid=false;gst_valid=report_valid=false;spp=diff_spp=0;}
                     auto available=ImGui::GetContentRegionAvail();
                     if(available.x>1.f&&available.y>24.f){
                         advance_once();
@@ -888,6 +936,18 @@ namespace renderer
                     ImGui::Combo("Component",&error_component,"Combined\0Direct + emission\0Indirect\0");
                     ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RMS (floor .005)\0Signed luminance (red over / blue under)\0PT standard error\0Geometry depth mismatch\0");
                     ImGui::SliderFloat("Error gain",&gain,.25f,16.f);
+                    const bool settings_changed=!gst_valid||cached_matched!=matched||
+                        cached_exact_direct!=exact_direct||cached_error_kind!=error_kind||
+                        cached_component!=error_component||cached_gain!=gain||diff_spp!=spp;
+                    // Matched comparisons use the frozen camera, even if the
+                    // live camera has moved. Raster comparisons cannot reuse
+                    // another camera's visibility buffer.
+                    const bool can_refresh=matched&&error_kind!=4;
+                    if(!running&&ready&&valid&&spp&&settings_changed&&can_refresh){
+                        report_valid=false;difference(captured_view);
+                    }
+                    if(!running&&settings_changed&&!can_refresh)
+                        ImGui::TextWrapped("Resume tracing to refresh the live Nanite comparison.");
                     if(ImGui::Button("Measure cached comparison"))measure();
                     if(report_valid){
                         ImGui::Text("%s / %s at %u SPP: RMSE %.5g | NRMSE %.3f%%",
@@ -902,7 +962,7 @@ namespace renderer
                             ImGui::Text("%u reference SPP | cached %s",diff_spp,
                                 cached_error_kind==4?"geometry mismatch":cached_component==1?"direct":cached_component==2?"indirect":"combined");
                             show(error_texture);
-                        }else ImGui::TextUnformatted("Open this view while tracing to capture a comparison.");
+                        }else ImGui::TextUnformatted("Capture a path-traced reference first.");
                     }
                 }
             }
