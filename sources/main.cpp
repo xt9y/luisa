@@ -290,6 +290,7 @@ namespace renderer
             Float2 pixel = (lcompute::make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f
                 - (output_size - source_size * scale) * .5f) / scale;
             Float3 color = lcompute::make_float3(0.f);
+            Float alpha=mode==16u?0.f:1.f;
             if_((pixel.x >= 0.f) & (pixel.y >= 0.f) &
                 (pixel.x < source_size.x) & (pixel.y < source_size.y), [&]
             {
@@ -435,7 +436,19 @@ namespace renderer
                                     auto sample=realtime
                                         ?gi.sample_realtime(receiver.position,receiver.normal,meta.w,sun.xyz())
                                         :gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz());
-                                    if (mode == 5u) {
+                                    if(mode==16u){
+                                        // Shared HDR indirect + lossless small integer diagnostic
+                                        // mask in alpha. All four debug consumers use this field.
+                                        UInt flags=1u;
+                                        if_(sample.weight>1.e-8f,[&]{
+                                            flags|=2u;
+                                            if_(sample.unresolved>.01f,[&]{flags|=4u;});
+                                            if_(sample.gathered|sample.repaired,[&]{flags|=8u;});
+                                            if_(dot(sample.indirect,lcompute::make_float3(1.f))>1.e-6f,[&]{flags|=16u;});
+                                        });
+                                        color=sample.indirect;alpha=cast<float>(flags);
+                                    }
+                                    else if (mode == 5u) {
                                         color=lcompute::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{
                                             color=lcompute::make_float3(.08f,.75f,.2f);
@@ -480,7 +493,7 @@ namespace renderer
                     }
                 });
             });
-            image.write(xy,lcompute::make_float4(color,1.f));
+            image.write(xy,lcompute::make_float4(color,alpha));
         });
     }
 
@@ -511,7 +524,9 @@ namespace renderer
         luisa::uint2,float,uint32_t,uint32_t,uint32_t>;
     struct ReferenceViews {
         bool ready=false,diff_ready=false,valid=false,running=false,matched=true,gst_valid=false;
-        bool cached_matched=true,matched_ready=false,nanite_ready=false;
+        bool cached_matched=true,matched_ready=false,nanite_ready=false,geometry_ready=false;
+        using GeometryShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
+        GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
         int max_bounces=12,spp_step=1,display_mode=0,error_component=0,error_kind=0;
         float gain=4.f,cached_lod=-1.f;
@@ -526,6 +541,8 @@ namespace renderer
         uint64_t preview_texture=0,error_texture=0;
         double rmse=0.,nrmse=0.,signed_bias=0.,noise=0.,p95=0.,p99=0.;
         bool report_valid=false;
+        int cached_error_kind=0,cached_component=0,report_component=0;
+        bool report_matched=true;
         uint32_t report_spp=0;
 
         void release(){
@@ -535,12 +552,12 @@ namespace renderer
             if(error_texture)init::WINDOW->unregister_texture(error_texture);
             preview_texture=error_texture=0;
             trace=ReferenceShader{};compare=ErrorShader{};matched_shader=MatchedShader{};
-            direct_shader=DrawShader{};indirect_shader=DrawShader{};
+            direct_shader=DrawShader{};indirect_shader=DrawShader{};geometry_shader=GeometryShader{};
             preview=lcompute::Image<float>{};gst_direct=lcompute::Image<float>{};
             gst_indirect=lcompute::Image<float>{};error=lcompute::Image<float>{};
             mean_direct=lcompute::Buffer<luisa::float4>{};mean_indirect=lcompute::Buffer<luisa::float4>{};
             m2=lcompute::Buffer<luisa::float4>{};metrics=lcompute::Buffer<luisa::float4>{};
-            ready=diff_ready=valid=gst_valid=report_valid=matched_ready=nanite_ready=false;spp=diff_spp=0;
+            ready=diff_ready=valid=gst_valid=report_valid=matched_ready=nanite_ready=geometry_ready=false;spp=diff_spp=0;
         }
 
         // Match the source raster pixel center exactly, including its aspect.
@@ -697,12 +714,54 @@ namespace renderer
                 }
                 cached_matched=matched;cached_lod=init::NANITE->config.lod_pixels;gst_valid=true;
             }
-            init::STREAM<<compare(error,gst_direct,gst_indirect,extent,gain,uint32_t(error_component),uint32_t(error_kind),spp).dispatch(extent);
-            diff_spp=spp;
+            if(error_kind==4){
+                // Original primary depth vs current Nanite visibility. No
+                // radiance is involved, so white outlines here identify
+                // geometry discrepancies rather than GI errors.
+                const auto vis=nanite_get_buffers(init::NANITE->renderer);
+                if(!geometry_ready){
+                    auto &ids=*static_cast<lcompute::Buffer<uint32_t>*>(vis.id);
+                    auto &depth=*static_cast<lcompute::Buffer<uint32_t>*>(vis.depth);
+                    auto &gi=*GI;
+                    geometry_shader=init::GPU.compile<2>([&,vis](lcompute::ImageFloat out,
+                        lcompute::Float4 eye,lcompute::Float4 fwd,lcompute::Float4 right,lcompute::Float4 up,
+                        lcompute::UInt2 size){
+                        using namespace lcompute;
+                        UInt2 xy=dispatch_id().xy();
+                        Float2 src=lcompute::make_float2(float(vis.width),float(vis.height));
+                        Float2 dst=lcompute::make_float2(cast<float>(size.x),cast<float>(size.y));
+                        Float scale=min(dst.x/src.x,dst.y/src.y);
+                        Float2 pixel=(lcompute::make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f-(dst-src*scale)*.5f)/scale;
+                        UInt ix=cast<uint32_t>(clamp(floor(pixel.x),0.f,src.x-1.f));
+                        UInt iy=cast<uint32_t>(clamp(floor(pixel.y),0.f,src.y-1.f));
+                        UInt index=iy*vis.width+ix;
+                        auto ray=ray_for(xy,size,vis.width,vis.height,fwd,right,up);
+                        auto h=gi.primary(eye.xyz(),ray);
+                        Bool raster_hit=ids->read(index)!=NANITE_INVALID_ID;
+                        Float3 color=lcompute::make_float3(0.f);
+                        if_(raster_hit!=h.hit,[&]{color=lcompute::make_float3(1.f);});
+                        if_(raster_hit&h.hit,[&]{
+                            Float z=h.distance*dot(ray,fwd.xyz());
+                            Float raster=as<float>(depth->read(index));
+                            Float delta=abs(z-raster)/max(abs(z),1.e-5f);
+                            color=lcompute::make_float3(clamp(delta*100.f,0.f,1.f));
+                        });
+                        out.write(xy,lcompute::make_float4(color,1.f));
+                    });
+                    geometry_ready=true;
+                }
+                auto eye=luisa::make_float4(view.position[0],view.position[1],view.position[2],0.f);
+                auto fwd=luisa::make_float4(view.forward[0],view.forward[1],view.forward[2],0.f);
+                auto right=luisa::make_float4(view.right[0],view.right[1],view.right[2],
+                    view.tan_half_fov_y*float(vis.width)/float(vis.height));
+                auto up=luisa::make_float4(view.up[0],view.up[1],view.up[2],view.tan_half_fov_y);
+                init::STREAM<<geometry_shader(error,eye,fwd,right,up,extent).dispatch(extent);
+            }else init::STREAM<<compare(error,gst_direct,gst_indirect,extent,gain,uint32_t(error_component),uint32_t(error_kind),spp).dispatch(extent);
+            diff_spp=spp;cached_error_kind=error_kind;cached_component=error_component;
         }
 
         void measure(){
-            if(!diff_ready||!diff_spp)return;
+            if(!diff_ready||!diff_spp||cached_error_kind==4)return;
             std::vector<luisa::float4> values(size_t(extent.x)*extent.y);
             init::STREAM<<metrics.copy_to(values.data())<<lcompute::synchronize();
             double e=0.,r=0.,b=0.,v=0.;std::vector<float> errors;errors.reserve(values.size());
@@ -716,7 +775,7 @@ namespace renderer
             signed_bias=b/n;noise=std::sqrt(v/n);
             std::sort(errors.begin(),errors.end());
             p95=errors[size_t(.95*(errors.size()-1u))];p99=errors[size_t(.99*(errors.size()-1u))];
-            report_valid=true;report_spp=diff_spp;
+            report_valid=true;report_spp=diff_spp;report_component=cached_component;report_matched=cached_matched;
             std::fprintf(stderr,"GST comparison: %u SPP, RMSE %.8g, NRMSE %.5f%%, signed luminance %.8g, PT standard error %.8g, p95 %.8g, p99 %.8g\n",
                 report_spp,rmse,nrmse*100.,signed_bias,noise,p95,p99);
         }
@@ -765,18 +824,22 @@ namespace renderer
                     ImGui::TextUnformatted(running?"Tracing | Enter to pause":"Paused | Enter to trace");
                     ImGui::Checkbox("Match original primary geometry",&matched);
                     ImGui::Combo("Component",&error_component,"Combined\0Direct + emission\0Indirect\0");
-                    ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RMS (floor .005)\0Signed luminance (red over / blue under)\0PT standard error\0");
+                    ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RMS (floor .005)\0Signed luminance (red over / blue under)\0PT standard error\0Geometry depth mismatch\0");
                     ImGui::SliderFloat("Error gain",&gain,.25f,16.f);
                     if(ImGui::Button("Measure cached comparison"))measure();
                     if(report_valid){
-                        ImGui::Text("At %u SPP: RMSE %.5g | NRMSE %.3f%%",report_spp,rmse,nrmse*100.);
+                        ImGui::Text("%s / %s at %u SPP: RMSE %.5g | NRMSE %.3f%%",
+                            report_matched?"matched":"Nanite",report_component==1?"direct":report_component==2?"indirect":"combined",
+                            report_spp,rmse,nrmse*100.);
                         ImGui::Text("Signed %.5g | PT SE %.5g | p95 %.5g | p99 %.5g",signed_bias,noise,p95,p99);
                     }
                     auto available=ImGui::GetContentRegionAvail();
                     if(available.x>1.f&&available.y>24.f){
                         if(running){advance_once();if(ready&&spp>0u)difference(view);}
                         if(diff_ready&&diff_spp>0u){
-                            ImGui::Text("%u reference SPP | cached result",diff_spp);show(error_texture);
+                            ImGui::Text("%u reference SPP | cached %s",diff_spp,
+                                cached_error_kind==4?"geometry mismatch":cached_component==1?"direct":cached_component==2?"indirect":"combined");
+                            show(error_texture);
                         }else ImGui::TextUnformatted("Open this view while tracing to capture a comparison.");
                     }
                 }
@@ -786,9 +849,57 @@ namespace renderer
     };
     static ReferenceViews REFERENCE;
 
+    using DiagnosticShader=lcompute::Shader2D<lcompute::Image<float>,lcompute::Image<float>,uint32_t>;
+    struct SharedDiagnostics {
+        bool ready=false,drawn=false;
+        lcompute::Image<float> field;
+        DrawShader produce;
+        DiagnosticShader visualize;
+        void begin(){drawn=false;}
+        void ensure(const nanite_camera &view){
+            if(!ready){
+                const auto vis=nanite_get_buffers(init::NANITE->renderer);
+                uint32_t w=std::min(640u,uint32_t(vis.width));
+                uint32_t h=std::max(1u,uint32_t(std::lround(double(w)*vis.height/vis.width)));
+                field=init::GPU.create_image<float>(lcompute::PixelStorage::FLOAT4,w,h);
+                produce=compile_view(16u);
+                visualize=init::GPU.compile<2>([](lcompute::ImageFloat out,lcompute::ImageFloat field,lcompute::UInt mode){
+                    using namespace lcompute;
+                    UInt2 xy=dispatch_id().xy();Float4 packed=field.read(xy);
+                    UInt flags=cast<uint32_t>(packed.w);
+                    Float3 color=lcompute::make_float3(0.f);
+                    if_((flags&1u)!=0u,[&]{
+                        if_(mode==2u,[&]{
+                            Float3 L=max(packed.xyz(),lcompute::make_float3(0.f));
+                            color=pow(L/(1.f+L),lcompute::make_float3(1.f/2.2f));
+                        }).else_([&]{
+                            color=lcompute::make_float3(.8f,.04f,.6f);
+                            if_((flags&2u)!=0u,[&]{
+                                color=lcompute::make_float3(.08f,.75f,.2f);
+                                if_((mode==10u)&((flags&16u)==0u),[&]{color=lcompute::make_float3(1.f,.04f,.02f);});
+                                if_((mode==11u)&((flags&8u)!=0u),[&]{color=lcompute::make_float3(.04f,.7f,1.f);});
+                                if_((flags&4u)!=0u,[&]{color=lcompute::make_float3(1.f,.55f,.04f);});
+                            });
+                        });
+                    });
+                    out.write(xy,lcompute::make_float4(color,1.f));
+                });
+                ready=true;
+            }
+            if(!drawn){draw(produce,field,view);drawn=true;}
+        }
+        void release(){
+            if(!ready)return;
+            produce=DrawShader{};visualize=DiagnosticShader{};
+            field=lcompute::Image<float>{};ready=drawn=false;
+        }
+    };
+    static SharedDiagnostics DIAGNOSTICS;
+
     static void imgui(const nanite_camera &view)
     {
         ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, ImVec4(.07f,.07f,.07f,.32f));
+        DIAGNOSTICS.begin();
         for (auto &shader : init::SHADERS)
         {
             ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
@@ -798,18 +909,24 @@ namespace renderer
                 auto available = ImGui::GetContentRegionAvail();
                 if (available.x > 1.f && available.y > 1.f)
                 {
+                    const bool shared=shader.mode==2u||shader.mode==5u||shader.mode==10u||shader.mode==11u;
+                    if(shared)DIAGNOSTICS.ensure(view);
                     if (!shader.ready)
                     {
                         const auto vis = nanite_get_buffers(init::NANITE->renderer);
+                        uint32_t width=std::min(shader.mode==12u?320u:640u,uint32_t(vis.width));
+                        uint32_t height=std::max(1u,uint32_t(std::lround(double(width)*vis.height/vis.width)));
+                        if(shared){width=DIAGNOSTICS.field.size().x;height=DIAGNOSTICS.field.size().y;}
                         shader.viewport_image = init::GPU.create_image<float>(
-                            lcompute::PixelStorage::BYTE4,std::min(640u,uint32_t(vis.width)),
-                            std::max(1u,uint32_t(std::lround(double(std::min(640u,uint32_t(vis.width)))*vis.height/vis.width))));
-                        shader.viewport_shader = compile_view(shader.mode);
+                            lcompute::PixelStorage::BYTE4,width,height);
+                        if(!shared)shader.viewport_shader = compile_view(shader.mode);
                         shader.viewport_texture = init::WINDOW->register_texture(
                             shader.viewport_image,lcompute::Sampler::linear_point_edge());
                         shader.ready = true;
                     }
-                    draw(shader.viewport_shader,shader.viewport_image,view);
+                    if(shared)init::STREAM<<DIAGNOSTICS.visualize(shader.viewport_image,
+                        DIAGNOSTICS.field,shader.mode).dispatch(shader.viewport_image.size());
+                    else draw(shader.viewport_shader,shader.viewport_image,view);
                     float ratio = float(init::NANITE->config.width)/float(init::NANITE->config.height);
                     float width = std::min(available.x,available.y*ratio);
                     ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture),ImVec2(width,width/ratio));
@@ -827,6 +944,11 @@ namespace renderer
             ImGui::Text("GST: %u directions / two-sided static transport",GI->stats.directions);
             ImGui::Text("Frame shading: %s",exact_frame?"exact (slow)":"bounded surface reconstruction");
             ImGui::Text("Solar pages: %u / %u",GI->stats.shadow_pages,GI->stats.shadow_candidates);
+            ImGui::Text("Integrated missed supports: %llu | deferred: %llu",
+                (unsigned long long)GI->stats.integrated_seeds,(unsigned long long)GI->stats.refinement_skipped);
+            ImGui::Text("Refinement rays: %llu | unmapped: %llu | scaled rows: %llu",
+                (unsigned long long)GI->stats.refinement_rays,(unsigned long long)GI->stats.refinement_unmapped,
+                (unsigned long long)GI->stats.scaled_rows);
             ImGui::Text("Solar iterations: %u; residual %.3g",GI->stats.iterations[0],GI->stats.residual[0]);
             ImGui::Text("Emission iterations: %u; residual %.3g",GI->stats.iterations[1],GI->stats.residual[1]);
             ImGui::Text("Model visibility: %s",GI->exact_visibility()?"original triangles":"UNAVAILABLE (budget)");
@@ -1040,6 +1162,7 @@ int main(int, char **argv)
         for (auto &shader : init::SHADERS)
             shader.unregister(init::WINDOW);
         renderer::REFERENCE.release();
+        renderer::DIAGNOSTICS.release();
         init::MAIN = DrawShader{};
         renderer::GI.reset();
         nanite_destroy(init::NANITE->renderer);
