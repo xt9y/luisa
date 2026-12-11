@@ -77,6 +77,7 @@ namespace init
     Shader SHADERS[init::MAX_SHADER_COUNT];
     Nanite *NANITE;
     using ChunkWindow = world_chunks::Window;
+    using PreparedRenderer = std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)>;
     struct PreparedRegion {
         ChunkWindow window;
         std::array<float, 3> spawn;
@@ -84,8 +85,14 @@ namespace init
         std::shared_ptr<model::Scene> scene;
         double milliseconds{};
         std::optional<openusd::PlacementBounds> world_bounds;
+        bool full_world = false;
+        double gpu_milliseconds{};
+        PreparedRenderer renderer{nullptr, nanite_destroy};
     };
     bool CHUNK_MODE = true;
+    bool FULL_WORLD_MODE = true;
+    bool FULL_WORLD_STARTUP = false;
+    bool WORLD_LOADED = false;
     float CHUNK_SIZE = 8.f;
     uint32_t CHUNK_RADIUS = 128u;
     bool SHOW_CHUNK_BORDERS = false;
@@ -141,18 +148,22 @@ namespace init
         return world_chunks::next_window(ACTIVE_WINDOW, player, ring_limit(ACTIVE_WINDOW.cell));
     }
 
-    static void request_region(ChunkWindow window, std::array<float, 3> spawn = {})
+    static void request_region(ChunkWindow window, std::array<float, 3> spawn = {},
+                               bool full_world = false)
     {
         if (REGION_JOB.valid()) return;
         REQUEST_WINDOW = window;
-        const bool infer_spawn = !EXPLICIT_SPAWN && !ACTIVE_SOURCE && CHUNK_MODE;
-        REGION_STATUS = "Loading entering chunks";
+        const bool infer_spawn = !full_world && !EXPLICIT_SPAWN && !ACTIVE_SOURCE && CHUNK_MODE;
+        REGION_STATUS = full_world ? "Importing complete world (CPU + GPU setup)" : "Loading entering chunks";
         const std::string path = MODEL_PATH;
         const bool chunk_mode = CHUNK_MODE;
         const float size = CHUNK_SIZE;
+        const auto config = NANITE->config;
+        const char *background_gpu = std::getenv("NANITE_BACKGROUND_GPU");
+        const bool async_gpu = !background_gpu || std::strcmp(background_gpu, "0") != 0;
         REGION_CANCEL = std::make_shared<std::atomic_bool>(false);
         REGION_JOB = std::async(std::launch::async,
-            [window, spawn, path, infer_spawn, chunk_mode, size,
+            [window, spawn, path, infer_spawn, chunk_mode, size, full_world, config, async_gpu,
              reader = REGION_READER, previous = ACTIVE_SOURCE,
              world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL]() mutable {
                 auto checkpoint = [cancelled] {
@@ -165,7 +176,8 @@ namespace init
                     if (!reader)
                         reader = std::make_shared<openusd::RegionalReader>(path.c_str());
                     scene = std::make_shared<model::Scene>(reader,
-                        region_for(window, size), previous, checkpoint, size);
+                        full_world ? openusd::Region{} : region_for(window, size),
+                        previous, checkpoint, size);
                 } else {
                     scene = std::make_shared<model::Scene>(path);
                 }
@@ -179,14 +191,31 @@ namespace init
                 }
                 checkpoint();
                 // Do not block first presentation on a full-scene bound query.
-                if (chunk_mode && previous && !world_bounds) {
+                if (chunk_mode && previous && !full_world && !world_bounds) {
                     try { world_bounds = reader->world_bounds(); }
                     catch (...) { world_bounds = openusd::PlacementBounds{}; }
                 }
                 checkpoint();
-                return PreparedRegion{window, spawn, std::move(reader), std::move(scene),
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - begin).count(), world_bounds};
+                const double cpu_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - begin).count();
+                PreparedRegion result{window, spawn, std::move(reader), std::move(scene),
+                    cpu_ms, world_bounds, full_world};
+                // The bootstrap renderer remains active on STREAM. The final
+                // world has its own initialization stream and is not published
+                // until all resource uploads have completed.
+                if (full_world && previous && async_gpu && !result.scene->empty() &&
+                    result.scene->added() != 0u) {
+                    std::fprintf(stderr, "[world] full CPU import %.1f ms; %zu placements; preparing GPU resources\n",
+                        cpu_ms, result.scene->retained() + result.scene->added());
+                    const auto gpu_begin = std::chrono::steady_clock::now();
+                    auto upload_stream = GPU.create_stream(luisa::compute::StreamTag::GRAPHICS);
+                    result.renderer.reset(nanite_create_with_upload_stream(result.scene->get(), &GPU,
+                        &STREAM, &upload_stream, &config));
+                    model::check(bool(result.renderer));
+                    result.gpu_milliseconds = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - gpu_begin).count();
+                }
+                return result;
             });
     }
 
@@ -337,7 +366,7 @@ namespace renderer
             if (std::max(std::abs(dx), std::abs(dz)) != layer) continue;
             const world_chunks::Cell cell{player.x + dx, player.z + dz};
             const auto ring = world_chunks::ring(cell, player);
-            const bool resident = init::ACTIVE_WINDOW.contains(cell);
+            const bool resident = init::WORLD_LOADED || init::ACTIVE_WINDOW.contains(cell);
             const ImU32 color = !resident ? IM_COL32(240,70,65,155) :
                 ring == 0 ? IM_COL32(255,215,35,255) :
                 ring == 1 ? IM_COL32(65,235,110,220) :
@@ -387,23 +416,29 @@ namespace renderer
         if (init::CHUNK_MODE) {
             const auto cell = world_chunks::cell_at(CAMERA->pos.x, CAMERA->pos.z, init::CHUNK_SIZE);
             ImGui::Text("Player chunk: %lld, %lld", (long long)cell.x, (long long)cell.z);
+            if (init::FULL_WORLD_MODE) {
+                ImGui::TextUnformatted(init::WORLD_LOADED ? "Complete model in memory" : "Bootstrap + full-world import");
+            } else {
             ImGui::Text("Resident center: %lld, %lld",
                 (long long)init::ACTIVE_WINDOW.cell.x, (long long)init::ACTIVE_WINDOW.cell.z);
             ImGui::Text("Loaded ring: c%u | target c%u", init::ACTIVE_WINDOW.radius,
                 init::ring_limit(init::ACTIVE_WINDOW.cell));
             ImGui::Text("Window cells: %llu", (unsigned long long)init::ACTIVE_WINDOW.count());
             if (init::world_fully_covered(init::ACTIVE_WINDOW)) ImGui::TextUnformatted("Authored world covered");
-            ImGui::Text("c0: %s | c1: %s", init::ACTIVE_WINDOW.contains(cell) ? "loaded" : "pending",
-                init::ACTIVE_WINDOW.covers({cell, 1u}) ? "loaded" : "pending");
+            }
+            ImGui::Text("CPU c0: %s | c1: %s", (init::WORLD_LOADED || init::ACTIVE_WINDOW.contains(cell)) ? "loaded" : "pending",
+                (init::WORLD_LOADED || init::ACTIVE_WINDOW.covers({cell, 1u})) ? "loaded" : "pending");
             ImGui::Checkbox("Chunk borders", &init::SHOW_CHUNK_BORDERS);
             if (init::SHOW_CHUNK_BORDERS)
                 ImGui::TextWrapped("Gold c0 | green c1 | blue c2 | gray farther | red pending (8 rings shown)");
             if (init::ACTIVE_SOURCE)
                 ImGui::Text("Placements: %zu", init::ACTIVE_SOURCE->retained() + init::ACTIVE_SOURCE->added());
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
-            int distance = int(init::CHUNK_RADIUS);
-            if (ImGui::SliderInt("Background expansion rings", &distance, 2, 128))
-                init::CHUNK_RADIUS = uint32_t(distance);
+            if (!init::FULL_WORLD_MODE) {
+                int distance = int(init::CHUNK_RADIUS);
+                if (ImGui::SliderInt("Background expansion rings", &distance, 2, 128))
+                    init::CHUNK_RADIUS = uint32_t(distance);
+            }
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
         }
@@ -429,6 +464,7 @@ namespace init
     {
         init::NANITE = new Nanite();
         CHUNK_MODE = !benchmark;
+        FULL_WORLD_MODE = !benchmark;
         world_chunks::validate();
         if (const char *value = std::getenv("NANITE_CHUNK_SIZE"); value && *value) {
             char *end = nullptr;
@@ -444,6 +480,7 @@ namespace init
                 radius < 0.f || radius / CHUNK_SIZE > 128.f)
                 throw std::runtime_error("Invalid legacy NANITE_REGION_RADIUS");
             CHUNK_MODE = radius > 0.f;
+            FULL_WORLD_MODE = false;
             CHUNK_RADIUS = uint32_t(std::floor(radius / CHUNK_SIZE));
         }
         if (const char *value = std::getenv("NANITE_CHUNK_RADIUS"); value && *value) {
@@ -453,6 +490,16 @@ namespace init
                 throw std::runtime_error("NANITE_CHUNK_RADIUS must be 0..128 chunks");
             CHUNK_RADIUS = uint32_t(radius);
             CHUNK_MODE = true;
+            FULL_WORLD_MODE = false;
+        }
+        if (const char *mode = std::getenv("NANITE_WORLD_LOAD"); mode && *mode && !benchmark) {
+            if (std::strcmp(mode, "background") == 0 || std::strcmp(mode, "startup") == 0) {
+                CHUNK_MODE = FULL_WORLD_MODE = true;
+                FULL_WORLD_STARTUP = std::strcmp(mode, "startup") == 0;
+            } else if (std::strcmp(mode, "regional") == 0) {
+                CHUNK_MODE = true;
+                FULL_WORLD_MODE = false;
+            } else throw std::runtime_error("NANITE_WORLD_LOAD must be background, startup or regional");
         }
         std::array<float, 3> spawn{};
         if (const char *value = std::getenv("NANITE_START_POSITION"); value && *value) {
@@ -470,6 +517,21 @@ namespace init
 
         init::NANITE->config = nanite_default_config();
         init::NANITE->config.world_chunk_size = CHUNK_MODE ? CHUNK_SIZE : 0.f;
+        if (FULL_WORLD_MODE) init::NANITE->config.page_pool_mib = 128u;
+        if (const char *pool = std::getenv("NANITE_PAGE_POOL_MIB"); pool && *pool) {
+            char *end = nullptr;
+            const auto mib = std::strtoul(pool, &end, 10);
+            if (end == pool || *end != '\0' || mib == 0u || mib > 4096u)
+                throw std::runtime_error("NANITE_PAGE_POOL_MIB must be 1..4096");
+            init::NANITE->config.page_pool_mib = uint32_t(mib);
+        }
+        if (const char *capacity = std::getenv("NANITE_VISIBLE_CLUSTER_CAPACITY"); capacity && *capacity) {
+            char *end = nullptr;
+            const auto count = std::strtoul(capacity, &end, 10);
+            if (end == capacity || *end != '\0' || count == 0u || count > 4194240u)
+                throw std::runtime_error("Invalid NANITE_VISIBLE_CLUSTER_CAPACITY");
+            init::NANITE->config.visible_cluster_capacity = uint32_t(count);
+        }
         // Full-world mode retains the old safe default; the regional
         // importer already bounds geometry and needs no spherical cutoff.
         init::NANITE->config.streaming_radius = CHUNK_MODE ? 0.f : 100.f;
@@ -530,7 +592,7 @@ namespace init
         const auto start = std::chrono::steady_clock::now();
         // Load exactly the player cell first. The surrounding ring is
         // requested after first presentation, not before.
-        request_region({world_chunks::cell_at(spawn[0], spawn[2], CHUNK_SIZE), 0u}, spawn);
+        request_region({world_chunks::cell_at(spawn[0], spawn[2], CHUNK_SIZE), 0u}, spawn, FULL_WORLD_STARTUP);
         while (REGION_JOB.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
             if (WINDOW->should_close()) {
                 REGION_CANCEL->store(true, std::memory_order_relaxed);
@@ -550,6 +612,7 @@ namespace init
         ACTIVE_SOURCE = prepared.scene;
         ACTIVE_WINDOW = REQUEST_WINDOW = prepared.window;
         WORLD_BOUNDS = prepared.world_bounds;
+        WORLD_LOADED = prepared.full_world;
         spawn = prepared.spawn;
         if (prepared.scene->empty()) {
             for (int i = 0; i < 3; ++i) {
@@ -583,7 +646,7 @@ namespace init
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - gpu_begin).count());
         renderer::CAMERA = new Camera(renderer::SCENE_INFO);
-        if (CHUNK_MODE) {
+        if (CHUNK_MODE && !WORLD_LOADED) {
             // The default origin lies on a cell corner, which can put the
             // first view outside the boot cell. Start at its center unless
             // the caller supplied an exact world-space spawn.
@@ -597,7 +660,9 @@ namespace init
         } else if (EXPLICIT_SPAWN) {
             renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
         }
-        REGION_STATUS = "Ready";
+        REGION_STATUS = WORLD_LOADED ? "Complete model in memory" : "Ready";
+        if (WORLD_LOADED)
+            std::fprintf(stderr, "[world] full model ready: %zu placements\n", ACTIVE_SOURCE->retained() + ACTIVE_SOURCE->added());
         return true;
     }
 };
@@ -699,14 +764,14 @@ static Shader create_nanite_preview(nanite_renderer *target)
 static void service_world_region()
 {
     using namespace init;
-    if (!CHUNK_MODE) return;
+    if (!CHUNK_MODE || WORLD_LOADED) return;
     const auto pos = ::renderer::CAMERA->pos;
     const auto player = world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE);
     const auto limit = ring_limit(ACTIVE_WINDOW.cell);
-    const ChunkWindow target = next_chunk_window(player);
+    const ChunkWindow target = FULL_WORLD_MODE ? ACTIVE_WINDOW : next_chunk_window(player);
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
-    if (FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
+    if (!FULL_WORLD_MODE && FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
     // Never cancel a useful expansion on camera movement. Its coverage is
     // still useful even if the player has moved before it completes.
     if (REGION_JOB.valid() &&
@@ -717,7 +782,7 @@ static void service_world_region()
             WORLD_BOUNDS = prepared.world_bounds;
             // A useful in-flight ring remains useful after a small movement.
             // The old coverage is kept until the candidate can cover c0/c1.
-            if (world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
+            if (prepared.full_world || world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
@@ -732,8 +797,10 @@ static void service_world_region()
                 } else {
                     if (!prepared.scene->empty()) {
                         model::check(nanite_get_scene_info(prepared.scene->get(), &info));
-                        next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
+                        if (prepared.renderer) next = std::move(prepared.renderer);
+                        else next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
                         model::check(bool(next));
+                        nanite_set_lod_pixels(next.get(), NANITE->config.lod_pixels);
                         nanite_set_capacity_radius_fallback(next.get(), false);
                         const auto &remap = prepared.scene->previous_mesh_remap();
                         if (NANITE->renderer && !remap.empty())
@@ -754,7 +821,12 @@ static void service_world_region()
                     nanite_destroy(old);
                 }
                 const auto shared_cells = world_chunks::overlap(ACTIVE_WINDOW, prepared.window);
-                std::fprintf(stderr,
+                if (prepared.full_world) {
+                    std::fprintf(stderr, "[world] complete model: %zu placements (%zu retained, %zu new); CPU=%.1f ms GPU background=%.1f ms handoff=%.1f ms\n",
+                        prepared.scene->retained() + prepared.scene->added(), prepared.scene->retained(), prepared.scene->added(),
+                        prepared.milliseconds, prepared.gpu_milliseconds, std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - begin).count());
+                } else std::fprintf(stderr,
                     "[chunks] center=(%lld,%lld) keep=%llu enter=%llu leave=%llu "
                     "placements retained=%zu added=%zu meshes reused=%zu proxies reused=%zu "
                     "CPU=%.1f ms GPU=%.1f ms\n",
@@ -770,7 +842,8 @@ static void service_world_region()
                 ::renderer::SCENE_INFO = info;
                 ACTIVE_WINDOW = prepared.window;
                 ACTIVE_SOURCE = std::move(prepared.scene);
-                REGION_STATUS = "Ready";
+                WORLD_LOADED = prepared.full_world;
+                REGION_STATUS = WORLD_LOADED ? "Complete model in memory" : "Ready";
             } else {
                 REGION_STATUS = "Superseded chunk request discarded";
             }
@@ -781,6 +854,11 @@ static void service_world_region()
             REGION_STATUS = std::string("Chunk load failed: ") + error.what();
             std::fprintf(stderr, "[chunks] %s\n", REGION_STATUS.c_str());
         }
+    }
+    if (FULL_WORLD_MODE) {
+        if (!WORLD_LOADED && !REGION_JOB.valid() && !FAILED_WINDOW)
+            request_region(ACTIVE_WINDOW, {pos.x, pos.y, pos.z}, true);
+        return;
     }
     // Recompute after publication. Every subsequent job expands coverage;
     // a camera boundary alone cannot remove any existing placement.
@@ -1253,7 +1331,8 @@ int main(int, char **argv)
         if (init::REGION_JOB.valid()) {
             if (init::REGION_CANCEL)
                 init::REGION_CANCEL->store(true, std::memory_order_relaxed);
-            init::REGION_JOB.wait();
+            // Consume the result while the runtime stream/device are alive.
+            try { auto abandoned = init::REGION_JOB.get(); } catch (...) {}
         }
         init::SHADERS[2] = Shader{};
         nanite_destroy(init::NANITE->renderer);
