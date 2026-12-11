@@ -302,9 +302,11 @@ namespace renderer
         transport_config.physical_correction=enabled("GST_PHYSICAL_CORRECTION",true);
         transport_config.gradient_reconstruction=enabled("GST_GRADIENTS",true);
         transport_config.local_details=enabled("GST_LOCAL_DETAILS",true);
+        transport_config.adaptive_rays=enabled("GST_ADAPTIVE_RAYS",true);
+        transport_config.far_groups=enabled("GST_FAR_GROUPS",true);
         if(const char *v=std::getenv("GST_FIRST_BOUNCE_ONLY");v&&v[0]=='1'){
             transport_config.max_iterations=0u;
-            transport_config.physical_correction=false;transport_config.local_details=false;
+            transport_config.local_details=false; // zero iterations disables correction; retain the same base sampling budget
         }
         const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit, build_visibility,transport_config);
         GI = std::make_unique<gst::Gpu>(init::GPU, init::STREAM, transport);
@@ -1278,7 +1280,7 @@ namespace renderer
                 (unsigned long long)GI->stats.scaled_rows);
             ImGui::Text("Area-weighted escape %.4f | missing %.6f",GI->stats.mean_escape,GI->stats.mean_missing);
             ImGui::Text("Compressed rows %llu | tail coefficient L1 %.4f",(unsigned long long)GI->stats.compressed_rows,GI->stats.mean_compression_l1);
-            ImGui::Text("Far groups %llu | grouped links %llu | source-weighted tail error %.5g",
+            ImGui::Text("Far group candidates %llu | grouped links %llu | source-weighted tail error %.5g",
                 (unsigned long long)GI->stats.far_blocks,(unsigned long long)GI->stats.compressed_pairs,GI->stats.mean_compression_radiance);
             ImGui::Text("Pilot %llu | correction %llu | detail %llu hemisphere rays",
                 (unsigned long long)GI->stats.pilot_rays,(unsigned long long)GI->stats.correction_rays,(unsigned long long)GI->stats.detail_rays);
