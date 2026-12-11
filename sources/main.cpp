@@ -1008,8 +1008,12 @@ namespace renderer
             ImGui::Text("Solar pages: %u / %u",GI->stats.shadow_pages,GI->stats.shadow_candidates);
             ImGui::Text("Solar beams: %llu complete / %llu overflow",
                 (unsigned long long)GI->stats.solar_complete_tiles,(unsigned long long)GI->stats.solar_overflow_tiles);
-            ImGui::Text("P1 charts: %llu | mass error %.3g",
+            ImGui::Text("Surface charts: %llu | mass error %.3g",
                 (unsigned long long)GI->stats.charts,GI->stats.mass_error);
+            ImGui::Text("Basis: %u / %llu reserved nodes | scale %.3g",
+                GI->stats.patches,(unsigned long long)GI->stats.basis_node_bound,GI->stats.basis_scale);
+            ImGui::Text("Coarsened P1: %llu | constant charts: %llu",
+                (unsigned long long)GI->stats.coarsened_charts,(unsigned long long)GI->stats.constant_charts);
             ImGui::Text("Solar injection rays: %llu",(unsigned long long)GI->stats.solar_quadrature_rays);
             ImGui::Text("Integrated missed supports: %llu | deferred: %llu",
                 (unsigned long long)GI->stats.integrated_seeds,(unsigned long long)GI->stats.refinement_skipped);
