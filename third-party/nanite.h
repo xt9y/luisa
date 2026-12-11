@@ -12174,6 +12174,7 @@ struct Scene {
     std::shared_ptr<void> archive_backing;
     bool archive_cook = false;
     bool basic_flat = false; // resident source triangles, no streaming or LOD at draw time
+    std::array<int32_t,4> basic_cell_center_radius{}; // immutable loader selection
     // The cooker owns these callbacks only until the placement and page
     // streams are finalized. Bounds and capacity accounting stay unchanged.
     std::function<void(uint, const ChunkInstance &)> spool_instance;
@@ -13913,13 +13914,21 @@ struct RasterCameraConstants {
     uint32_t padding[2];
 };
 
+struct BasicRasterCameraConstants {
+    RasterCameraConstants camera;
+    int32_t cell_center_radius[4];
+    float cell_size[4];
+};
+static_assert(sizeof(BasicRasterCameraConstants)==112u);
+
 static std::shared_ptr<lcompute::NativeRasterShader>
 create_hardware_raster_shader(
-    lcompute::Device &gpu, bool indirect_base_instance)
+    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false)
 {
     using namespace lcompute;
     std::string vertex_source = "#version 450\n#define NANITE_INDIRECT_BASE_INSTANCE ";
     vertex_source += indirect_base_instance ? "1\n" : "0\n";
+    vertex_source += basic_cells ? "#define NANITE_BASIC_CELLS 1\n" : "#define NANITE_BASIC_CELLS 0\n";
     vertex_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -13929,6 +13938,10 @@ layout(push_constant) uniform Camera {
     uint width;
     uint height;
     uvec2 padding;
+#if NANITE_BASIC_CELLS
+    ivec4 cell_center_radius;
+    vec4 cell_size;
+#endif
 } camera;
 layout(set = 0, binding = 0, std430) readonly buffer RasterClusters { uvec4 values[]; } raster_clusters;
 layout(set = 0, binding = 4, std430) readonly buffer PagePool { uvec4 values[]; } page_pool;
@@ -13938,6 +13951,9 @@ layout(set = 0, binding = 8, std430) readonly buffer BucketOffsets { uint values
 #endif
 layout(location = 0) flat out uint visibility_id;
 layout(location = 1) out float camera_z;
+#if NANITE_BASIC_CELLS
+layout(location = 2) out vec3 fragment_world;
+#endif
 
 void main() {
     uint triangle = uint(gl_VertexIndex) / 3u;
@@ -13953,6 +13969,9 @@ void main() {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         camera_z = 0.0;
         visibility_id = 0xffffffffu;
+#if NANITE_BASIC_CELLS
+        fragment_world = vec3(0.0);
+#endif
         return;
     }
     uint packed = page_pool.values[raster_cluster.x + triangle].w;
@@ -13966,6 +13985,9 @@ void main() {
         dot(r0.xyz, local_position) + r0.w,
         dot(r1.xyz, local_position) + r1.w,
         dot(r2.xyz, local_position) + r2.w);
+#if NANITE_BASIC_CELLS
+    fragment_world = world_position;
+#endif
     vec3 delta = world_position - camera.eye.xyz;
     vec3 view_position = vec3(
         dot(delta, camera.right.xyz),
@@ -13981,8 +14003,9 @@ void main() {
         z);
 }
 )";
-    constexpr char pixel_source[] = R"(
-#version 450
+    std::string pixel_source = "#version 450\n";
+    pixel_source += basic_cells ? "#define NANITE_BASIC_CELLS 1\n" : "#define NANITE_BASIC_CELLS 0\n";
+    pixel_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
     vec4 forward;
@@ -13991,13 +14014,29 @@ layout(push_constant) uniform Camera {
     uint width;
     uint height;
     uvec2 padding;
+#if NANITE_BASIC_CELLS
+    ivec4 cell_center_radius;
+    vec4 cell_size;
+#endif
 } camera;
 layout(location = 0) flat in uint visibility_id;
 layout(location = 1) in float camera_z;
 layout(location = 0) out uvec2 output_visibility;
+#if NANITE_BASIC_CELLS
+layout(location = 2) in vec3 fragment_world;
+#else
 layout(early_fragment_tests) in;
+#endif
 
 void main() {
+#if NANITE_BASIC_CELLS
+    // Exact half-open XYZ cells, independent of view direction. Discard
+    // before depth writes so outside geometry cannot hide valid surfaces.
+    vec3 delta = floor(fragment_world / camera.cell_size.x) -
+                 vec3(camera.cell_center_radius.xyz);
+    float radius = float(camera.cell_center_radius.w);
+    if (dot(delta,delta) > radius*radius) discard;
+#endif
     output_visibility = uvec2(visibility_id, floatBitsToUint(camera_z));
 }
 )";
@@ -14011,11 +14050,11 @@ void main() {
     info.vertex.language = NativeShaderLanguage::GLSL;
     info.vertex.source = vertex_source;
     info.vertex.entry_point = "main";
-    info.vertex.push_constant_size = sizeof(RasterCameraConstants);
+    info.vertex.push_constant_size = basic_cells ? sizeof(BasicRasterCameraConstants) : sizeof(RasterCameraConstants);
     info.pixel.language = NativeShaderLanguage::GLSL;
     info.pixel.source = pixel_source;
     info.pixel.entry_point = "main";
-    info.pixel.push_constant_size = sizeof(RasterCameraConstants);
+    info.pixel.push_constant_size = basic_cells ? sizeof(BasicRasterCameraConstants) : sizeof(RasterCameraConstants);
 
     auto compiled = ext->compile_raster(info);
     if (!compiled.ok())
@@ -16030,7 +16069,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     for (uint i = 0u; i < RASTER_TRIANGLE_BUCKET_COUNT; ++i)
         nonempty[i] = !buckets[i].empty();
 
-    auto raster_shader = create_hardware_raster_shader(gpu, false);
+    auto raster_shader = create_hardware_raster_shader(gpu, false, true);
+    const auto cell_center_radius=scene.basic_cell_center_radius;
+    const float chunk_size=scene.spatial_chunk_size;
     auto target = gpu.create_image<uint>(PixelStorage::INT2, make_uint2(width,height), 1u, false, true);
     auto depth = gpu.create_depth_buffer(DepthFormat::D32, make_uint2(width,height));
     auto clear = gpu.compile<1>([&] {
@@ -16052,7 +16093,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         MeshFormat format;
         for (uint bucket = 0u; bucket < RASTER_TRIANGLE_BUCKET_COUNT; ++bucket) {
             if (!nonempty[bucket]) continue;
-            RasterCameraConstants constants{};
+            BasicRasterCameraConstants uniform{};
+            auto &constants=uniform.camera;
+            std::copy(cell_center_radius.begin(),cell_center_radius.end(),uniform.cell_center_radius);
+            uniform.cell_size[0]=chunk_size;
             std::copy_n(camera.position, 3u, constants.eye);
             constants.eye[3] = camera.near_plane;
             std::copy_n(camera.forward, 3u, constants.forward);
@@ -16079,7 +16123,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     launcher.add_buffer_by_index(i, vis.depth.view(), Usage::READ_WRITE);
                 } else throw std::runtime_error("Unexpected basic raster resource");
             }
-            launcher.add_uniform(constants);
+            launcher.add_uniform(uniform);
             luisa::vector<RasterMesh> meshes;
             meshes.emplace_back(luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
             commands << std::move(launcher).draw_indirect(std::move(meshes),

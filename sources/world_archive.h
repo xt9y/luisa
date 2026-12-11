@@ -434,6 +434,7 @@ namespace world_archive {
         check(bool(result),"Cannot allocate basic snapshot");
         auto &s=*result->data;
         s.basic_flat=true;
+        s.basic_cell_center_radius={int32_t(center[0]),int32_t(center[1]),int32_t(center[2]),int32_t(radius)};
         // Hold mapping ownership, but do not enable archive streaming mode:
         // every referenced page belongs to this snapshot and is pinned.
         auto owners=std::make_shared<std::vector<std::shared_ptr<const BasicArchive>>>();
@@ -448,7 +449,16 @@ namespace world_archive {
         uint64_t page_bytes=0u;
         const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
         const size_t cluster_budget=config.visible_cluster_capacity;
-        size_t placements=0u,cell_count=0u;
+        size_t placements=0u,cell_count=0u,duplicate_placements=0u;
+        // Identical prototypes may appear in packs from different visits.
+        // Match their actual compressed bytes (hash is only a lookup aid).
+        struct Geometry {
+            uint page_base{};
+            size_t page_count{};
+            std::span<const Cluster> clusters;
+        };
+        std::map<uint64_t,std::vector<Geometry>> geometry_cache;
+        std::set<std::tuple<uint,std::array<float,12>,std::array<float,4>>> placed;
         for(const auto &selection:selections) {
         const auto &archive=selection.archive;
         check(archive && archive->chunk_size==chunk_size,"Invalid chunk cache size");
@@ -462,17 +472,43 @@ namespace world_archive {
             Mesh mesh{narrow(s.pages.size()),
                 archive->span<Cluster>(a.cluster_offset,a.cluster_count),a.material,a.color};
             check(!mesh.clusters.empty()&&a.page_count,"Missing basic mesh data");
-            for(const auto &p:archive->span<BasicPageRecord>(a.page_offset,a.page_count)) {
+            const auto records=archive->span<BasicPageRecord>(a.page_offset,a.page_count);
+            uint64_t hash=14695981039346656037ull;
+            auto mix=[&](uint64_t v){hash=(hash^v)*1099511628211ull;};
+            mix(mesh.clusters.size());mix(records.size());
+            for(const auto &p:records) {
                 check(p.count>0u&&p.size>0u,"Invalid basic page");
+                const auto *bytes=archive->bytes(p.offset,p.size);
+                mix(p.count);mix(p.size);
+                const auto n=std::min<uint64_t>(p.size,64u);
+                for(uint64_t j=0;j<n;++j){mix(bytes[j]);mix(bytes[p.size-1u-j]);}
+            }
+            auto &candidates=geometry_cache[hash];
+            for(const auto &g:candidates) {
+                if(g.page_count!=records.size()||g.clusters.size()!=mesh.clusters.size())continue;
+                bool same=std::equal(g.clusters.begin(),g.clusters.end(),mesh.clusters.begin(),
+                    [](const Cluster &x,const Cluster &y){
+                        return x.page==y.page&&x.local==y.local&&x.triangles==y.triangles&&x.refined==y.refined;
+                    });
+                for(size_t j=0;same&&j<records.size();++j) {
+                    const auto &p=records[j];const auto &old=s.pages[g.page_base+j];
+                    same=old.count==p.count&&old.bytes_size()==p.size&&
+                         std::memcmp(old.bytes_data(),archive->bytes(p.offset,p.size),size_t(p.size))==0;
+                }
+                if(same) {
+                    mesh.page_base=g.page_base;
+                    return meshes.emplace(id,mesh).first->second;
+                }
+            }
+            for(const auto &p:records) {
                 page_bytes+=uint64_t(p.count)*WORDS_PER_CLUSTER*sizeof(uint4);
-                if(page_bytes>byte_budget)
-                    throw std::runtime_error("Full-detail chunk sphere exceeds geometry memory budget; reduce render distance or increase NANITE_PAGE_POOL_MIB");
                 Page page;
                 page.count=p.count;page.pinned=true;
                 page.mapped_bytes=archive->bytes(p.offset,p.size);
                 page.mapped_size=size_t(p.size);
                 s.pages.push_back(std::move(page));
             }
+            candidates.push_back({mesh.page_base,records.size(),mesh.clusters});
             return meshes.emplace(id,mesh).first->second;
         };
         const int64_t r=radius;
@@ -488,6 +524,11 @@ namespace world_archive {
             ++cell_count;
             for(const auto &p:archive->span<ChunkInstance>(it->offset,it->count)) {
                 const auto &mesh=get_mesh(p.mesh);
+                // One source placement can be indexed by several cells.
+                // Submit it once; the immutable sphere clips its fragments.
+                if(!placed.emplace(mesh.page_base,p.transform,mesh.color).second) {
+                    ++duplicate_placements;continue;
+                }
                 if(mesh.clusters.size()>cluster_budget-std::min(cluster_budget,s.clusters.size()))
                     throw std::runtime_error("Full-detail chunk sphere exceeds cluster capacity; reduce render distance or increase NANITE_VISIBLE_CLUSTER_CAPACITY");
                 const uint instance_id=narrow(s.colors.size());
@@ -511,6 +552,12 @@ namespace world_archive {
             s.hi=luisa::make_float3(std::max(s.hi.x,max.x),std::max(s.hi.y,max.y),std::max(s.hi.z,max.z));
         }
         }
+        std::fprintf(stderr,"[chunks] unique geometry %.2f MiB / %.2f MiB budget; %zu duplicate cell references removed\n",
+            double(page_bytes)/1048576.,double(byte_budget)/1048576.,duplicate_placements);
+        if(page_bytes>byte_budget)
+            throw std::runtime_error("Full-detail chunk sphere needs "+std::to_string((page_bytes+1048575u)/1048576u)+
+                " MiB of unique GPU geometry; configured budget is "+std::to_string(config.page_pool_mib)+
+                " MiB (NANITE_PAGE_POOL_MIB)");
         s.stored_triangles=s.source_triangles;
         result->prepared=result->sealed=true;
         std::fprintf(stderr,"[chunks] center=(%lld,%lld,%lld) radius=%u occupied=%zu placements=%zu triangles=%zu geometry=%.2f MiB\n",

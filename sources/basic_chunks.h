@@ -104,8 +104,29 @@ class Cooker {
         if(b.positions.empty())return;
         if(checkpoint)checkpoint();
         const auto &[cell,material,flags]=key;
+        // Restore exact indexing after clipping. Identical position/normal/
+        // UV tuples share a vertex; no quantization or simplification.
+        const size_t input_vertices=b.positions.size()/3u;
+        std::vector<uint> remap(input_vertices),indices(input_vertices);
+        std::array<nanite_meshopt_Stream,3> streams{};
+        size_t stream_count=0u;
+        streams[stream_count++]={b.positions.data(),3u*sizeof(float),3u*sizeof(float)};
+        if(!b.normals.empty())streams[stream_count++]={b.normals.data(),3u*sizeof(float),3u*sizeof(float)};
+        if(!b.uvs.empty())streams[stream_count++]={b.uvs.data(),2u*sizeof(float),2u*sizeof(float)};
+        const size_t unique=nanite_meshopt_generateVertexRemapMulti(remap.data(),
+            static_cast<const uint*>(nullptr),input_vertices,input_vertices,streams.data(),stream_count);
+        nanite_meshopt_remapIndexBuffer(indices.data(),static_cast<const uint*>(nullptr),input_vertices,remap.data());
+        auto weld=[&](std::vector<float> &v,size_t stride) {
+            if(v.empty())return;
+            std::vector<float> compact(unique*stride);
+            nanite_meshopt_remapVertexBuffer(compact.data(),v.data(),input_vertices,stride*sizeof(float),remap.data());
+            v=std::move(compact);
+        };
+        weld(b.positions,3u);weld(b.normals,3u);weld(b.uvs,2u);
         nanite_mesh mesh{};
-        mesh.vertex_count=b.positions.size()/3u;
+        mesh.vertex_count=unique;
+        mesh.index_count=indices.size();
+        mesh.indices=indices.data();
         mesh.positions=b.positions.data();
         mesh.normals=b.normals.empty()?nullptr:b.normals.data();
         mesh.uvs=b.uvs.empty()?nullptr:b.uvs.data();
@@ -124,7 +145,7 @@ class Cooker {
         const float matrix[16]={1,0,0,0,0,1,0,0,0,0,1,0,
             float(cell[0]*size),float(cell[1]*size),float(cell[2]*size),1};
         insert_chunk_instance(*target->data,cell_id(cell),id,matrix);
-        pending_vertices-=mesh.vertex_count;
+        pending_vertices-=input_vertices;
         b=Batch{};
     }
     void append(const Key &key,const std::array<float,4> &color,
@@ -205,6 +226,24 @@ public:
             if(accepts(first)) {
                 const uint id=compile_raw(mesh_id);
                 insert_chunk_instance(s,cell_id(first),id,matrix);
+            }
+            return;
+        }
+        // Repeated foliage/props should not become unique triangle soup
+        // merely because they cross a cell boundary. Keep small prototypes
+        // shared and index the same placement in each intersected cell.
+        // The basic rasterizer clips fragments to the active cell sphere.
+        // Large terrain/lakes still take the exact per-cell clipping path.
+        if(wanted && double(hi.x)-lo.x<=2.*size &&
+                     double(hi.y)-lo.y<=2.*size &&
+                     double(hi.z)-lo.z<=2.*size) {
+            uint id=INVALID;
+            for(const auto &c:*wanted) {
+                if(c[0]<first[0]||c[0]>last[0]||
+                   c[1]<first[1]||c[1]>last[1]||
+                   c[2]<first[2]||c[2]>last[2])continue;
+                if(id==INVALID)id=compile_raw(mesh_id);
+                insert_chunk_instance(s,cell_id(c),id,matrix);
             }
             return;
         }
