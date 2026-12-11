@@ -81,9 +81,13 @@ namespace world_chunks {
             // Retain a large overlap when moving normally. On fast movement
             // prioritize nearby geometry instead of a huge far-edge request.
             const uint32_t covered = resident.radius - uint32_t(shift);
-            if (covered < std::min(2u, radius))
-                return {player, std::min(radius, std::max(2u, covered))};
-            return {player, std::min(radius, resident.radius)};
+            if (covered < std::min(2u, radius)) {
+                const uint32_t near = shift == 1u ? std::min(4u, resident.radius+1u) : 2u;
+                return {player, std::min(radius, near)};
+            }
+            // Slow continuous movement must not prevent outward expansion.
+            const uint32_t extra = shift == 1u ? std::min(2u, radius-resident.radius) : 0u;
+            return {player, resident.radius+extra};
         }
         if (resident.radius == radius) return resident;
         const uint32_t step = resident.radius < 2u ? 1u :
@@ -99,7 +103,7 @@ namespace world_chunks {
         const uint64_t old_near = resident.contains(player) ? resident.radius-old_shift : 0u;
         const uint64_t new_near = candidate.radius-new_shift;
         return !resident.contains(player) || candidate.cell == player ||
-            new_near >= std::min<uint64_t>(old_near, 2u);
+            (new_near >= old_near && (new_near > old_near || new_shift < old_shift));
     }
     inline Cell cell_at(double x, double z, double size) {
         auto axis = [size](double value) -> int64_t {
@@ -203,6 +207,10 @@ namespace world_chunks {
         check(next_bounded_window({{0,0},64}, {1,0},64) == Window{{1,0},64});
         check(next_bounded_window({{0,0},64}, {100,0},64) == Window{{100,0},1});
         check(next_bounded_window({{0,0},64}, {0,0},1) == Window{{0,0},1});
+        check(next_bounded_window({{0,0},2}, {1,0},64) == Window{{1,0},3});
+        check(next_bounded_window({{0,0},8}, {1,0},64) == Window{{1,0},10});
+        check(!can_publish_bounded({{0,0},64},{{1,0},64},{0,0}));
+        check(can_publish_bounded({{0,0},8},{{1,0},10},{2,0}));
         for (uint32_t limit : {1u, 12u, 64u, 512u}) {
             Window w{{0,0},0};
             while (w.radius < limit) {
