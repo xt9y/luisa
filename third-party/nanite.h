@@ -12952,6 +12952,9 @@ struct Residency {
     std::vector<std::vector<uint4>> upload_staging;
     std::vector<TableUpdate> table_updates;
     std::vector<uint> pending_page_requests;
+    // One queued or decoding request per page, independent of its eviction priority.
+    std::vector<uint8_t> request_state; // 0=idle, 1=queued, 2=decoding
+    std::vector<uint8_t> resident_request_tracked;
     std::future<DecodedBatch> decode_future;
     std::vector<uint2> request_readback;
     uint request_count_readback{};
@@ -12989,6 +12992,8 @@ struct Residency {
         upload_staging(),
         table_updates(),
         pending_page_requests(),
+        request_state(s.pages.size(), 0u),
+        resident_request_tracked(s.pages.size(), 0u),
         decode_future(),
         request_readback(request_queue_capacity, u2(0u, 0u)),
         free{{0, capacity}}
@@ -13095,6 +13100,15 @@ struct Residency {
         resident_positions[page] = INVALID;
         table_updates.push_back({page, INVALID});
         offsets[page] = INVALID;
+        priority[page] = 0u;
+    }
+
+    void track_resident_request(uint page)
+    {
+        if (!scene.pages[page].pinned && !resident_request_tracked[page]) {
+            resident_request_tracked[page] = 1u;
+            requested_resident_pages.push_back(page);
+        }
     }
 
     void mark_resident(uint page, uint slot)
@@ -13113,19 +13127,18 @@ struct Residency {
                 priority[page], scene.pages[page].depth, page}).second;
             require(inserted,
                     "Resident page is already in the eviction set");
+            if (priority[page] != 0u) track_resident_request(page);
         }
     }
 
     void queue_page_upload(uint page, uint slot, std::vector<uint4> &&words,
-                           lcompute::CommandList &commands)
+                           std::vector<uint> &upload_slots)
     {
         require(words.size() ==
                     size_t(scene.pages[page].count) * WORDS_PER_CLUSTER,
                 "Decoded page has an invalid word count");
-        auto &staged = upload_staging.emplace_back(std::move(words));
-        commands << pool.view(
-            size_t(slot) * WORDS_PER_CLUSTER, staged.size()
-        ).copy_from(staged.data());
+        upload_staging.emplace_back(std::move(words));
+        upload_slots.push_back(slot);
         mark_resident(page, slot);
         table_updates.push_back({page, slot});
     }
@@ -13162,6 +13175,9 @@ struct Residency {
     void enqueue_requests(const uint2 *compact, uint compact_count)
     {
         for (uint page : requested_resident_pages) {
+            resident_request_tracked[page] = 0u;
+            // An evicted page can already have a new pending request.
+            if (offsets[page] == INVALID) continue;
             if (offsets[page] != INVALID && !scene.pages[page].pinned) {
                 const size_t erased = evictable_pages.erase(EvictionKey{
                     priority[page], scene.pages[page].depth, page});
@@ -13181,9 +13197,10 @@ struct Residency {
             const uint page = compact[i].x;
             if (page >= scene.pages.size()) continue;
             const uint request_priority = compact[i].y;
-            const bool was_unrequested = priority[page] == 0u;
-            if (was_unrequested && offsets[page] == INVALID)
+            if (offsets[page] == INVALID && request_state[page] == 0u) {
+                request_state[page] = 1u;
                 pending_page_requests.push_back(page);
+            }
             if (offsets[page] != INVALID && !scene.pages[page].pinned) {
                 const size_t erased = evictable_pages.erase(EvictionKey{
                     priority[page], scene.pages[page].depth, page});
@@ -13197,9 +13214,8 @@ struct Residency {
                 require(inserted,
                         "Resident page is already in the eviction set");
             }
-            if (was_unrequested && offsets[page] != INVALID &&
-                !scene.pages[page].pinned)
-                requested_resident_pages.push_back(page);
+            if (offsets[page] != INVALID && priority[page] != 0u)
+                track_resident_request(page);
         }
     }
 
@@ -13222,13 +13238,15 @@ struct Residency {
         deferred_requests.reserve(pending_page_requests.size());
         for (uint page : pending_page_requests) {
             if (offsets[page] != INVALID || priority[page] == 0u) {
-                priority[page] = 0u;
+                // Never change a resident priority without updating EvictionKey.
+                request_state[page] = 0u;
                 continue;
             }
             const uint count = scene.pages[page].count;
             const size_t size = size_t(count) * WORDS_PER_CLUSTER *
                                 sizeof(uint4);
             if (count > capacity) {
+                request_state[page] = 0u;
                 priority[page] = 0u;
                 continue;
             }
@@ -13237,7 +13255,7 @@ struct Residency {
                 continue;
             }
             decode_requests.push_back(u2(page, priority[page]));
-            priority[page] = 0u;
+            request_state[page] = 2u;
             bytes += size;
         }
         pending_page_requests.swap(deferred_requests);
@@ -13273,12 +13291,13 @@ struct Residency {
             return;
 
         DecodedBatch batch = decode_future.get();
-        commands.reserve(commands.commands().size() + batch.pages.size() +
-                             table_updates.size() + batch.pages.size(),
-                         commands.callbacks().size());
+        std::vector<uint> upload_slots;
+        upload_slots.reserve(batch.pages.size());
         for (auto &decoded : batch.pages) {
             const uint page = decoded.page;
+            request_state[page] = 0u;
             if (offsets[page] != INVALID) continue;
+            decoded.priority = std::max(decoded.priority, priority[page]);
             const uint count = scene.pages[page].count;
             uint slot = allocate(count);
             while (slot == INVALID && !evictable_pages.empty() &&
@@ -13288,9 +13307,18 @@ struct Residency {
             }
             if (slot != INVALID)
                 queue_page_upload(
-                    page, slot, std::move(decoded.words), commands);
+                    page, slot, std::move(decoded.words), upload_slots);
+            else priority[page] = 0u;
         }
 
+        // Finish potentially throwing CPU bookkeeping before recording GPU work.
+        commands.reserve(commands.commands().size() + upload_slots.size() +
+                         table_updates.size(), commands.callbacks().size());
+        for (size_t i = 0; i < upload_slots.size(); ++i) {
+            const auto &staged = upload_staging[i];
+            commands << pool.view(size_t(upload_slots[i]) * WORDS_PER_CLUSTER,
+                                  staged.size()).copy_from(staged.data());
+        }
         for (const auto &update : table_updates)
             commands << table.view(update.page, 1u)
                 .copy_from(&update.slot);
@@ -13336,24 +13364,22 @@ struct Residency {
 #if NANITE_DEBUG_TIMING
             const auto upload_begin = debug_clock::now();
 #endif
-            upload_decoded_pages(service_commands);
+            // Consume request priorities before recording commands. A thrown
+            // CPU invariant must not destroy a non-empty CommandList.
 #if NANITE_DEBUG_TIMING
-            if (cpu_timings)
-                cpu_timings->upload_ms = debug_elapsed_ms(upload_begin);
             const auto request_begin = debug_clock::now();
 #endif
             enqueue_requests(
                 request_readback.data(),
                 std::min(request_count_readback, request_queue_capacity));
-#if NANITE_DEBUG_TIMING
+ #if NANITE_DEBUG_TIMING
             if (cpu_timings)
                 cpu_timings->request_ms = debug_elapsed_ms(request_begin);
-            const auto decode_begin = debug_clock::now();
 #endif
-            start_decode_job();
+            upload_decoded_pages(service_commands);
 #if NANITE_DEBUG_TIMING
             if (cpu_timings)
-                cpu_timings->decode_ms = debug_elapsed_ms(decode_begin);
+                cpu_timings->upload_ms = debug_elapsed_ms(upload_begin);
 #endif
             readback_ready = true;
         }
@@ -13382,6 +13408,15 @@ struct Residency {
         request_readback_fence = fence;
         request_readback_frame = frame;
         request_readback_pending = true;
+        // The list is committed before scheduling the next CPU decode job.
+#if NANITE_DEBUG_TIMING
+        const auto decode_begin = debug_clock::now();
+#endif
+        start_decode_job();
+#if NANITE_DEBUG_TIMING
+        if (cpu_timings)
+            cpu_timings->decode_ms = debug_elapsed_ms(decode_begin);
+#endif
         return readback_ready;
     }
 
