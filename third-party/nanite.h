@@ -225,6 +225,9 @@ int nanite_prepare_scene(nanite_scene *scene);
 nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
                                const nanite_config *config);
 void nanite_destroy(nanite_renderer *renderer);
+/* Copy already resident pages for byte-identical reused compiled meshes. */
+int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer *source,
+                            const uint32_t *mesh_remap, size_t mesh_count);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius);
@@ -16208,7 +16211,8 @@ static auto setup(
         Bool resident = pages.table->read(group.x) != INVALID;
         UInt state_index = instance.y + local_group;
         UInt state_bit = 1u << (state_index & 31u);
-        Bool group_active = want & resident;
+        // A group that will not submit a draw must not retire its parent.
+        Bool group_active = want & resident & visible_group;
         UInt2 children = shared_group_children_ranges->read(group_id);
         Bool should_refine = group_active & visible_group &
                              (children.y > 0u);
@@ -18299,6 +18303,62 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
         // unchanged chunk aggregates without regenerating them.
         scene->sealed = true;
         return r.release();
+    });
+}
+
+int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer *source,
+                            const uint32_t *mesh_remap, size_t mesh_count)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(destination && source && destination != source && mesh_remap &&
+                &destination->stream == &source->stream, "Invalid residency migration");
+        auto &dst = destination->pages;
+        const auto &src = source->pages;
+        require(mesh_count == source->scene->assets.size(), "Invalid mesh remap size");
+        std::vector<uint> page_remap(src.scene.pages.size(), INVALID);
+        for (size_t mesh = 0; mesh < mesh_count; ++mesh) {
+            if (mesh_remap[mesh] == INVALID) continue;
+            const auto &old = source->scene->assets[mesh];
+            const auto &next = destination->scene->assets.at(mesh_remap[mesh]);
+            require(old.groups.size() == next.groups.size(), "Reused mesh hierarchy mismatch");
+            for (size_t i = 0; i < old.groups.size(); ++i)
+                page_remap[old.page_base + i] = next.page_base + uint(i);
+        }
+        auto residents = src.resident_pages;
+        std::sort(residents.begin(), residents.end(), [&](uint a, uint b) {
+            if (src.priority[a] != src.priority[b]) return src.priority[a] > src.priority[b];
+            return src.scene.pages[a].depth > src.scene.pages[b].depth;
+        });
+        struct Copy { uint from, to, count; };
+        std::vector<Copy> copies;
+        copies.reserve(residents.size());
+        for (uint old_page : residents) {
+            const uint page = page_remap[old_page];
+            if (page == INVALID || dst.offsets[page] != INVALID) continue;
+            const auto &a = src.scene.pages[old_page];
+            const auto &b = dst.scene.pages[page];
+            // Validate actual bytes, not just asset IDs.
+            if (a.count != b.count || a.compressed != b.compressed) continue;
+            const uint slot = dst.allocate(b.count);
+            if (slot == INVALID) continue;
+            dst.priority[page] = src.priority[old_page];
+            dst.mark_resident(page, slot);
+            copies.push_back({src.offsets[old_page], slot, b.count});
+        }
+        if (copies.empty()) return 1;
+        luisa::compute::CommandList commands;
+        commands.reserve(copies.size() + 1u, 0u);
+        for (const auto &copy : copies) {
+            const size_t words = size_t(copy.count) * WORDS_PER_CLUSTER;
+            commands << dst.pool.view(size_t(copy.to) * WORDS_PER_CLUSTER, words)
+                .copy_from(src.pool.view(size_t(copy.from) * WORDS_PER_CLUSTER, words));
+        }
+        commands << dst.table.copy_from(dst.offsets.data());
+        destination->stream << std::move(commands.commit()) << luisa::compute::synchronize();
+        ++dst.revision;
+        std::fprintf(stderr, "[nanite] preserved %zu resident geometry pages across region publication\n", copies.size());
+        return 1;
     });
 }
 
