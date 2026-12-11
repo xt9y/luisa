@@ -68,7 +68,7 @@ struct Config {
     uint32_t max_iterations=96;
     uint32_t refinement_ray_budget=48000000;
     double residual_tolerance=1.e-4;
-    bool physical_correction=true,gradient_reconstruction=true,local_details=true;
+    bool physical_correction=true,gradient_reconstruction=true,local_details=true,adaptive_rays=true,far_groups=true;
     uint32_t correction_iterations=12u;
     uint32_t runtime_budget_mib=256u;
     uint32_t visibility_budget_mib=512;
@@ -983,11 +983,11 @@ struct Transport {
         std::atomic<uint32_t> compressed{0};
         // Reserve 1/3 of the requested hemisphere budget for independent correction.
         if(uint64_t(config.refinement_ray_budget)<6ull*n)throw std::runtime_error("GST requires at least six rays per receiver node");
-        const uint64_t construction_budget=config.physical_correction&&config.max_iterations?
+        const uint64_t construction_budget=config.physical_correction?
             std::max<uint64_t>(6ull*n,uint64_t(config.refinement_ray_budget)*2u/3u):config.refinement_ray_budget;
         // Independent geometric pilot measures nearby visibility changes.
         // Its rays are charged to the same construction budget.
-        const uint32_t pilot=construction_budget>=16ull*n?4u:0u;
+        const uint32_t pilot=config.adaptive_rays&&construction_budget>=16ull*n?4u:0u;
         const uint64_t main_budget=construction_budget-uint64_t(pilot)*n;
         const uint32_t ray_base=uint32_t(std::min<uint64_t>(12u,main_budget/n));
         const uint64_t extra_rays=main_budget-uint64_t(ray_base)*n;
@@ -1037,7 +1037,7 @@ struct Transport {
         t.block_row={0u};
         for(size_t begin=0;begin<order.size();){
             size_t end=begin+1u;while(end<order.size()&&order[end].first==order[begin].first)++end;
-            if(end-begin>=2u){
+            if(config.far_groups&&end-begin>=2u){
                 Group g;uint32_t id=uint32_t(groups.size());
                 for(size_t j=begin;j<end;++j){
                     auto &p=t.patches[order[j].second];g.center=g.center+p.position_sum;g.area+=p.area;
@@ -1552,7 +1552,7 @@ public:
                                     Float3 wi=solar_params_->read(light*4u+2u).xyz();
                                     Float c=dot(h.normal,wi);
                                     if_(c>1.e-4f,[&]{
-                                        ++shadow_rays;
+                                        shadow_rays+=1u;
                                         auto block=trace(q-origin.xyz()+h.normal*(epsilon_*3.f),wi,
                                             trace_distance_,0u,lcompute::make_float3(0.f),false,true);
                                         if_(!block.hit,[&]{direct_factor+=c*float(.25/pi);});
@@ -1613,7 +1613,7 @@ public:
                             double trust=.65*e/std::max(e+se,1.e-20);
                             defect[mode][i]=make_float4(float(v.x*trust),float(v.y*trust),float(v.z*trust),0.f);
                             error+=a*e;variance+=a*se;correction+=a*e*trust*trust;
-                            local_residual[i]=std::max(local_residual[i],float(std::sqrt(std::max(0.,e-se)/3.)));
+                            // Keep physical defect statistics separate from the base algebraic residual.
                         }
                     }
                 }
@@ -1688,7 +1688,7 @@ public:
                 stream_<<response_[mode].copy_to(field.data())<<lcompute::synchronize();
                 for(uint32_t i=0;i<n_;++i){
                     const auto &p=t.patches[i];
-                    uint32_t x=p.key&16383u,y=(p.key>>14u)&16383u,side=(p.key>>28u)&1u;
+                    uint32_t x=p.key&16383u,y=(p.key>>14u)&16383u;
                     auto derivative=[&](bool vertical){
                         uint32_t coord=vertical?y:x;
                         if(!coord||coord>=16383u)return zero;
@@ -1806,7 +1806,7 @@ public:
                                     Float a=(cast<float>(j)+.5f)*.6180339887498949f+phase;
                                     Float phi=2.f*float(pi)*(a-floor(a));
                                     Float3 d=normalize(tangent*(sqrt(u)*cos(phi))+bitangent*(sqrt(u)*sin(phi))+n*sqrt(1.f-u));
-                                    auto hit=trace(o,d,trace_distance_,0u,lcompute::make_float3(0.f),false);++rays;
+                                    auto hit=trace(o,d,trace_distance_,0u,lcompute::make_float3(0.f),false);rays+=1u;
                                     Float3 rs=lcompute::make_float3(0.f),re=lcompute::make_float3(0.f);
                                     if_(hit.hit,[&]{
                                         Float3 q=o+d*hit.t+origin.xyz();
@@ -1816,7 +1816,7 @@ public:
                                             Float3 wi=solar_params_->read(k*4u+2u).xyz();
                                             Float cosine=dot(hit.normal,wi);
                                             if_(cosine>1.e-4f,[&]{
-                                                ++shadows;
+                                                shadows+=1u;
                                                 auto blocker=trace(q-origin.xyz()+hit.normal*(epsilon_*3.f),wi,
                                                     trace_distance_,0u,lcompute::make_float3(0.f),false,true);
                                                 if_(!blocker.hit,[&]{light+=cosine*float(.25/pi);});
@@ -1879,6 +1879,16 @@ public:
                     }
                 }
             }
+        }
+        // Construction hemisphere budget excludes separately counted
+        // shadow rays and exact surface correspondence queries.
+        if(stats.refinement_rays+stats.correction_rays+stats.detail_rays>t.cfg.refinement_ray_budget)
+            throw std::runtime_error("GST construction hemisphere budget exceeded");
+        for(uint32_t mode=0;mode<2u;++mode){
+            std::vector<float4> checked(n_);
+            stream_<<response_[mode].copy_to(checked.data())<<lcompute::synchronize();
+            for(auto v:checked)for(uint32_t c=0;c<3u;++c)
+                if(!std::isfinite(v[c])||v[c]<0.f)throw std::runtime_error("GST nonfinite/negative corrected field");
         }
         // Every basis node participated in the same transport solve.
         std::fprintf(stderr,"GST: %u native basis nodes, %llu nodes with sampling/compression warning\n",
@@ -2088,7 +2098,7 @@ public:
                     k1=ix|((iy+1u)<<14u)|side;w0=1.f-v;w1=v-u;w2=u;
                 });
                 std::array<Float3,3> sv{lcompute::make_float3(0.f),lcompute::make_float3(0.f),lcompute::make_float3(0.f)};
-                std::array<Float3,3> ev=sv;
+                std::array<Float3,3> ev{lcompute::make_float3(0.f),lcompute::make_float3(0.f),lcompute::make_float3(0.f)};
                 std::array<UInt4,3> grad{lcompute::make_uint4(0x007f7f7fu),lcompute::make_uint4(0x007f7f7fu),lcompute::make_uint4(0x007f7f7fu)};
                 auto add=[&](UInt key,Float w,uint32_t slot){
                     if_(w>1.e-7f,[&]{
