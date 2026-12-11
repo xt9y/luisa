@@ -202,7 +202,8 @@ namespace init
         REQUEST_SPAWN = spawn;
         const bool infer_spawn = !full_world && !EXPLICIT_SPAWN && !ACTIVE_SOURCE &&
             !REGION_READER && CHUNK_MODE;
-        REGION_STATUS = full_world ? "Importing complete world (CPU + GPU setup)" : "Loading entering chunks";
+        REGION_STATUS = ARCHIVE_MODE ? "Mapping persistent world archive" :
+            (full_world ? "Importing complete world (CPU + GPU setup)" : "Loading entering chunks");
         const std::string path = MODEL_PATH;
         const std::string archive_path = ARCHIVE_MODE ? ARCHIVE_PATH : std::string{};
         const bool chunk_mode = CHUNK_MODE;
@@ -213,7 +214,8 @@ namespace init
         REGION_CANCEL = std::make_shared<std::atomic_bool>(false);
         auto old_progress = LOAD_PROGRESS ? LOAD_PROGRESS->snapshot() : loading::Snapshot{};
         LOAD_PROGRESS = std::make_shared<loading::Progress>(size, &old_progress);
-        LOAD_PROGRESS->report(full_world ? "Starting full-world import" : "Starting regional import");
+        LOAD_PROGRESS->report(ARCHIVE_MODE ? "Starting mapped world" :
+            (full_world ? "Starting full-world import" : "Starting regional import"));
         REGION_JOB = std::async(std::launch::async,
             [window, spawn, path, archive_path, infer_spawn, chunk_mode, size, full_world, config, async_gpu,
              reader = REGION_READER, previous = ACTIVE_SOURCE,
@@ -339,6 +341,8 @@ namespace init
                             &STREAM, &upload_stream, &config));
                         model::check(bool(result.renderer));
                     } catch (const std::exception &error) {
+                        // Never silently block the interactive archive path.
+                        if (!archive_path.empty()) throw;
                         // Do not discard the completed CPU import if an older
                         // backend cannot initialize resources on another stream.
                         std::fprintf(stderr, "[world] background GPU initialization failed: %s; retaining prepared CPU scene for render-thread setup\n",
@@ -563,8 +567,17 @@ namespace renderer
             if (init::REGION_JOB.valid()) ImGui::Text("In flight: (%lld, %lld), r=%u", (long long)init::REQUEST_WINDOW.cell.x, (long long)init::REQUEST_WINDOW.cell.z, init::REQUEST_WINDOW.radius);
             if (init::world_fully_covered(init::ACTIVE_WINDOW)) ImGui::TextUnformatted("Authored world covered");
             }
-            ImGui::Text("CPU c0: %s | c1: %s", (init::WORLD_LOADED || (init::ACTIVE_SOURCE && init::ACTIVE_WINDOW.contains(cell))) ? "loaded" : "pending",
-                (init::WORLD_LOADED || (init::ACTIVE_SOURCE && init::ACTIVE_WINDOW.covers({cell, 1u}))) ? "loaded" : "pending");
+            if (init::ARCHIVE_MODE) {
+                if (init::NANITE->renderer) {
+                    const auto &pages = init::NANITE->renderer->pages;
+                    ImGui::Text("GPU resident pages: %zu / %zu | queued: %zu",
+                        pages.resident_pages.size(), pages.scene.pages.size(),
+                        pages.pending_page_requests.size());
+                }
+            } else {
+                ImGui::Text("CPU c0: %s | c1: %s", (init::WORLD_LOADED || (init::ACTIVE_SOURCE && init::ACTIVE_WINDOW.contains(cell))) ? "loaded" : "pending",
+                    (init::WORLD_LOADED || (init::ACTIVE_SOURCE && init::ACTIVE_WINDOW.covers({cell, 1u}))) ? "loaded" : "pending");
+            }
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
             ImGui::Checkbox("Chunk borders", &init::SHOW_CHUNK_BORDERS);
             if (init::SHOW_CHUNK_BORDERS)
@@ -580,7 +593,7 @@ namespace renderer
             }
             if (!init::FULL_WORLD_MODE) {
                 int distance = int(init::CHUNK_RADIUS);
-                if (ImGui::SliderInt("Resident radius (chunks)", &distance, 1, 512))
+                if (ImGui::SliderInt(init::ARCHIVE_MODE ? "Render radius (chunks)" : "Resident radius (chunks)", &distance, 1, 512))
                     init::CHUNK_RADIUS = uint32_t(distance);
             }
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
@@ -990,7 +1003,7 @@ static void service_world_region()
                         model::check(bool(next));
                         nanite_set_lod_pixels(next.get(), NANITE->config.lod_pixels);
                         nanite_set_world_chunk_radius(next.get(), FULL_WORLD_MODE ? 0u : CHUNK_RADIUS);
-                        nanite_set_capacity_radius_fallback(next.get(), false);
+                        nanite_set_capacity_radius_fallback(next.get(), ARCHIVE_MODE);
                         const auto &remap = prepared.scene->previous_mesh_remap();
                         if (NANITE->renderer && !remap.empty())
                             model::check(nanite_migrate_residency(next.get(), NANITE->renderer,
@@ -1055,7 +1068,11 @@ static void service_world_region()
                     (WORLD_LOADED ? "Complete model in memory" : "Ready");
                 publish_loading_progress();
                 if (WORLD_LOADED) REGION_READER.reset();
-                if (first) return; // recalculate player cell next frame
+                if (first) {
+                    if (ARCHIVE_MODE)
+                        std::fprintf(stderr, "[startup] persistent renderer ready %.1f ms; no further regional renderer rebuilds\n", startup_ms());
+                    return; // recalculate player cell next frame
+                }
             } else {
                 REGION_STATUS = "Superseded chunk request discarded";
             }
@@ -1132,6 +1149,9 @@ int main(int, char **argv)
         }
         init::ARCHIVE_MODE = !init::ARCHIVE_PATH.empty() &&
             std::filesystem::is_regular_file(init::ARCHIVE_PATH);
+        if (const char *archive = std::getenv("NANITE_WORLD_ARCHIVE");
+            archive && *archive && std::strcmp(archive, "0") != 0 && !init::ARCHIVE_MODE)
+            throw std::runtime_error("Requested Nanite world archive does not exist");
 
         uint32_t benchmark_frame_limit = 0u;
         if (const char *frames = std::getenv("NANITE_BENCHMARK_FRAMES");
@@ -1451,9 +1471,10 @@ int main(int, char **argv)
             if (frame == 0u)
                 std::fprintf(stderr, "[startup] first interactive frame %.1f ms\n", init::startup_ms());
             if (!init::FIRST_GEOMETRY_PRESENTED && init::NANITE->renderer &&
-                init::FRAME_RENDERED && init::PREVIEW_READY) {
+                init::FRAME_RENDERED && init::PREVIEW_READY &&
+                !init::NANITE->renderer->pages.resident_pages.empty()) {
                 init::FIRST_GEOMETRY_PRESENTED = true;
-                std::fprintf(stderr, "[startup] first geometry frame submitted %.1f ms\n", init::startup_ms());
+                std::fprintf(stderr, "[startup] first frame with resident geometry submitted %.1f ms\n", init::startup_ms());
             }
 #if NANITE_DEBUG_TIMING
             const auto render_frame_done = init::debug_clock::now();
