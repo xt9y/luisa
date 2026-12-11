@@ -655,6 +655,23 @@ namespace renderer
 
         ImGui::Begin("debug");
         ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
+        if (CAMERA) {
+            const auto p = CAMERA->pos;
+            const auto d = CAMERA->forward();
+            constexpr float deg = 57.29577951308232f;
+            ImGui::Text("Position XYZ: %.3f, %.3f, %.3f", p.x, p.y, p.z);
+            ImGui::Text("Yaw / pitch: %.3f, %.3f deg",
+                CAMERA->yaw * deg, CAMERA->pitch * deg);
+            ImGui::TextDisabled("Forward: %.4f, %.4f, %.4f", d.x, d.y, d.z);
+            if (ImGui::Button("Copy camera pose")) {
+                char pose[256];
+                std::snprintf(pose, sizeof(pose),
+                    "NANITE_START_POSITION=%.6f,%.6f,%.6f NANITE_START_ROTATION=%.6f,%.6f",
+                    p.x, p.y, p.z, CAMERA->yaw * deg, CAMERA->pitch * deg);
+                ImGui::SetClipboardText(pose);
+            }
+        }
+        ImGui::Text("Loader: %s", init::ARCHIVE_MODE ? "Cooked world" : "Legacy USD");
         if (init::CHUNK_MODE) {
             const auto cell = world_chunks::cell_at(CAMERA->pos.x, CAMERA->pos.z, init::CHUNK_SIZE);
             ImGui::Text("Player chunk: %lld, %lld", (long long)cell.x, (long long)cell.z);
@@ -698,7 +715,7 @@ namespace renderer
             }
             if (!init::FULL_WORLD_MODE) {
                 int distance = int(init::CHUNK_RADIUS);
-                if (ImGui::SliderInt(init::ARCHIVE_MODE ? "Render radius (chunks)" : "Resident radius (chunks)", &distance, 1, 512))
+                if (ImGui::SliderInt(init::ARCHIVE_MODE ? "Detail radius (chunks)" : "Resident radius (chunks)", &distance, 1, 512))
                     init::CHUNK_RADIUS = uint32_t(distance);
             }
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
@@ -768,15 +785,11 @@ namespace init
         std::array<float, 3> spawn{};
         // JungleRuins temple overlook. Y is elevation; north is -Z,
         // west is -X. Keep benchmark and other scene defaults unchanged.
-        const bool temple_spawn = !benchmark &&
-            std::string(MODEL_PATH).find("JungleRuins") != std::string::npos;
-        if (temple_spawn) {
-            spawn = {72.f, 20.f, -100.f};
-            EXPLICIT_SPAWN = true;
-        }
-        float spawn_yaw = std::atan2(-.7f, .3f);
-        float spawn_pitch = -0.5235987756f;
-        bool spawn_rotation = temple_spawn;
+        // Do not guess the temple coordinates again: the debug pose can
+        // be copied from the exact view and supplied as an explicit spawn.
+        float spawn_yaw = 0.f;
+        float spawn_pitch = 0.f;
+        bool spawn_rotation = false;
         if (const char *value = std::getenv("NANITE_START_ROTATION"); value && *value && !benchmark) {
             char *end = nullptr;
             const float yaw_degrees = std::strtof(value, &end);
