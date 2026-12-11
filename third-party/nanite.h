@@ -12192,6 +12192,7 @@ struct Scene {
         float error{};
         uint cut_count=1u;
         uint source_draw=INVALID;
+        uint kind{}; // triangle or directional-coverage brick cut
     };
     std::vector<BasicDraw> basic_draws;
     std::vector<float4> basic_instance_bounds;
@@ -13982,12 +13983,13 @@ static_assert(sizeof(BasicRasterCameraConstants)==112u);
 
 static std::shared_ptr<lcompute::NativeRasterShader>
 create_hardware_raster_shader(
-    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false)
+    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false)
 {
     using namespace lcompute;
     std::string vertex_source = "#version 450\n#define NANITE_INDIRECT_BASE_INSTANCE ";
     vertex_source += indirect_base_instance ? "1\n" : "0\n";
     vertex_source += basic_cells ? "#define NANITE_BASIC_CELLS 1\n" : "#define NANITE_BASIC_CELLS 0\n";
+    vertex_source += basic_voxels ? "#define NANITE_BASIC_VOXELS 1\n" : "#define NANITE_BASIC_VOXELS 0\n";
     vertex_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -14015,6 +14017,13 @@ layout(location = 0) flat out uint visibility_id;
 layout(location = 1) out float camera_z;
 #if NANITE_BASIC_CELLS
 layout(location = 2) out vec3 fragment_world;
+#endif
+#if NANITE_BASIC_VOXELS
+layout(set=0,binding=10,std430) readonly buffer VoxelMeta { uint values[]; } voxel_meta;
+layout(location=3) flat out uint brick_id;
+layout(location=4) flat out vec3 brick_eye;
+layout(location=5) out vec3 brick_point;
+layout(location=6) flat out uint brick_transform;
 #endif
 
 void main() {
@@ -14056,6 +14065,9 @@ void main() {
 #if NANITE_BASIC_CELLS
         fragment_world = vec3(0.0);
 #endif
+#if NANITE_BASIC_VOXELS
+        brick_id=0xffffffffu;brick_eye=vec3(0.0);brick_point=vec3(0.0);brick_transform=0u;
+#endif
         return;
     }
     uint packed = page_pool.values[page_address + triangle].w;
@@ -14071,6 +14083,18 @@ void main() {
         dot(r2.xyz, local_position) + r2.w);
 #if NANITE_BASIC_CELLS
     fragment_world = world_position;
+#endif
+#if NANITE_BASIC_VOXELS
+    uint brick_base=voxel_meta.values[raster_index];
+    brick_id=0xffffffffu;
+    brick_eye=vec3(0.0);
+    brick_point=local_position;
+    brick_transform=transform_index;
+    if(brick_base!=0xffffffffu) {
+        brick_id=brick_base+uint(uintBitsToFloat(page_pool.values[page_address+128u+vertex_index].y));
+        mat3 linear=transpose(mat3(r0.xyz,r1.xyz,r2.xyz));
+        brick_eye=inverse(linear)*(camera.eye.xyz-vec3(r0.w,r1.w,r2.w));
+    }
 #endif
     vec3 delta = world_position - camera.eye.xyz;
     vec3 view_position = vec3(
@@ -14093,6 +14117,7 @@ void main() {
 )";
     std::string pixel_source = "#version 450\n";
     pixel_source += basic_cells ? "#define NANITE_BASIC_CELLS 1\n" : "#define NANITE_BASIC_CELLS 0\n";
+    pixel_source += basic_voxels ? "#define NANITE_BASIC_VOXELS 1\n" : "#define NANITE_BASIC_VOXELS 0\n";
     pixel_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -14115,17 +14140,96 @@ layout(location = 2) in vec3 fragment_world;
 #else
 layout(early_fragment_tests) in;
 #endif
+#if NANITE_BASIC_VOXELS
+layout(set=0,binding=11,std430) readonly buffer VoxelBricks { uvec4 values[]; } voxel_bricks;
+layout(set=0,binding=5,std430) readonly buffer Transforms { vec4 values[]; } transforms;
+layout(location=3) flat in uint brick_id;
+layout(location=4) flat in vec3 brick_eye;
+layout(location=5) in vec3 brick_point;
+layout(location=6) flat in uint brick_transform;
+
+// Intersect three directional coverage patches in each visited voxel.
+// No solid box surface is ever written to the visibility buffer.
+bool trace_brick(out vec3 world_hit) {
+    vec4 box=uintBitsToFloat(voxel_bricks.values[brick_id*17u]);
+    vec3 lo=box.xyz,hi=lo+vec3(box.w*4.0);
+    vec3 ray=brick_eye,dir=normalize(brick_point-brick_eye);
+    float t0=0.0,t1=1.0e30;
+    for(int k=0;k<3;++k) {
+        if(abs(dir[k])<1.0e-8) {
+            if(ray[k]<lo[k]||ray[k]>hi[k])return false;
+        } else {
+            float a=(lo[k]-ray[k])/dir[k],b=(hi[k]-ray[k])/dir[k];
+            t0=max(t0,min(a,b));t1=min(t1,max(a,b));
+        }
+    }
+    if(t1<=t0)return false;
+    float epsilon=box.w*1.0e-5;
+    ivec3 c=clamp(ivec3(floor((ray+dir*min(t0+epsilon,(t0+t1)*0.5)-lo)/box.w)),ivec3(0),ivec3(3));
+    ivec3 step=ivec3(sign(dir));
+    vec3 next=vec3(1.0e30),stride=vec3(1.0e30);
+    for(int k=0;k<3;++k)if(abs(dir[k])>=1.0e-8) {
+        float plane=lo[k]+float(c[k]+(step[k]>0?1:0))*box.w;
+        next[k]=(plane-ray[k])/dir[k];stride[k]=abs(box.w/dir[k]);
+    }
+    float enter=t0;
+    for(int iter=0;iter<13;++iter) {
+        if(any(lessThan(c,ivec3(0)))||any(greaterThan(c,ivec3(3))))break;
+        float exit=min(t1,min(next.x,min(next.y,next.z)));
+        uint i=uint((c.z*4+c.y)*4+c.x);
+        uint cov=voxel_bricks.values[brick_id*17u+1u+i/4u][i%4u];
+        if(cov!=0u) {
+            vec3 center=lo+(vec3(c)+0.5)*box.w;
+            float best=1.0e30;
+            for(int axis=0;axis<3;++axis) {
+                uint coverage=(cov>>uint(axis*8))&255u;
+                if(coverage==0u||abs(dir[axis])<1.0e-8)continue;
+                float t=(center[axis]-ray[axis])/dir[axis];
+                if(t<enter-epsilon||t>exit+epsilon)continue;
+                vec3 delta=abs(ray+dir*t-center);
+                float half_width=0.5*box.w*sqrt(float(coverage)/255.0);
+                if(delta[(axis+1)%3]<=half_width&&delta[(axis+2)%3]<=half_width)best=min(best,t);
+            }
+            if(best<1.0e29) {
+                vec3 hit=ray+dir*best;
+                vec4 r0=transforms.values[brick_transform*3u];
+                vec4 r1=transforms.values[brick_transform*3u+1u];
+                vec4 r2=transforms.values[brick_transform*3u+2u];
+                world_hit=vec3(dot(r0.xyz,hit)+r0.w,dot(r1.xyz,hit)+r1.w,dot(r2.xyz,hit)+r2.w);
+                return true;
+            }
+        }
+        if(exit>=t1)break;
+        for(int k=0;k<3;++k)if(next[k]<=exit+epsilon){c[k]+=step[k];next[k]+=stride[k];}
+        enter=exit;
+    }
+    return false;
+}
+#endif
 
 void main() {
+    float z=camera_z;
+#if NANITE_BASIC_CELLS
+    vec3 world=fragment_world;
+#endif
+#if NANITE_BASIC_VOXELS
+    gl_FragDepth=gl_FragCoord.z;
+    if(brick_id!=0xffffffffu) {
+        if(!trace_brick(world))discard;
+        z=dot(world-camera.eye.xyz,camera.forward.xyz);
+        if(z<=camera.eye.w)discard;
+        gl_FragDepth=clamp(1.0-camera.eye.w/z,0.0,1.0);
+    }
+#endif
 #if NANITE_BASIC_CELLS
     // Exact half-open XYZ cells, independent of view direction. Discard
     // before depth writes so outside geometry cannot hide valid surfaces.
-    vec3 delta = floor(fragment_world / camera.cell_size.x) -
+    vec3 delta = floor(world / camera.cell_size.x) -
                  vec3(camera.cell_center_radius.xyz);
     float radius = float(camera.cell_center_radius.w);
     if (dot(delta,delta) > radius*radius) discard;
 #endif
-    output_visibility = uvec2(visibility_id, floatBitsToUint(camera_z));
+    output_visibility = uvec2(visibility_id, floatBitsToUint(z));
 }
 )";
 
@@ -16129,7 +16233,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         require(info.x>0u&&info.x<=LANES,"Invalid source cluster size");
         records.push_back(u4(c.x,0u,info.x,c.y));
     }
-    std::vector<uint> instances,source_cpu,args,triangles,draw_base_cpu,cut_count_cpu;
+    std::vector<uint> instances,source_cpu,args,triangles,draw_base_cpu,cut_count_cpu,cut_kind_cpu;
     std::vector<float> cut_error_cpu;
     std::vector<uint2> instance_meta;
     std::vector<float4> block_bounds;
@@ -16146,6 +16250,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         require(d.cluster_count && !source.instances.empty(),"Empty basic draw");
         cut_count_cpu.push_back(d.cut_count);
         cut_error_cpu.push_back(d.error);
+        cut_kind_cpu.push_back(d.kind);
         require(uint64_t(d.first_cluster)+d.cluster_count<=records.size(),"Invalid basic draw range");
         require((uint64_t(triangles.size())+d.triangles)*3u<=INVALID,"Basic draw vertex range exceeded");
         const uint first_vertex=narrow(triangles.size()*3u);
@@ -16213,7 +16318,11 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                   << vis.debug_counts.copy_from(debug_values.data())
                   << synchronize();
 
-    auto raster_shader = create_hardware_raster_shader(gpu, false, true);
+    const bool voxel_selection=!scene.basic_voxel_words.empty()&&!env_enabled("NANITE_BASIC_NO_VOXELS");
+    require(scene.basic_voxel_cluster_base.size()==scene.clusters.size(),"Missing voxel cluster metadata");
+    auto voxel_meta=upload(gpu,upload_stream,scene.basic_voxel_cluster_base);
+    auto voxel_bricks=upload(gpu,upload_stream,scene.basic_voxel_words);
+    auto raster_shader = create_hardware_raster_shader(gpu, false, true,voxel_selection);
     const auto cell_center_radius=scene.basic_cell_center_radius;
     const float chunk_size=scene.spatial_chunk_size;
     auto target = gpu.create_image<uint>(PixelStorage::INT2, make_uint2(width,height), 1u, false, true);
@@ -16276,6 +16385,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                         case 5u: launcher.add_buffer_by_index(i, vis.transforms.view(), Usage::READ); break;
                         case 8u: launcher.add_buffer_by_index(i, instance_ids.view(), Usage::READ); break;
                         case 9u: launcher.add_buffer_by_index(i, pages.table.view(), Usage::READ); break;
+                        case 10u: launcher.add_buffer_by_index(i, voxel_meta.view(), Usage::READ); break;
+                        case 11u: launcher.add_buffer_by_index(i, voxel_bricks.view(), Usage::READ); break;
                         default: throw std::runtime_error("Unexpected basic raster SRV");
                     }
                 } else if (binding.kind == NativeShaderResourceKind::RWStructuredBuffer && binding.register_index == 6u) {

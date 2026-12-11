@@ -617,7 +617,13 @@ namespace world_archive {
                 double frobenius=0.;
                 for(unsigned row=0;row<3;++row)for(unsigned k=0;k<3;++k)
                     frobenius+=double(p.transform[row*4+k])*p.transform[row*4+k];
-                s.basic_instance_scales.push_back(float(std::sqrt(frobenius)*1.00001));
+                const auto &m=p.transform;
+                const double det=double(m[0])*(double(m[5])*m[10]-double(m[6])*m[9])
+                    -double(m[1])*(double(m[4])*m[10]-double(m[6])*m[8])
+                    +double(m[2])*(double(m[4])*m[9]-double(m[5])*m[8]);
+                const double scale=std::sqrt(frobenius);
+                s.basic_instance_scales.push_back(std::abs(det)>1.e-10*scale*scale*scale?
+                    float(scale*1.00001):std::numeric_limits<float>::infinity());
                 auto [draw_it,inserted]=draw_by_page.try_emplace(mesh.page_base,narrow(s.basic_draws.size()));
                 if(inserted) {
                     const uint source=narrow(s.basic_draws.size());
@@ -636,7 +642,7 @@ namespace world_archive {
                         check(!selected.empty()&&selected.size()<=size_t(INVALID)/LANES-first,
                               "Unique prototype visibility ID range exceeded");
                         s.basic_draws.push_back({first,narrow(selected.size()),0u,{},cut.error,
-                            level==0u?narrow(mesh.cuts.size()):0u,source});
+                            level==0u?narrow(mesh.cuts.size()):0u,source,cut.kind});
                         auto &draw=s.basic_draws.back();
                         for(uint id:selected) {
                             check(id<mesh.clusters.size(),"Invalid cut cluster");
@@ -675,7 +681,11 @@ namespace world_archive {
             for(uint i=0u;i<s.basic_draws.size();++i) {
                 const auto &source=s.basic_draws[i];
                 if(source.source_draw!=i)continue;
-                const auto &cut=s.basic_draws[exact?i:i+source.cut_count-1u];
+                uint selected=exact?i:i+source.cut_count-1u;
+                // A voxel cut is never a mandatory fallback for near
+                // geometry. Pin the last complete triangle cut instead.
+                while(selected>i&&s.basic_draws[selected].kind!=0u)--selected;
+                const auto &cut=s.basic_draws[selected];
                 for(uint j=cut.first_cluster;j<cut.first_cluster+cut.cluster_count;++j)
                     s.pages[s.clusters[j].x].pinned=true;
             }

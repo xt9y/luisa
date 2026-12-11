@@ -8,6 +8,7 @@
     auto draw_base=upload(gpu,upload_stream,draw_base_cpu);
     auto cut_counts=upload(gpu,upload_stream,cut_count_cpu);
     auto cut_errors=upload(gpu,upload_stream,cut_error_cpu);
+    auto cut_kinds=upload(gpu,upload_stream,cut_kind_cpu);
     auto instance_scales=upload(gpu,upload_stream,scene.basic_instance_scales);
     const bool virtual_pages=scene.basic_virtual_pages;
     const uint page_count=narrow(scene.pages.size());
@@ -150,7 +151,8 @@
         if_((threshold>0.f)&(nearz>eye.w),[&]{
             Float factor=instance_scales->read(id)*float(height)*.5f/(nearz*up.w);
             for(auto level:dynamic_range(1u,cut_counts->read(source))) {
-                if_(cut_errors->read(source+level)*factor<=threshold,[&]{result=source+level;});
+                Bool allowed=(cut_kinds->read(source+level)==0u)|voxel_selection;
+                if_(allowed&(cut_errors->read(source+level)*factor<=threshold),[&]{result=source+level;});
             }
         });
         if(virtual_pages) {
@@ -160,9 +162,17 @@
             // Never retire a representation until the entire replacement
             // cut is resident. The final cut is pinned by the loader.
             if_(cut_ready->read(desired)==0u,[&]{
+                Bool found=false;
                 for(auto j:dynamic_range(desired+1u,source+cut_counts->read(source))) {
-                    if_(cut_ready->read(j)!=0u,[&]{result=j;break_();});
+                    if_(!found&(cut_kinds->read(j)==0u)&(cut_ready->read(j)!=0u),[&]{result=j;found=true;});
                 }
+                // Voxel cuts are never substitutes for unready near
+                // triangle cuts. The pinned triangle cut guarantees a hit.
+                if_(!found,[&]{
+                    for(auto j:dynamic_range(source,desired)) {
+                        if_((cut_kinds->read(j)==0u)&(cut_ready->read(j)!=0u),[&]{result=j;found=true;});
+                    }
+                });
             });
             cut_priority->atomic(result).fetch_max(rank);
         }
@@ -205,7 +215,7 @@
     for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
         coarse_bounds,draw_base,coarse_visible,deferred,mip_info,hzb,profile_counts,
-        cut_counts,cut_errors,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
+        cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
     const bool detail_selection=culling&&!env_enabled("NANITE_BASIC_NO_LOD");
