@@ -11692,6 +11692,7 @@ int nanite_meshopt_decodeVertexBuffer(void* destination, size_t vertex_count, si
 #include <memory>
 #include <numeric>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -12085,6 +12086,18 @@ static float4 transformed_instance_sphere(
 struct Chunk {
     std::vector<ChunkInstance> instances;
     std::vector<AssemblyInstance> assemblies;
+    // Archive chunks keep placement arrays on disk until accessed. Only
+    // their headers and precomputed culling bounds are resident on startup.
+    std::span<const ChunkInstance> mapped_instances;
+    std::span<const AssemblyInstance> mapped_assemblies;
+    std::vector<float4> archive_candidate_bounds;
+    float4 archive_aggregate_bounds{};
+    std::span<const ChunkInstance> instances_view() const noexcept {
+        return mapped_instances.empty() ? std::span<const ChunkInstance>{instances} : mapped_instances;
+    }
+    std::span<const AssemblyInstance> assemblies_view() const noexcept {
+        return mapped_assemblies.empty() ? std::span<const AssemblyInstance>{assemblies} : mapped_assemblies;
+    }
     AssemblyInstance aggregate_instance{};
     uint aggregate_assembly{INVALID};
     float aggregate_error{};
@@ -13242,9 +13255,9 @@ struct Residency {
             const double dy = std::max({double(chunk.lo.y)-y, y-double(chunk.hi.y), 0.0});
             const double dz = std::max({double(chunk.lo.z)-z, z-double(chunk.hi.z), 0.0});
             if (dx*dx+dy*dy+dz*dz > 4.*size*size) continue;
-            for (const auto &instance : chunk.instances)
+            for (const auto &instance : chunk.instances_view())
                 prefetch_part(instance.mesh,instance.transform);
-            for (const auto &instance : chunk.assemblies) {
+            for (const auto &instance : chunk.assemblies_view()) {
                 const auto &assembly=scene.assemblies[instance.assembly];
                 float3 center,extent;
                 transform_box(assembly.bounds_center,assembly.bounds_extent,instance.transform,center,extent);
@@ -14201,7 +14214,7 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
     if (indexed_benchmark_requested()) {
         for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
             const auto &chunk = scene.chunks[chunk_id];
-            for (const auto &instance : chunk.instances) {
+            for (const auto &instance : chunk.instances_view()) {
                 float transform[16];
                 unpack_transform(instance, transform);
                 data.instances.push_back(u4(
@@ -14233,7 +14246,7 @@ static void unpack_transform(const ChunkInstance &instance, float m[16])
 static bool has_shared_instances(const Scene &scene)
 {
     for (const auto &chunk : scene.chunks)
-        if (!chunk.instances.empty() || !chunk.assemblies.empty()) return true;
+        if (!chunk.instances_view().empty() || !chunk.assemblies_view().empty()) return true;
     return false;
 }
 
@@ -14856,7 +14869,7 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     const auto &chunk=scene.chunks[chunk_id];
     constexpr int n=16;
     constexpr size_t max_work=2000000u;
-    if(chunk.instances.size()+chunk.assemblies.size()>32768u)return false;
+    if(chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
     const double extent=std::max({double(chunk.hi.x)-chunk.lo.x,
         double(chunk.hi.y)-chunk.lo.y,double(chunk.hi.z)-chunk.lo.z});
     const double cell=extent/(n-2);
@@ -14912,9 +14925,9 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
         material_weights[asset.material]+=part_weight;
         return true;
     };
-    for(const auto &instance:chunk.instances)
+    for(const auto &instance:chunk.instances_view())
         if(!stamp(instance.mesh,instance.transform))return false;
-    for(const auto &instance:chunk.assemblies)
+    for(const auto &instance:chunk.assemblies_view())
         for(const auto &part:scene.assemblies[instance.assembly].parts) {
             std::array<float,12> transform;
             compose_transform(instance.transform,part.transform,transform);
@@ -14960,7 +14973,7 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
 static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBuild &result, VoxelPrototypeCache &cache) {
     constexpr size_t minimum_placements = 64u;
     const auto &chunk = scene.chunks[chunk_id];
-    const size_t placement_count = chunk.instances.size() + chunk.assemblies.size();
+    const size_t placement_count = chunk.instances_view().size() + chunk.assemblies_view().size();
     if (chunk.aggregate_assembly != INVALID ||
         placement_count < minimum_placements || !chunk.has_bounds) return;
 
@@ -14976,12 +14989,12 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
         input_triangles += triangles;
         return true;
     };
-    size_t part_count = chunk.instances.size();
+    size_t part_count = chunk.instances_view().size();
     if (part_count > max_input_parts) { dense_fallback(); return; }
-    for (const auto &instance : chunk.instances)
+    for (const auto &instance : chunk.instances_view())
         if (!account(instance.mesh)) { dense_fallback(); return; }
     float represented_assembly_error = 0.f;
-    for (const auto &instance : chunk.assemblies) {
+    for (const auto &instance : chunk.assemblies_view()) {
         const auto &assembly = scene.assemblies[instance.assembly];
         const auto &parts = assembly.proxy_parts.empty()
             ? assembly.parts : assembly.proxy_parts;
@@ -15003,14 +15016,14 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
     aggregate.bounds_center = (chunk.lo + chunk.hi) * .5f;
     aggregate.bounds_extent = (chunk.hi - chunk.lo) * .5f;
     aggregate.parts.reserve(part_count);
-    for (const auto &instance : chunk.instances) {
+    for (const auto &instance : chunk.instances_view()) {
         AssemblyPart part{};
         part.mesh = instance.mesh;
         part.transform = instance.transform;
         part.cone_valid = 1u;
         aggregate.parts.push_back(part);
     }
-    for (const auto &instance : chunk.assemblies) {
+    for (const auto &instance : chunk.assemblies_view()) {
         const auto &source = scene.assemblies[instance.assembly];
         const auto &parts = source.proxy_parts.empty() ? source.parts : source.proxy_parts;
         for (const auto &source_part : parts) {
@@ -15051,7 +15064,7 @@ static void publish_chunk_proxy(Scene &scene, uint chunk_id, ChunkProxyBuild &re
     if (!aggregate.parts.empty())
         if (FILE *stats = debug_chunk_proxy_stats_file()) {
             std::fprintf(stats, "%u,%zu,%zu,%zu,%llu,%llu,%.9g,%llu\n",
-                chunk_id, chunk.instances.size() + chunk.assemblies.size(),
+                chunk_id, chunk.instances_view().size() + chunk.assemblies_view().size(),
                 aggregate.parts.size(), aggregate.proxy_parts.size(),
                 static_cast<unsigned long long>(result.source_root_triangles),
                 static_cast<unsigned long long>(result.proxy_root_triangles),
@@ -15133,7 +15146,7 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     for (uint id = 0; id < scene.chunks.size(); ++id) {
         const auto &chunk = scene.chunks[id];
         if (chunk.aggregate_assembly == INVALID && chunk.has_bounds &&
-            chunk.instances.size() + chunk.assemblies.size() >= 64u)
+            chunk.instances_view().size() + chunk.assemblies_view().size() >= 64u)
             candidates.push_back(id);
     }
     workers = std::min(workers, std::max(1u, narrow(candidates.size())));
@@ -15491,20 +15504,20 @@ static void sort_chunk_assembly_instances_spatially(Scene &scene)
     std::vector<SortEntry> order;
     std::vector<AssemblyInstance> sorted;
     for (auto &chunk : scene.chunks) {
-        if (chunk.assemblies.size() < 2u) continue;
-        require(chunk.assemblies.size() < INVALID,
+        if (chunk.assemblies_view().size() < 2u) continue;
+        require(chunk.assemblies_view().size() < INVALID,
                 "Chunk assembly count exceeds GPU indexing");
         order.clear();
-        order.reserve(chunk.assemblies.size());
-        for (uint i = 0u; i < chunk.assemblies.size(); ++i)
+        order.reserve(chunk.assemblies_view().size());
+        for (uint i = 0u; i < chunk.assemblies_view().size(); ++i)
             order.push_back({assembly_instance_morton_key(
-                chunk.assemblies[i], scene.spatial_chunk_size), i});
+                chunk.assemblies_view()[i], scene.spatial_chunk_size), i});
         std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) {
             if (a.key != b.key) return a.key < b.key;
             return a.original_index < b.original_index;
         });
         sorted.clear();
-        sorted.reserve(chunk.assemblies.size());
+        sorted.reserve(chunk.assemblies_view().size());
         for (const auto &entry : order)
             sorted.push_back(std::move(chunk.assemblies[entry.original_index]));
         chunk.assemblies.swap(sorted);
@@ -15597,6 +15610,49 @@ static void validate_indirect_dispatch_contract(
     std::fprintf(stderr, "[nanite] indirect dispatch validation PASS (20 cases)\n");
 }
 
+static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
+                                        std::vector<float4> &blocks, float4 &aggregate)
+{
+    aggregate = f4(0.f, 0.f, 0.f, 0.f);
+    blocks.resize((chunk.assemblies_view().size() +
+        SHARED_CANDIDATE_BLOCK_SIZE - 1u) /
+        SHARED_CANDIDATE_BLOCK_SIZE);
+    if (chunk.aggregate_assembly != INVALID)
+        aggregate =
+            transformed_assembly_sphere(
+                scene, chunk.aggregate_instance);
+    for (size_t block = 0u; block < blocks.size(); ++block) {
+        const size_t first = block * SHARED_CANDIDATE_BLOCK_SIZE;
+        const size_t end = std::min(
+            first + SHARED_CANDIDATE_BLOCK_SIZE,
+            chunk.assemblies_view().size());
+        float3 lo = luisa::make_float3(
+            std::numeric_limits<float>::max());
+        float3 hi = luisa::make_float3(
+            -std::numeric_limits<float>::max());
+        for (size_t i = first; i < end; ++i) {
+            const float4 sphere = transformed_assembly_sphere(
+                scene, chunk.assemblies_view()[i]);
+            const float3 radius = luisa::make_float3(
+                sphere.w, sphere.w, sphere.w);
+            lo = luisa::make_float3(
+                std::min(lo.x, sphere.x - radius.x),
+                std::min(lo.y, sphere.y - radius.y),
+                std::min(lo.z, sphere.z - radius.z));
+            hi = luisa::make_float3(
+                std::max(hi.x, sphere.x + radius.x),
+                std::max(hi.y, sphere.y + radius.y),
+                std::max(hi.z, sphere.z + radius.z));
+        }
+        const float3 center = (lo + hi) * 0.5f;
+        const float3 extent = (hi - lo) * 0.5f;
+        blocks[block] = f4(center.x, center.y, center.z,
+            std::sqrt(extent.x * extent.x +
+                      extent.y * extent.y +
+                      extent.z * extent.z));
+    }
+}
+
 static auto setup(
     const Scene &scene,
     lcompute::Device &gpu,
@@ -15652,11 +15708,11 @@ static auto setup(
         shared_instance_count_value, config.visible_cluster_capacity);
     uint64_t total_assembly_candidate_count = 0u;
     for (const auto &chunk : scene.chunks) {
-        require(chunk.assemblies.size() <=
+        require(chunk.assemblies_view().size() <=
                     std::numeric_limits<uint64_t>::max() -
                         total_assembly_candidate_count,
                 "Scene assembly candidate count overflow");
-        total_assembly_candidate_count += chunk.assemblies.size();
+        total_assembly_candidate_count += chunk.assemblies_view().size();
     }
     require(scene.chunks.size() <=
                 std::numeric_limits<uint64_t>::max() -
@@ -15783,42 +15839,15 @@ static auto setup(
         for (uint chunk_id = 0u; chunk_id < scene.chunks.size(); ++chunk_id) {
             const auto &chunk = scene.chunks[chunk_id];
             auto &blocks = shared_chunk_candidate_block_bounds[chunk_id];
-            blocks.resize((chunk.assemblies.size() +
-                SHARED_CANDIDATE_BLOCK_SIZE - 1u) /
-                SHARED_CANDIDATE_BLOCK_SIZE);
-            if (chunk.aggregate_assembly != INVALID)
-                shared_chunk_aggregate_bounds[chunk_id] =
-                    transformed_assembly_sphere(
-                        scene, chunk.aggregate_instance);
-            for (size_t block = 0u; block < blocks.size(); ++block) {
-                const size_t first = block * SHARED_CANDIDATE_BLOCK_SIZE;
-                const size_t end = std::min(
-                    first + SHARED_CANDIDATE_BLOCK_SIZE,
-                    chunk.assemblies.size());
-                float3 lo = luisa::make_float3(
-                    std::numeric_limits<float>::max());
-                float3 hi = luisa::make_float3(
-                    -std::numeric_limits<float>::max());
-                for (size_t i = first; i < end; ++i) {
-                    const float4 sphere = transformed_assembly_sphere(
-                        scene, chunk.assemblies[i]);
-                    const float3 radius = luisa::make_float3(
-                        sphere.w, sphere.w, sphere.w);
-                    lo = luisa::make_float3(
-                        std::min(lo.x, sphere.x - radius.x),
-                        std::min(lo.y, sphere.y - radius.y),
-                        std::min(lo.z, sphere.z - radius.z));
-                    hi = luisa::make_float3(
-                        std::max(hi.x, sphere.x + radius.x),
-                        std::max(hi.y, sphere.y + radius.y),
-                        std::max(hi.z, sphere.z + radius.z));
-                }
-                const float3 center = (lo + hi) * 0.5f;
-                const float3 extent = (hi - lo) * 0.5f;
-                blocks[block] = f4(center.x, center.y, center.z,
-                    std::sqrt(extent.x * extent.x +
-                              extent.y * extent.y +
-                              extent.z * extent.z));
+            auto &aggregate = shared_chunk_aggregate_bounds[chunk_id];
+            if (scene.archive_backing) {
+                blocks = chunk.archive_candidate_bounds;
+                aggregate = chunk.archive_aggregate_bounds;
+                require(blocks.size() == (chunk.assemblies_view().size() +
+                    SHARED_CANDIDATE_BLOCK_SIZE - 1u) / SHARED_CANDIDATE_BLOCK_SIZE,
+                    "Invalid archive candidate block bounds");
+            } else {
+                build_candidate_block_bounds(scene, chunk, blocks, aggregate);
             }
         }
     }
@@ -17823,7 +17852,7 @@ static auto setup(
                         : chunk.group_state_bound,
                     "Visible group-state estimate overflow");
                 accumulate_capacity(estimated_assembly_candidates,
-                    visible_chunk.aggregate ? 1u : chunk.assemblies.size(),
+                    visible_chunk.aggregate ? 1u : chunk.assemblies_view().size(),
                     "Visible assembly-candidate estimate overflow");
                 accumulate_capacity(estimated_root_work,
                     visible_chunk.aggregate
@@ -17867,7 +17896,7 @@ static auto setup(
                         chunk.aggregate_group_state_bound <
                             chunk.group_state_bound;
                     const bool reduces_candidates =
-                        chunk.assemblies.size() > 1u;
+                        chunk.assemblies_view().size() > 1u;
                     const bool reduces_root_work =
                         chunk.aggregate_root_work_bound <
                             chunk.root_work_bound;
@@ -17892,7 +17921,7 @@ static auto setup(
                              left_chunk.aggregate_group_state_bound) +
                             (left_chunk.root_work_bound -
                              left_chunk.aggregate_root_work_bound) +
-                            left_chunk.assemblies.size() - 1u;
+                            left_chunk.assemblies_view().size() - 1u;
                         const uint64_t right_saving =
                             (right_chunk.output_part_bound -
                              right_chunk.aggregate_output_part_bound) +
@@ -17900,7 +17929,7 @@ static auto setup(
                              right_chunk.aggregate_group_state_bound) +
                             (right_chunk.root_work_bound -
                              right_chunk.aggregate_root_work_bound) +
-                            right_chunk.assemblies.size() - 1u;
+                            right_chunk.assemblies_view().size() - 1u;
                         return left_saving > right_saving;
                     });
                 for (size_t index : fallback_candidates) {
@@ -17917,7 +17946,7 @@ static auto setup(
                         chunk.root_work_bound -
                         chunk.aggregate_root_work_bound;
                     estimated_assembly_candidates -=
-                        chunk.assemblies.size() - 1u;
+                        chunk.assemblies_view().size() - 1u;
                     visible_chunk.aggregate = true;
                     chunk_proxy_state[visible_chunk.id] = 1u;
                     ++capacity_fallback_chunks;
@@ -17971,12 +18000,12 @@ static auto setup(
             for (const auto &visible_chunk : visible_chunks) {
                 const auto &chunk = scene.chunks[visible_chunk.id];
                 const size_t assembly_count = visible_chunk.aggregate
-                    ? 1u : chunk.assemblies.size();
-                require(chunk.assemblies.size() <=
+                    ? 1u : chunk.assemblies_view().size();
+                require(chunk.assemblies_view().size() <=
                             std::numeric_limits<uint64_t>::max() -
                                 visible_assembly_candidate_count,
                         "Visible assembly candidate count overflow");
-                visible_assembly_candidate_count += chunk.assemblies.size();
+                visible_assembly_candidate_count += chunk.assemblies_view().size();
                 require(assembly_count <=
                             std::numeric_limits<uint64_t>::max() -
                                 frame_assembly_candidate_count,
@@ -17999,7 +18028,7 @@ static auto setup(
             for (const auto &visible_chunk : visible_chunks) {
                 const auto &chunk = scene.chunks[visible_chunk.id];
                 const uint candidate_count = visible_chunk.aggregate
-                    ? 1u : narrow(chunk.assemblies.size());
+                    ? 1u : narrow(chunk.assemblies_view().size());
                 if (candidate_count) {
                     assembly_candidate_cache.touch(
                         (uint64_t(visible_chunk.id) << 1u) |
@@ -18017,7 +18046,7 @@ static auto setup(
                 for (size_t i = 0u; i < visible_chunks.size(); ++i) {
                     const auto &v = visible_chunks[i];
                     const auto &chunk = scene.chunks[v.id];
-                    const uint count = v.aggregate ? 1u : narrow(chunk.assemblies.size());
+                    const uint count = v.aggregate ? 1u : narrow(chunk.assemblies_view().size());
                     if (!count) continue;
                     const uint64_t key = (uint64_t(v.id) << 1u) | uint64_t(v.aggregate);
                     const auto [offset, upload] = assembly_candidate_cache.reserve(key, count);
@@ -18026,7 +18055,7 @@ static auto setup(
                     if (upload)
                         frame_candidate_uploads.push_back({
                             offset, count, v.aggregate ? &chunk.aggregate_instance
-                                                       : chunk.assemblies.data()});
+                                                       : chunk.assemblies_view().data()});
                 }
                 return true;
             };
@@ -18041,7 +18070,7 @@ static auto setup(
                 const auto &chunk = scene.chunks[chunk_id];
                 ++visible_chunk_count;
                 const uint candidate_count = visible_chunk.aggregate
-                    ? 1u : narrow(chunk.assemblies.size());
+                    ? 1u : narrow(chunk.assemblies_view().size());
                 if (candidate_count) {
                     const uint cache_offset = candidate_offsets[chunk_index];
                     require(cache_offset != INVALID &&
@@ -18063,7 +18092,7 @@ static auto setup(
                     }
                 }
                 if (!visible_chunk.aggregate) {
-                    for (const auto &instance : chunk.instances) {
+                    for (const auto &instance : chunk.instances_view()) {
                         if (!sphere_in_frustum_cpu(camera_frustum,
                                 transformed_instance_sphere(
                                     scene.assets[instance.mesh], instance)))
@@ -18443,7 +18472,7 @@ struct nanite_renderer {
             };
             if (shared) {
                 for (const auto &chunk : scene->chunks)
-                    for (const auto &instance : chunk.instances)
+                    for (const auto &instance : chunk.instances_view())
                         account_instance(instance.mesh);
             } else {
                 for (const auto &instance : scene->benchmark_instances)
@@ -18821,8 +18850,8 @@ int nanite_get_chunk_info(
             ? chunk.lo : luisa::make_float3(0.f);
         const float3 hi = chunk.has_bounds
             ? chunk.hi : luisa::make_float3(0.f);
-        size_t instance_count = chunk.instances.size();
-        for (const auto &instance : chunk.assemblies) {
+        size_t instance_count = chunk.instances_view().size();
+        for (const auto &instance : chunk.assemblies_view()) {
             const auto &assembly = scene->data->assemblies[instance.assembly];
             const auto part_count = std::max(
                 assembly.parts.size(), assembly.proxy_parts.size());
