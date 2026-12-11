@@ -69,6 +69,7 @@ class RegionalReader {
 public:
     explicit RegionalReader(const char *path);
     std::array<float, 3> suggest_start() const;
+    PlacementBounds world_bounds() const;
     void stream(const Region &region, const MeshReceiver &mesh_receiver,
                 const InstanceReceiver &instance_receiver,
                 const AssemblyReceiver &assembly_receiver,
@@ -1235,6 +1236,15 @@ namespace openusd
         for (float v : result)
             if (!std::isfinite(v)) throw std::runtime_error("USD bounds are not finite");
         return result;
+    }
+
+    PlacementBounds RegionalReader::world_bounds() const
+    {
+        UsdGeomBBoxCache cache(UsdTimeCode::Default(),
+            {UsdGeomTokens->default_, UsdGeomTokens->render,
+             UsdGeomTokens->proxy, UsdGeomTokens->guide}, true, true);
+        const auto range = cache.ComputeWorldBound(_impl->stage->GetPseudoRoot()).ComputeAlignedRange();
+        return detail::placement_bounds(range, detail::scene_conversion(_impl->stage));
     }
 
     void RegionalReader::stream(const Region &region,
