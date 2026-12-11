@@ -13336,6 +13336,16 @@ struct Residency {
                 for (uint child : chunk.world_children) self(self, child);
                 return;
             }
+            if (scene.archive_backing && !scene.world_roots.empty()) {
+                // In a cooked world the local cell's unique asset IDs are
+                // sufficient to prefetch roots. Do not iterate millions of
+                // individual foliage transforms on camera movement.
+                const double distance2 = dx*dx+dy*dy+dz*dz;
+                const uint rank = distance2 < .25*size*size ? 3u :
+                    distance2 < size*size ? 2u : 1u;
+                for (uint mesh : chunk.root_meshes_view()) request_mesh(mesh, rank);
+                return;
+            }
             for (const auto &instance : chunk.instances_view())
                 prefetch_part(instance.mesh,instance.transform);
             for (const auto &instance : chunk.assemblies_view()) {
@@ -13365,7 +13375,9 @@ struct Residency {
             for (size_t i = 0; i < asset.groups.size(); ++i) {
                 const uint page = asset.page_base + uint(i);
                 const auto &p = scene.pages[page];
-                if (pinned(page) || (!p.pinned && rank < 3u && p.depth == 0u)) continue;
+                if (pinned(page) ||
+                    (scene.archive_backing ? !p.pinned :
+                     (!p.pinned && rank < 3u && p.depth == 0u))) continue;
                 near_priority[page] = rank == 3u ? 0x40000000u :
                     rank == 2u ? 0x3f800000u : 0x3f000000u;
                 last_near_requests.push_back(page);
