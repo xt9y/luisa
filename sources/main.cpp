@@ -665,7 +665,7 @@ namespace renderer
         using GeometryShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
         GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
-        int max_bounces=16,spp_step=1,display_mode=2,error_component=2,error_kind=9;
+        int max_bounces=16,spp_step=1,display_mode=2,error_component=2,error_kind=9,reference_resolution=0;
         float gain=1.f,cached_lod=-1.f,cached_gain=-1.f;
         bool inspect_pixels=false;
         std::vector<luisa::float4> pixel_snapshot;
@@ -719,8 +719,9 @@ namespace renderer
         }
         void ensure(){
             const auto vis=nanite_get_buffers(init::NANITE->renderer);
-            uint32_t w=std::min(320u,uint32_t(vis.width));
-            uint32_t h=std::max(1u,uint32_t(std::lround(double(w)*vis.height/vis.width)));
+            const uint32_t widths[]={320u,640u,1280u,uint32_t(vis.width)};
+            uint32_t w=std::min(widths[std::clamp(reference_resolution,0,3)],uint32_t(vis.width));
+            uint32_t h=w==vis.width?uint32_t(vis.height):std::max(1u,uint32_t(std::lround(double(w)*vis.height/vis.width)));
             if(ready&&extent.x==w&&extent.y==h&&source_width==vis.width&&source_height==vis.height)return;
             release();extent=luisa::make_uint2(w,h);source_width=vis.width;source_height=vis.height;
             size_t count=size_t(w)*h;
@@ -848,7 +849,7 @@ namespace renderer
                     };
                     // Logarithmic display: at gain 1, 0.1%, 1%, 10% and
                     // 100% relative errors occupy distinct visible levels.
-                    auto contrast=[&](Float x){return clamp(log(1.f+1000.f*max(0.f,x)*gain)/log(1001.f),0.f,1.f);};
+                    auto contrast=[&](Float x){return clamp(log(1.f+1000.f*max(0.f,x)*gain)/6.90875478f,0.f,1.f);};
                     auto palette=[](Float t){
                         // Black -> blue -> cyan -> yellow -> white.
                         return lcompute::make_float3(clamp(t*4.f-2.f,0.f,1.f),
@@ -868,7 +869,7 @@ namespace renderer
                     if_(kind==6u,[&]{heat=tonemap(b);});
                     // Display-domain differences expose precisely the
                     // brightness/colour differences visible in the previews.
-                    if_(kind==7u,[&]{heat=palette(contrast(max(abs(tonemap(a)-tonemap(b)).x,max(abs(tonemap(a)-tonemap(b)).y,abs(tonemap(a)-tonemap(b)).z))));});
+                    if_(kind==7u,[&]{Float3 d=abs(tonemap(a)-tonemap(b));heat=palette(contrast(max(d.x,max(d.y,d.z))));});
                     if_(kind==8u,[&]{
                         Float magnitude=contrast(relative(a,b));
                         heat=lcompute::make_float3(magnitude,0.f,magnitude);
@@ -880,7 +881,7 @@ namespace renderer
                     if_(kind==9u,[&]{heat=palette(contrast(max(relative(ad,bd),max(relative(ai,bi),relative(ad+ai,bd+bi)))));});
                     if_(kind==10u,[&]{
                         heat=lcompute::make_float3(0.f);
-                        if_(any(ad!=bd)|any(ai!=bi),[&]{heat=lcompute::make_float3(1.f);});
+                        if_((ad.x!=bd.x)|(ad.y!=bd.y)|(ad.z!=bd.z)|(ai.x!=bi.x)|(ai.y!=bi.y)|(ai.z!=bi.z),[&]{heat=lcompute::make_float3(1.f);});
                     });
                     if_(kind==11u,[&]{
                         heat=palette(contrast(sqrt(mse)/max(1.e-12f,sqrt(se2))*.01f));
@@ -1019,13 +1020,13 @@ namespace renderer
             if(pixel_snapshot.size()!=size_t(extent.x)*extent.y*4u)return;
             std::ofstream out("gst-comparison.csv");
             if(!out){std::fprintf(stderr,"GST: could not open gst-comparison.csv\n");return;}
-            out<<"x,y,spp,bounces,matched,final_gather,channel,gst_direct,gst_indirect,pt_direct,pt_indirect,delta_direct,delta_indirect,delta_combined\n";
+            out<<"x,y,spp,bounces,matched,exact_direct,final_gather,channel,gst_direct,gst_indirect,pt_direct,pt_indirect,delta_direct,delta_indirect,delta_combined\n";
             out<<std::setprecision(std::numeric_limits<double>::max_digits10);
             for(uint32_t y=0;y<extent.y;++y)for(uint32_t x=0;x<extent.x;++x){
                 size_t i=(size_t(y)*extent.x+x)*4u;
                 for(uint32_t c=0;c<3u;++c){
                     double a=pixel_snapshot[i][c],b=pixel_snapshot[i+1u][c],d=pixel_snapshot[i+2u][c],e=pixel_snapshot[i+3u][c];
-                    out<<x<<','<<y<<','<<diff_spp<<','<<max_bounces<<','<<cached_matched<<','<<cached_final_gather<<','<<c<<','
+                    out<<x<<','<<y<<','<<diff_spp<<','<<max_bounces<<','<<cached_matched<<','<<cached_exact_direct<<','<<cached_final_gather<<','<<c<<','
                        <<a<<','<<b<<','<<d<<','<<e<<','<<a-d<<','<<b-e<<','<<(a+b)-(d+e)<<'\n';
                 }
             }
@@ -1073,6 +1074,7 @@ namespace renderer
                     ImGui::TextUnformatted(running?"Tracing | Enter to pause":"Paused | Enter to trace");
                     if(ImGui::SliderInt("Bounces",&max_bounces,1,32)){valid=false;gst_valid=report_valid=false;spp=diff_spp=0;}
                     ImGui::SliderInt("SPP / frame",&spp_step,1,4);
+                    if(ImGui::Combo("Reference resolution",&reference_resolution,"320 wide\0" "640 wide\0" "1280 wide\0" "Native raster resolution\0")){release();valid=false;}
                     if(ImGui::Combo("Reference component",&display_mode,"Combined\0Direct + emission\0Indirect\0Standard error (10x)\0")&&ready&&spp)
                         init::STREAM<<show_reference(preview,extent,spp,uint32_t(display_mode)).dispatch(extent);
                     if(ImGui::Button("Reset accumulation")){valid=false;gst_valid=report_valid=false;spp=diff_spp=0;}
@@ -1101,10 +1103,11 @@ namespace renderer
                     ImGui::Combo("Component",&error_component,"Combined\0Direct + emission\0Indirect\0");
                     ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RGB (log)\0Signed absolute luminance\0PT standard error\0Geometry depth mismatch\0GST component (HDR preview)\0Reference component (HDR preview)\0Display-space difference (log)\0Signed relative RGB (log)\0All components relative (log)\0Any unequal RGB (binary)\0Error / PT standard error\0");
                     ImGui::SliderFloat("Error gain",&gain,.01f,100.f,"%.3f",ImGuiSliderFlags_Logarithmic);
-                    if(error_kind==1||error_kind==7||error_kind==9)
-                        ImGui::TextWrapped("Log scale at gain 1: black 0; blue ~0.1%%; cyan/green ~1%%; yellow ~10%%; white 100%%.");
+                    if(error_kind==1||error_kind==9)
+                        ImGui::TextWrapped("Log relative scale, gain 1: black 0; dark blue 0.1%%; blue/cyan 1%%; yellow 10-50%%; white 100%%.");
+                    if(error_kind==7)ImGui::TextWrapped("Log absolute difference after identical tone mapping. Gain 1: white = full display-range difference.");
                     if(error_kind==8)ImGui::TextWrapped("Red: GST brighter; blue: darker; magenta: equal luminance but different RGB.");
-                    if(error_kind==9)ImGui::TextWrapped("Maximum error across direct, indirect and combined; independent of Component.");
+                    if(error_kind==9)ImGui::TextWrapped("Maximum error across direct, indirect and combined; independent of Component. Geometry has its own mode.");
                     if(error_kind==10)ImGui::TextWrapped("White = any unequal direct/indirect RGB, including reference sampling noise.");
                     if(error_kind==11)ImGui::TextWrapped("Relative to estimated PT standard error; grey when fewer than two samples.");
                     ImGui::Checkbox("Inspect exact pixel values (paused)",&inspect_pixels);
@@ -1138,7 +1141,7 @@ namespace renderer
                     if(available.x>1.f&&available.y>24.f){
                         if(diff_ready&&diff_spp>0u){
                             ImGui::Text("%u reference SPP | cached %s",diff_spp,
-                                cached_error_kind==4?"geometry mismatch":cached_component==1?"direct":cached_component==2?"indirect":"combined");
+                                cached_error_kind==4?"geometry mismatch":(cached_error_kind==9||cached_error_kind==10)?"all lighting components":cached_component==1?"direct":cached_component==2?"indirect":"combined");
                             show(error_texture);
                         }else ImGui::TextUnformatted("Capture a path-traced reference first.");
                     }
