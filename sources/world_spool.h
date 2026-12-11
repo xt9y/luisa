@@ -42,14 +42,16 @@ template<class T> class PlacementRuns {
     struct Record { uint chunk; uint morton_bin; T value; };
     struct Run { uint64_t offset; uint count; uint morton_bin; };
     static constexpr size_t batch_records = 16384u;
+    fs::path path;
     std::fstream file;
+    world_archive::Mapping mapping;
     std::vector<Record> pending;
     std::vector<std::vector<Run>> runs;
     std::vector<T> transfer;
     uint64_t written = 0;
 public:
     explicit PlacementRuns(const fs::path &path)
-        : file(path, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc) {
+        : path(path), file(path, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc) {
         world_archive::check(bool(file), "Cannot create placement spool");
         pending.reserve(batch_records);
         transfer.reserve(batch_records);
@@ -85,6 +87,9 @@ public:
         flush();
         file.flush();
         world_archive::check(bool(file), "Placement spool flush failed");
+        file.close();
+        world_archive::check(bool(file), "Placement spool close failed");
+        if (written) mapping = world_archive::map(path.string());
         for (auto &cell : runs)
             std::stable_sort(cell.begin(), cell.end(), [](const Run &a, const Run &b) {
                 return a.morton_bin < b.morton_bin;
@@ -98,11 +103,11 @@ public:
     template<class Consume> void visit(uint chunk, Consume consume) {
         if (chunk >= runs.size()) return;
         for (const auto &run : runs[chunk]) {
-            transfer.resize(run.count);
-            file.seekg(std::streamoff(run.offset));
-            file.read(reinterpret_cast<char *>(transfer.data()), std::streamsize(transfer.size() * sizeof(T)));
-            world_archive::check(bool(file), "Placement spool read failed");
-            consume(std::span<const T>{transfer});
+            world_archive::check(mapping.data && run.offset <= mapping.size &&
+                size_t(run.count) <= (mapping.size - size_t(run.offset)) / sizeof(T) &&
+                run.offset % alignof(T) == 0u, "Invalid placement spool range");
+            consume(std::span<const T>{
+                reinterpret_cast<const T *>(mapping.data + run.offset), run.count});
         }
     }
 };
