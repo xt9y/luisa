@@ -13904,6 +13904,7 @@ struct SharedGpuData {
     std::vector<uint4> mesh_info;
     std::vector<float4> mesh_colors;
     std::vector<uint2> mesh_root_group_ranges;
+    std::vector<uint2> mesh_root_cut_sizes;
     std::vector<uint> mesh_root_groups;
 #if NANITE_DEBUG_TIMING
     std::vector<uint4> instances;
@@ -13988,6 +13989,10 @@ static SharedGpuData build_shared_gpu_data(const Scene &scene)
                     "Cluster references an invalid shared group");
             ++cluster_counts[cluster.page];
         }
+        uint64_t root_clusters = 0u, root_groups = 0u;
+        for (const auto &roots : asset.root_group_levels)
+            for (uint root : roots) { root_clusters += cluster_counts.at(root); ++root_groups; }
+        data.mesh_root_cut_sizes.push_back(u2(narrow(root_clusters), narrow(root_groups)));
         uint cluster_offset = cluster_base;
         for (uint local = 0u; local < asset.groups.size(); ++local) {
             data.group_cluster_ranges.push_back(
@@ -15444,6 +15449,7 @@ static auto setup(
         gpu, stream, shared_cpu.mesh_root_group_ranges);
     auto shared_mesh_root_groups = upload_async(
         gpu, stream, shared_cpu.mesh_root_groups);
+    auto shared_mesh_root_cut_sizes = upload_async(gpu, stream, shared_cpu.mesh_root_cut_sizes);
     auto shared_instances = gpu.create_buffer<uint4>(
         std::max(1u, shared_instance_capacity_value));
     auto shared_groups = upload_async(gpu, stream, shared_cpu.groups);
@@ -15529,6 +15535,7 @@ static auto setup(
     auto shared_draw_group_queue = gpu.create_buffer<uint2>(
         shared_group_queue_entries);
     auto shared_draw_group_count = gpu.create_buffer<uint>(1u);
+    auto shared_cut_reserved = gpu.create_buffer<uint>(2u);
     auto shared_group_queue_counts = gpu.create_buffer<uint>(
         std::max(1u, shared_max_levels * 2u));
     auto shared_selection_indirect = gpu.create_indirect_dispatch_buffer(1u);
@@ -15840,6 +15847,21 @@ static auto setup(
         set_indirect_linear64(dispatch_args, count);
     });
 
+    // Reserve a conservative complete root cut before admitting any detail.
+    // Otherwise an overflowing final cluster queue can discard arbitrary
+    // surfaces after the parent has already been retired.
+    auto reserve_shared_root_cut = gpu.compile<1>([&]() {
+        set_block_size(64u, 1u, 1u);
+        UInt i = dispatch_id().x;
+        if_(i >= min(shared_instance_counts->read(4u), shared_instance_capacity_value), [&] { return_(); });
+        UInt mesh = shared_instances->read(i).x;
+        if_(mesh != INVALID, [&] {
+            UInt2 cut = shared_mesh_root_cut_sizes->read(mesh);
+            shared_cut_reserved->atomic(0u).fetch_add(cut.x);
+            shared_cut_reserved->atomic(1u).fetch_add(cut.y);
+        });
+    });
+
     auto build_shared_state_clear_args = gpu.compile<1>([&](
         IndirectDispatchBufferVar dispatch_args) {
         UInt words = min(
@@ -16029,6 +16051,8 @@ static auto setup(
             vis.debug_counts->write(24u, direct_instance_count);
             shared_root_count->write(0u, 0u);
             shared_draw_group_count->write(0u, 0u);
+            shared_cut_reserved->write(0u, 0u);
+            shared_cut_reserved->write(1u, 0u);
             pages.request_queue_count->write(0u, 0u);
             pages.request_queue_overflow->write(0u, 0u);
         });
@@ -16238,10 +16262,21 @@ static auto setup(
         // A group that will not submit a draw must not retire its parent.
         Bool group_active = want & resident & visible_group;
         UInt2 children = shared_group_children_ranges->read(group_id);
-        Bool should_refine = group_active & visible_group &
-                             (children.y > 0u);
-        UInt draw_group_slot = INVALID;
         UInt2 group_clusters = shared_group_cluster_ranges->read(group_id);
+        if_(group_active & (group.z != 0u), [&] {
+            UInt prior_clusters = shared_cut_reserved->atomic(0u).fetch_add(group_clusters.y);
+            UInt prior_groups = shared_cut_reserved->atomic(1u).fetch_add(1u);
+            // Count all admitted groups, including their ancestors. This is
+            // conservative but guarantees the final cut fits whenever the
+            // root cut itself fits. Do not retire a parent on rejection.
+            if_((prior_clusters > uint(vis.capacity)) |
+                (group_clusters.y > uint(vis.capacity) - min(prior_clusters, uint(vis.capacity))) |
+                (prior_groups >= shared_group_queue_entries), [&] {
+                group_active = false;
+            });
+        });
+        Bool should_refine = group_active & (children.y > 0u);
+        UInt draw_group_slot = INVALID;
         if_(group_active & visible_group & (group_clusters.y > 0u), [&] {
             draw_group_slot = shared_draw_group_count->atomic(0u).fetch_add(1u);
             if_(draw_group_slot >= shared_group_queue_entries, [&] {
@@ -16922,6 +16957,8 @@ static auto setup(
         expand_shared_assembly_instances,
         shared_mesh_root_group_ranges,
         shared_mesh_root_groups,
+        shared_mesh_root_cut_sizes,
+        reserve_shared_root_cut,
         shared_root_work,
         shared_root_count,
         shared_root_indirect,
@@ -16939,6 +16976,7 @@ static auto setup(
         shared_group_queue_counts,
         shared_draw_group_queue,
         shared_draw_group_count,
+        shared_cut_reserved,
         shared_selection_indirect,
         shared_cluster_indirect,
         selected,
@@ -17619,6 +17657,8 @@ static auto setup(
                 shared_cluster_indirect).dispatch(1u);
             commands << clear_shared_state(0u)
                 .dispatch(shared_cluster_indirect, 0u, 1u);
+            commands << build_shared_seed_args(shared_selection_indirect).dispatch(1u);
+            commands << reserve_shared_root_cut().dispatch(shared_selection_indirect, 0u, 1u);
             // The child queue has two parity buffers. Seeding roots from
             // all depths before traversal lets unrelated depths overwrite
             // the same parity buffer. Process roots at their own depth.
@@ -18320,8 +18360,11 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
             throw std::runtime_error(
                 "Root geometry requires " + std::to_string(root_pool_mib) +
                 " MiB; the maximum supported page pool is 4096 MiB");
+        // Pinned root geometry must not consume the entire pool; retain
+        // headroom for source detail even when roots exceed the base budget.
+        const size_t headroom = c.world_chunk_size > 0.f ? std::min<size_t>(32u, c.page_pool_mib / 2u) : 0u;
         c.page_pool_mib = std::max(c.page_pool_mib,
-                                   static_cast<uint32_t>(root_pool_mib));
+            static_cast<uint32_t>(std::min<size_t>(4096u, root_pool_mib + headroom)));
         auto r = std::make_unique<nanite_renderer>(scene->data,
             *static_cast<lcompute::Device *>(device),
             *static_cast<lcompute::Stream *>(stream), c, shared);
