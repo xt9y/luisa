@@ -268,6 +268,9 @@ namespace init
                         throw world_chunks::Cancelled{};
                 };
                 const auto begin = std::chrono::steady_clock::now();
+                if(!archive_path.empty())
+                    std::fprintf(stderr,"[chunks] request center=(%lld,%lld,%lld) radius=%u\n",
+                        (long long)window.cell.x,(long long)window.cell.y,(long long)window.cell.z,window.radius);
                 if (archive_path.empty()) {
                     progress->report("Registering USD plugins");
                     std::call_once(USD_PLUGINS, [] {
@@ -600,9 +603,16 @@ namespace renderer
             const auto cell=world_chunks::cell_at(CAMERA->pos.x,CAMERA->pos.y,CAMERA->pos.z,init::CHUNK_SIZE);
             ImGui::Text("Player chunk: %lld, %lld, %lld",(long long)cell.x,(long long)cell.y,(long long)cell.z);
             ImGui::Text("Chunk: %.0f x %.0f x %.0f m",init::CHUNK_SIZE,init::CHUNK_SIZE,init::CHUNK_SIZE);
-            int radius=int(init::CHUNK_RADIUS);
-            if(ImGui::SliderInt("Render distance (chunks)",&radius,1,16))
-                init::CHUNK_RADIUS=uint32_t(radius);
+            // A live slider drag must not create one import per frame.
+            static int draft_radius=int(init::CHUNK_RADIUS);
+            const bool loading=init::REGION_JOB.valid();
+            if(!ImGui::IsAnyItemActive())draft_radius=int(init::CHUNK_RADIUS);
+            ImGui::BeginDisabled(loading);
+            ImGui::SliderInt("Render distance (chunks)",&draft_radius,1,16);
+            if(ImGui::IsItemDeactivatedAfterEdit())
+                init::CHUNK_RADIUS=uint32_t(draft_radius);
+            ImGui::EndDisabled();
+            if(loading)ImGui::TextUnformatted("Loading chunks: movement stays inside the current cell.");
             ImGui::Text("Sphere radius: %.1f m",init::CHUNK_RADIUS*init::CHUNK_SIZE);
             ImGui::Text("State: %s",init::REGION_STATUS.c_str());
             if(init::BASIC_REGION_READY&&init::ACTIVE_SOURCE) {
@@ -1087,9 +1097,10 @@ static void service_basic_region()
         NANITE->info={};
         BASIC_REGION_READY=false;
     }
-    // Finish the first bounded import; later obsolete requests can be cancelled.
-    if(ACTIVE_SOURCE && REGION_JOB.valid() && REQUEST_WINDOW!=target && REGION_CANCEL)
-        REGION_CANCEL->store(true,std::memory_order_relaxed);
+    // Never cancel a regional import because the camera moved. Its output
+    // is a durable per-cell cache pack, so finishing is useful even if a
+    // later window supersedes it. Cancellation is reserved for shutdown.
+    // The main loop keeps the requested cell stable until publication.
     if(REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
         try {
@@ -1350,6 +1361,9 @@ int main(int argc, char **argv)
                 observer.progress=[progress](const char *phase,uint64_t done,uint64_t total,
                                              uint64_t detail,uint64_t detail_total) {
                     progress->report(phase,done,total,detail,detail_total);
+                };
+                observer.placement=[progress](double x,double z,unsigned event) {
+                    progress->placement(x,z,event);
                 };
                 regional_chunks::cook(argv[2],argv[3],size,center,uint32_t(radius),checkpoint,observer);
             } else init::cook_world_archive(argv[2], argv[3], size, checkpoint, progress);
@@ -1618,7 +1632,18 @@ int main(int argc, char **argv)
 #if NANITE_DEBUG_TIMING
             if (!benchmark_frames)
 #endif
-                renderer::CAMERA->update();
+            {
+                auto &camera=*renderer::CAMERA;
+                const auto before=camera.pos;
+                camera.update();
+                // Permit rotation and local movement, but don't outrun a
+                // full-detail chunk import. A stable request is necessary
+                // to publish a complete sphere instead of a partial scene.
+                if(init::ARCHIVE_MODE&&init::REGION_JOB.valid()) {
+                    const auto cell=world_chunks::cell_at(camera.pos.x,camera.pos.y,camera.pos.z,init::CHUNK_SIZE);
+                    if(cell!=init::REQUEST_WINDOW.cell)camera.pos=before;
+                }
+            }
 #if NANITE_DEBUG_TIMING
             if (benchmark_frames && !benchmark_camera_path.empty()) {
                 const auto upper = std::upper_bound(

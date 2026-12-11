@@ -61,7 +61,13 @@ namespace loading {
             live.detail_done = detail_done;
             live.detail_total = detail_total;
             const auto now = Clock::now();
-            if (changed || now - last_log >= std::chrono::seconds(5)) {
+            // USD point instancers alternate between three phases hundreds
+            // of times in a single frame of progress. Logging each switch
+            // floods the terminal without providing new information.
+            const bool finished = total != 0u && done == total;
+            if ((changed && now - last_log >= std::chrono::seconds(1)) ||
+                now - last_log >= std::chrono::seconds(5) ||
+                (changed && finished)) {
                 std::fprintf(stderr, "[load] %s: %llu/%llu; placements %llu; %.1f s; memory %.1f MiB\n",
                     phase, (unsigned long long)done, (unsigned long long)total,
                     (unsigned long long)live.compiled,
