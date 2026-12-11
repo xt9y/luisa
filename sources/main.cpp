@@ -70,8 +70,7 @@ namespace init
     luisa::compute::ImGuiWindow::Config CONFIG;
     luisa::compute::ImGuiWindow *WINDOW;
 
-    
-    const char* MODEL_PATH = "JungleRuins/USD/JungleRuins_Karma.usda";
+    const char* MODEL_PATH = "Sponza/main_sponza/NewSponza_Main_USD_Yup_003.usda";
     //const char* MODEL_PATH = "../sponza.usdc";
     DrawShader MAIN;
     // Debug pipelines and textures are created only after Begin() returns true.
