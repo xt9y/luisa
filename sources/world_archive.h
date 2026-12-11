@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 7u; // HLOD root residency and independent payload ranges
+    inline constexpr uint32_t version = 8u; // mapped region culling metadata and capacity costs
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -255,10 +255,11 @@ namespace world_archive {
     template<class A> void chunk(A &a, Chunk &v) {
         a.placements(v.instances, v.mapped_instances);
         a.placements(v.assemblies, v.mapped_assemblies);
-        a.vec(v.archive_candidate_bounds);
+        a.placements(v.archive_candidate_bounds, v.mapped_candidate_bounds);
+        a.placements(v.archive_candidate_costs, v.mapped_candidate_costs);
         a.scalar(v.archive_aggregate_bounds);
         a.vec(v.world_children);
-        a.vec(v.archive_root_meshes);
+        a.placements(v.archive_root_meshes, v.mapped_root_meshes);
         a.values(v.aggregate_instance, v.aggregate_assembly, v.aggregate_error,
                  v.aggregate_proxy_bytes, v.output_part_bound, v.group_state_bound,
                  v.root_work_bound, v.aggregate_output_part_bound,
@@ -289,7 +290,7 @@ namespace world_archive {
         a.seq(s.pages, [](auto &ar, auto &v) { ar.page(v); });
     }
 
-    inline void write(const std::string &path, nanite_scene &source) {
+    inline void write(const std::string &path, nanite_scene &source, const std::function<void()> &checkpoint = {}) {
         check(source.prepared && source.sealed && !source.failed &&
               !source.data->archive_backing, "Archive requires a freshly compiled world");
         check(std::endian::native == std::endian::little, "Archive requires little endian");
@@ -303,8 +304,12 @@ namespace world_archive {
             const auto offset_field = w.payload_offset();
             w.payload_scalar(uint64_t(0));
             for (auto &chunk : source.data->chunks) {
+                if (checkpoint) checkpoint();
                 build_candidate_block_bounds(*source.data, chunk,
                     chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
+                chunk.archive_candidate_costs.resize(chunk.archive_candidate_bounds.size());
+                for (size_t block = 0; block < chunk.archive_candidate_costs.size(); ++block)
+                    chunk.archive_candidate_costs[block] = candidate_block_cost(*source.data, chunk, block);
                 // Deduplicate asset references, not authored instances. The
                 // list is used only for coarse-to-fine residency transitions.
                 if (chunk.world_children.empty() && !source.data->world_roots.empty()) {
@@ -427,7 +432,7 @@ namespace world_archive {
             for (auto v : incoming) check(v == 1u, "Unreachable HLOD region");
         }
         for (const auto &chunk : s.chunks)
-            for (uint mesh : chunk.archive_root_meshes)
+            for (uint mesh : chunk.root_meshes_view())
                 check(mesh < s.assets.size(), "Invalid region root asset ID");
         size_t pinned_bytes = 0u;
         for (const auto &page : s.pages) if (page.world_pinned) {
