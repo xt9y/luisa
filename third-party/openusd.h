@@ -810,6 +810,10 @@ namespace openusd
                 throw std::runtime_error(
                     "USD assembly streaming requires mesh receivers");
             const bool streaming = mesh_receiver != nullptr;
+            // Radius zero is an unbounded world import, not a zero-sized
+            // regional query. Retain the reader/index and cancellation path.
+            const bool bounded_region = region && region->radius > 0.0;
+            const bool needs_placement_bounds = bounded_region || exclude;
             scene::Data data;
             data.materials.emplace_back(); // Stable fallback material at index zero.
             std::unordered_map<std::string, uint32_t> materialCache;
@@ -860,7 +864,7 @@ namespace openusd
                                              prim.GetPath().GetString());
                 const auto world = xforms.GetLocalToWorldTransform(prim) * conversion;
                 PlacementBounds placement{};
-                if (region) {
+                if (needs_placement_bounds) {
                     placement = placement_bounds(
                         bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(), world);
                     if (!selected(region, exclude, placement)) continue;
@@ -909,7 +913,7 @@ namespace openusd
                     UsdPrim root = stage->GetPrimAtPath(path);
                     if (!root)
                         throw std::runtime_error("USD PointInstancer prototype is missing: " + path.GetString());
-                    if (region) {
+                    if (needs_placement_bounds) {
                         prototypeBounds[roots.size()] =
                             bounds.ComputeUntransformedBound(root).ComputeAlignedRange();
                         // Local bound includes the prototype root transform;
@@ -1004,7 +1008,7 @@ namespace openusd
                 const double worldNorm = std::sqrt(worldNorm2);
                 // Only use the static-position bound when time-sampled motion
                 // cannot displace the point away from its sampled position.
-                const bool broadPhase = region && velocities.empty() &&
+                const bool broadPhase = needs_placement_bounds && velocities.empty() &&
                     accelerations.empty() && positions.size() == protoIndices.size() &&
                     (scales.empty() || scales.size() == positions.size()) &&
                     !std::getenv("NANITE_REGION_EXACT_SCAN");
@@ -1022,11 +1026,13 @@ namespace openusd
                     const auto p = point_bound(i);
                     if (!std::isfinite(p.reach) || !std::isfinite(p.x) || !std::isfinite(p.z))
                         return true;
-                    const double dx = std::abs(p.x - region->center[0]);
-                    const double dz = std::abs(p.z - region->center[2]);
-                    const double limit = region->radius + p.reach;
-                    if (region->square ? (dx > limit || dz > limit)
-                        : (dx * dx + dz * dz > limit * limit)) return false;
+                    if (bounded_region) {
+                        const double dx = std::abs(p.x - region->center[0]);
+                        const double dz = std::abs(p.z - region->center[2]);
+                        const double limit = region->radius + p.reach;
+                        if (region->square ? (dx > limit || dz > limit)
+                            : (dx * dx + dz * dz > limit * limit)) return false;
+                    }
                     // If the entire conservative sphere lies in the old
                     // square, this placement is already in the retained set.
                     if (exclude && exclude->square &&
@@ -1036,7 +1042,7 @@ namespace openusd
                     return true;
                 };
                 const world_chunks::PointIndex *point_index = nullptr;
-                if (broadPhase && stage_index && exclude) {
+                if (bounded_region && broadPhase && stage_index && exclude) {
                     auto found = index.points.find(instancer_key);
                     if (found != index.points.end()) point_index = found->second.get();
                     else if (protoIndices.size() <= StageIndex::point_budget - index.indexed_points) {
@@ -1057,7 +1063,7 @@ namespace openusd
                         result[j] = source[indices[j]];
                     return result;
                 };
-                const size_t transformBatchSize = region ? 16384u : 131072u;
+                const size_t transformBatchSize = bounded_region ? 16384u : 131072u;
                 auto compute_transform_batch = [&](const std::vector<size_t> &indices,
                                                     const auto &sourceOrientations) {
                     VtIntArray batchIndices = gather(protoIndices, indices);
@@ -1104,7 +1110,7 @@ namespace openusd
                         const GfMatrix4d world =
                             instanceTransforms[local] * instancerWorld * conversion;
                         PlacementBounds placement{};
-                        if (region) {
+                        if (needs_placement_bounds) {
                             placement = placement_bounds(prototypeBounds[prototypeIndex], world);
                             if (!selected(region, exclude, placement)) continue;
                         }
