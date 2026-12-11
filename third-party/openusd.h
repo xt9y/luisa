@@ -41,16 +41,21 @@ void stream_scene_hierarchical(
     const AssemblyInstanceReceiver &assembly_instance_receiver);
 // Horizontal world-space region; bounds are tested conservatively so
 // objects intersecting the boundary are retained in their entirety.
+struct PlacementBounds;
 struct Region {
     std::array<double, 3> center{};
     double radius{};
     bool square{};
+    bool vertical{};
+    std::function<bool(const PlacementBounds &)> cell_filter;
 };
 // Conservative horizontal world bounds of one complete placement. Invalid
 // bounds are deliberately retained, rather than silently dropping geometry.
 struct PlacementBounds {
     double min_x{}, min_z{}, max_x{}, max_z{};
     bool valid{};
+    double min_y{}, max_y{};
+    bool vertical{};
 };
 inline bool intersects(const Region &region, const PlacementBounds &b)
 {
@@ -59,8 +64,11 @@ inline bool intersects(const Region &region, const PlacementBounds &b)
         double(region.center[0]) - b.max_x, 0.0});
     const double dz = std::max({b.min_z - region.center[2],
         double(region.center[2]) - b.max_z, 0.0});
-    return region.square ? dx <= region.radius && dz <= region.radius
-        : dx * dx + dz * dz <= double(region.radius) * region.radius;
+    const double dy=region.vertical && b.vertical ?
+        std::max({b.min_y-region.center[1],region.center[1]-b.max_y,0.}) : 0.;
+    const bool hit=region.square ? dx<=region.radius && dy<=region.radius && dz<=region.radius
+        : dx*dx+dy*dy+dz*dz<=region.radius*region.radius;
+    return hit && (!region.cell_filter || region.cell_filter(b));
 }
 using BoundsReceiver = std::function<void(const PlacementBounds &)>;
 struct ImportObserver {
@@ -767,18 +775,21 @@ namespace openusd
             const auto lo = local.GetMin(), hi = local.GetMax();
             const auto center = world.Transform((lo + hi) * .5);
             const auto extent = (hi - lo) * .5;
-            double ex = 0.0, ez = 0.0;
+            double ex = 0.0, ey = 0.0, ez = 0.0;
             for (unsigned i = 0u; i < 3u; ++i) {
                 ex += std::abs(world[i][0]) * extent[i];
+                ey += std::abs(world[i][1]) * extent[i];
                 ez += std::abs(world[i][2]) * extent[i];
             }
             if (!std::isfinite(center[0]) || !std::isfinite(center[2]) ||
+                !std::isfinite(center[1]) || !std::isfinite(ey) ||
                 !std::isfinite(ex) || !std::isfinite(ez)) return {};
             // Round outward to cover floating-point cancellation at boundaries.
             const double pad = 1.e-7 * std::max({1.0, std::abs(center[0]),
-                std::abs(center[2]), ex, ez});
+                std::abs(center[2]), std::abs(center[1]), ex, ey, ez});
             return {center[0] - ex - pad, center[2] - ez - pad,
-                    center[0] + ex + pad, center[2] + ez + pad, true};
+                    center[0] + ex + pad, center[2] + ez + pad, true,
+                    center[1]-ey-pad, center[1]+ey+pad, true};
         }
 
         static bool selected(const Region *region, const Region *exclude,
@@ -1168,9 +1179,12 @@ namespace openusd
                     if (bounded_region) {
                         const double dx = std::abs(p.x - region->center[0]);
                         const double dz = std::abs(p.z - region->center[2]);
+                        const double dy = region->vertical ? std::abs(
+                            instancerToWorld.Transform(GfVec3d(std::as_const(positions)[i]))[1] -
+                            region->center[1]) : 0.;
                         const double limit = region->radius + p.reach;
-                        if (region->square ? (dx > limit || dz > limit)
-                            : (dx * dx + dz * dz > limit * limit)) return false;
+                        if (region->square ? (dx > limit || dy > limit || dz > limit)
+                            : (dx * dx + dy * dy + dz * dz > limit * limit)) return false;
                     }
                     // If the entire conservative sphere lies in the old
                     // square, this placement is already in the retained set.

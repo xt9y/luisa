@@ -63,7 +63,34 @@ class Cooker {
     double size;
     std::function<void()> drain, checkpoint;
     std::map<Key,Batch> batches;
+    const std::set<Cell> *wanted{};
+    std::vector<Asset> raw_assets;
+    std::vector<uint> compiled;
     size_t pending_vertices{};
+    bool accepts(const Cell &c) const { return !wanted || wanted->count(c)!=0; }
+    const Asset &source_asset(uint id) const {
+        return wanted ? raw_assets.at(id) : target->data->assets.at(id);
+    }
+    uint compile_raw(uint id) {
+        if(!wanted)return id;
+        if(compiled.at(id)!=INVALID)return compiled[id];
+        const auto &a=raw_assets.at(id);
+        nanite_mesh m{};
+        m.vertex_count=a.root_positions.size()/3u;
+        m.positions=a.root_positions.data();
+        m.index_count=a.root_indices.size();m.indices=a.root_indices.data();
+        m.normals=a.root_has_normals?a.root_normals.data():nullptr;
+        m.uvs=a.root_has_uvs?a.root_uvs.data():nullptr;
+        m.material_id=a.material;m.double_sided=a.double_sided;
+        m.base_color[0]=a.color.x;m.base_color[1]=a.color.y;m.base_color[2]=a.color.z;m.base_color[3]=a.color.w;
+        const uint result=nanite_add_mesh(target,&m);
+        require(result!=INVALID,nanite_error());
+        auto &b=target->data->assets[result];
+        std::vector<float>().swap(b.root_positions);std::vector<float>().swap(b.root_normals);
+        std::vector<float>().swap(b.root_uvs);std::vector<uint>().swap(b.root_indices);
+        if(drain)drain();
+        return compiled[id]=result;
+    }
     uint cell_id(const Cell &cell) {
         auto &s=*target->data;
         auto found=s.spatial_chunks.find(cell);
@@ -126,11 +153,42 @@ class Cooker {
     }
 public:
     Cooker(nanite_scene *s,float cell_size,std::function<void()> flush_pages,
-           std::function<void()> check_progress)
+           std::function<void()> check_progress,const std::set<Cell> *cells=nullptr)
         :target(s),size(cell_size),drain(std::move(flush_pages)),
-         checkpoint(std::move(check_progress)) {
+         checkpoint(std::move(check_progress)),wanted(cells) {
         require(std::isfinite(size)&&size>0.,"Invalid basic chunk size");
         target->data->spatial_chunk_size=cell_size;
+    }
+    // Keep source triangles unclustered until a contained instance needs
+    // them. Large terrain is clipped before any cluster construction.
+    uint receive(scene::Mesh &&m,const scene::Material &material,uint material_id) {
+        require(wanted!=nullptr,"Raw sources require a regional cooker");
+        Asset a;
+        a.material=material_id;a.double_sided=m.double_sided;
+        a.color=f4(material.base_color[0],material.base_color[1],material.base_color[2],material.base_color[3]);
+        a.root_positions=std::move(m.positions);a.root_indices=std::move(m.indices);
+        a.root_normals=std::move(m.normals);a.root_uvs=std::move(m.uvs);
+        a.root_has_normals=!a.root_normals.empty();a.root_has_uvs=!a.root_uvs.empty();
+        require(!a.root_positions.empty()&&a.root_positions.size()%3u==0u,"Invalid raw mesh");
+        if(a.root_indices.empty()) {
+            a.root_indices.resize(a.root_positions.size()/3u);
+            std::iota(a.root_indices.begin(),a.root_indices.end(),0u);
+        }
+        require(a.root_indices.size()%3u==0u&&
+            *std::max_element(a.root_indices.begin(),a.root_indices.end())<a.root_positions.size()/3u,
+            "Invalid raw triangles");
+        require(!a.root_has_normals||a.root_normals.size()==a.root_positions.size(),"Invalid raw normals");
+        require(!a.root_has_uvs||a.root_uvs.size()/2u==a.root_positions.size()/3u,"Invalid raw UVs");
+        for(size_t i=0;i<a.root_positions.size();i+=3u) {
+            const auto p=luisa::make_float3(a.root_positions[i],a.root_positions[i+1],a.root_positions[i+2]);
+            a.bounds_min=luisa::make_float3(std::min(a.bounds_min.x,p.x),std::min(a.bounds_min.y,p.y),std::min(a.bounds_min.z,p.z));
+            a.bounds_max=luisa::make_float3(std::max(a.bounds_max.x,p.x),std::max(a.bounds_max.y,p.y),std::max(a.bounds_max.z,p.z));
+        }
+        a.bounds_center=(a.bounds_min+a.bounds_max)*.5f;
+        a.bounds_extent=(a.bounds_max-a.bounds_min)*.5f;
+        const uint id=narrow(raw_assets.size());
+        raw_assets.push_back(std::move(a));compiled.push_back(INVALID);
+        return id;
     }
     void flush() {
         for(auto &[key,b]:batches)emit(key,b);
@@ -141,15 +199,24 @@ public:
         auto &s=*target->data;
         float matrix[16];row_transform_to_column_major(transform,matrix);
         float3 lo,hi;
-        transformed_bounds(s.assets.at(mesh_id),matrix,lo,hi);
+        transformed_bounds(source_asset(mesh_id),matrix,lo,hi);
         const Cell first=cell_at(lo.x,lo.y,lo.z,size),last=cell_at(hi.x,hi.y,hi.z,size);
         if(first==last) {
-            insert_chunk_instance(s,cell_id(first),mesh_id,matrix);
+            if(accepts(first)) {
+                const uint id=compile_raw(mesh_id);
+                insert_chunk_instance(s,cell_id(first),id,matrix);
+            }
             return;
         }
         // Copy metadata only. Reacquire the source asset before each triangle
         // because flushing a batch may grow the asset vector.
-        const auto &source=s.assets.at(mesh_id);
+        if(wanted) {
+            bool hit=false;
+            for(const auto &c:*wanted) if(c[0]>=first[0]&&c[0]<=last[0]&&
+                c[1]>=first[1]&&c[1]<=last[1]&&c[2]>=first[2]&&c[2]<=last[2]) {hit=true;break;}
+            if(!hit)return;
+        }
+        const auto &source=source_asset(mesh_id);
         const size_t count=source.root_indices.size();
         require(count>0u&&count%3u==0u,"Missing original source triangles for cell split");
         const uint material=source.material;
@@ -163,7 +230,7 @@ public:
             if(checkpoint&&(t%3072u)==0u)checkpoint();
             std::array<Vertex,3> tri{};
             {
-                const auto &a=s.assets.at(mesh_id);
+                const auto &a=source_asset(mesh_id);
                 for(unsigned j=0;j<3;++j) {
                     const uint id=a.root_indices[t+j];
                     const float *p=a.root_positions.data()+size_t(id)*3u;
@@ -187,6 +254,32 @@ public:
             for(unsigned k=0;k<3;++k) {
                 a[k]=coordinate(std::min({tri[0][k],tri[1][k],tri[2][k]}),size);
                 b[k]=coordinate(std::max({tri[0][k],tri[1][k],tri[2][k]}),size);
+            }
+            if(wanted) {
+                const Key single{a,material,flags};
+                if(a==b) {
+                    if(accepts(a))append(single,color,tri[0],tri[1],tri[2]);
+                    continue;
+                }
+                // Visit only requested cells whose X coordinate overlaps.
+                // Most terrain triangles take the single-cell path above.
+                auto begin=wanted->lower_bound(Cell{a[0],std::numeric_limits<int64_t>::min(),
+                    std::numeric_limits<int64_t>::min()});
+                for(auto it=begin;it!=wanted->end()&&(*it)[0]<=b[0];++it) {
+                    const auto &cell=*it;
+                    bool hit=true;
+                    for(unsigned k=0;k<3;++k)hit=hit&&cell[k]>=a[k]&&cell[k]<=b[k];
+                    if(!hit)continue;
+                    std::vector<Vertex> poly(tri.begin(),tri.end());
+                    for(unsigned k=0;k<3&&poly.size()>=3u;++k) {
+                        clip(poly,k,cell[k]*size,true);
+                        clip(poly,k,(cell[k]+1)*size,false);
+                    }
+                    const Key key{cell,material,flags};
+                    for(size_t i=1;i+1<poly.size();++i)
+                        append(key,color,poly[0],poly[i],poly[i+1]);
+                }
+                continue;
             }
             // Clip one axis at a time; large diagonal triangles do not
             // allocate empty cells and planar faces have one owning layer.

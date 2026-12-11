@@ -39,7 +39,8 @@ inline std::wstring quote(const std::wstring &arg) {
 #endif
 inline void run(const std::string &executable, const std::string &source,
                 const std::string &archive, float size,
-                const std::function<void()> &checkpoint) {
+                const std::function<void()> &checkpoint,
+                const std::vector<std::string> &region_args = {}) {
     const auto source_path = std::filesystem::absolute(source).string();
     const auto archive_path = std::filesystem::absolute(archive).string();
     const auto chunk_size = std::to_string(size);
@@ -48,10 +49,11 @@ inline void run(const std::string &executable, const std::string &source,
     const auto count = GetModuleFileNameW(nullptr, module.data(), DWORD(module.size()));
     if (!count || count >= module.size()) throw std::runtime_error("Cannot locate cooker executable");
     const std::wstring exe(module.data(), count);
-    auto command = quote(exe) + L" --cook-world " +
+    auto command = quote(exe) + (region_args.empty() ? L" --cook-world " : L" --cook-region ") +
         quote(std::filesystem::path(source_path).wstring()) + L" " +
         quote(std::filesystem::path(archive_path).wstring()) + L" " +
         quote(std::filesystem::path(chunk_size).wstring());
+    for(const auto &arg:region_args) command+=L" "+quote(std::filesystem::path(arg).wstring());
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
@@ -80,7 +82,8 @@ inline void run(const std::string &executable, const std::string &source,
 #else
     std::string exe = executable;
     if (std::filesystem::is_regular_file(exe)) exe = std::filesystem::absolute(exe).string();
-    std::vector<std::string> args{exe, "--cook-world", source_path, archive_path, chunk_size};
+    std::vector<std::string> args{exe, region_args.empty()?"--cook-world":"--cook-region", source_path, archive_path, chunk_size};
+    args.insert(args.end(),region_args.begin(),region_args.end());
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);

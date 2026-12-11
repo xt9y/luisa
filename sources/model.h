@@ -420,7 +420,7 @@ namespace model
               NaniteScene snapshot, size_t placements, size_t cells)
             : _nanite(std::move(snapshot)), _archive_source(std::move(archive)),
               _loaded_cells(cells), _added(placements) {
-            if (!_archive_source || !_nanite || !_nanite->prepared || !_nanite->data->basic_flat)
+            if (!_nanite || !_nanite->prepared || !_nanite->data->basic_flat)
                 throw std::runtime_error("Invalid full-detail chunk snapshot");
         }
         std::shared_ptr<const world_archive::BasicArchive> archive_source() const { return _archive_source; }

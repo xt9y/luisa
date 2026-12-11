@@ -8,6 +8,7 @@
 #include <imgui.h>
 #include "sources/loading_progress.h"
 #include "sources/cook_process.h"
+#include "sources/regional_chunks.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -236,18 +237,6 @@ namespace init
                 std::chrono::steady_clock::now() - begin).count());
     }
 
-    static void auto_cook_world_archive(const std::string &source, const std::string &path,
-                                       float size, const std::function<void()> &checkpoint,
-                                       const std::shared_ptr<loading::Progress> &progress) {
-        // USD composition and its allocator caches die with the child.
-        // Do not discard the cook because it takes longer than 15 seconds,
-        // and never silently re-enter the high-memory snapshot loader.
-        progress->report("Cooking world in separate process (see console)");
-        cook_process::run(USD_EXECUTABLE, source, path, size, checkpoint);
-        if (!world_archive::current(path, source, archive_cell_size(size)))
-            throw std::runtime_error("World cooker did not publish a compatible archive");
-    }
-
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {},
                                bool full_world = false)
     {
@@ -256,7 +245,7 @@ namespace init
         REQUEST_SPAWN = spawn;
         const bool infer_spawn = !full_world && !EXPLICIT_SPAWN && !ACTIVE_SOURCE &&
             !REGION_READER && CHUNK_MODE;
-        REGION_STATUS = ARCHIVE_MODE ? "Mapping persistent world archive" :
+        REGION_STATUS = ARCHIVE_MODE ? "Loading local chunk cache" :
             (full_world ? "Importing complete world (CPU + GPU setup)" : "Loading entering chunks");
         const std::string path = MODEL_PATH;
         const std::string archive_path = ARCHIVE_MODE ? ARCHIVE_PATH : std::string{};
@@ -268,7 +257,7 @@ namespace init
         REGION_CANCEL = std::make_shared<std::atomic_bool>(false);
         auto old_progress = LOAD_PROGRESS ? LOAD_PROGRESS->snapshot() : loading::Snapshot{};
         LOAD_PROGRESS = std::make_shared<loading::Progress>(size, &old_progress);
-        LOAD_PROGRESS->report(ARCHIVE_MODE ? "Starting mapped world" :
+        LOAD_PROGRESS->report(ARCHIVE_MODE ? "Checking local chunk cache" :
             (full_world ? "Starting full-world import" : "Starting regional import"));
         REGION_JOB = std::async(std::launch::async,
             [window, spawn, path, archive_path, infer_spawn, chunk_mode, size, full_world, config, async_gpu,
@@ -302,25 +291,23 @@ namespace init
                 };
                 std::shared_ptr<model::Scene> scene;
                 if (!archive_path.empty()) {
-                    auto archive=previous?previous->archive_source():nullptr;
-                    if (!archive) {
-                        if (!world_archive::current(archive_path,path,archive_cell_size(size))) {
-                            if (!std::filesystem::is_regular_file(path))
-                                throw std::runtime_error("Basic archive missing or incompatible and source USD is unavailable");
-                            progress->report("Partitioning original triangles into 3D chunks (one-time cook)");
-                            auto_cook_world_archive(path,archive_path,size,checkpoint,progress);
-                        }
-                        checkpoint();
-                        progress->report("Mapping basic 3D cell directory");
-                        archive=world_archive::open_basic(archive_path);
+                    const regional_chunks::Cell center{window.cell.x,window.cell.y,window.cell.z};
+                    const auto dir=regional_chunks::directory(archive_path,size);
+                    const auto wanted=regional_chunks::sphere(center,window.radius);
+                    const auto missing=regional_chunks::missing(dir,wanted,path,size);
+                    if(!missing.empty()) {
+                        if(!std::filesystem::is_regular_file(path))
+                            throw std::runtime_error("Missing chunk cache entries and source USD is unavailable");
+                        const auto phase="Cooking "+std::to_string(missing.size())+" local chunks (cache misses only)";
+                        progress->report(phase.c_str());
+                        cook_process::run(USD_EXECUTABLE,path,archive_path,size,checkpoint,
+                            {std::to_string(center[0]),std::to_string(center[1]),
+                             std::to_string(center[2]),std::to_string(window.radius)});
                     }
-                    if (archive->chunk_size!=size)
-                        throw std::runtime_error("Archive chunk size differs from configured chunk size");
                     checkpoint();
-                    progress->report("Loading full-detail chunk sphere");
-                    auto snapshot=world_archive::extract_basic(archive,
-                        {window.cell.x,window.cell.y,window.cell.z},window.radius,config,checkpoint);
-                    scene=std::make_shared<model::Scene>(std::move(archive),
+                    progress->report("Loading full-detail chunk sphere from cache");
+                    auto snapshot=regional_chunks::load(path,archive_path,size,center,window.radius,config,checkpoint);
+                    scene=std::make_shared<model::Scene>(nullptr,
                         std::move(snapshot.scene),snapshot.placements,snapshot.cells);
                 } else if (chunk_mode) {
                     if (!reader) {
@@ -1096,12 +1083,11 @@ static void service_basic_region()
         PREVIEW_READY=false;
         nanite_destroy(NANITE->renderer);
         NANITE->renderer=nullptr;
-        if(ACTIVE_SOURCE)ACTIVE_SOURCE->reset(); // directory mapping remains available
+        if(ACTIVE_SOURCE)ACTIVE_SOURCE->reset(); // release snapshot geometry
         NANITE->info={};
         BASIC_REGION_READY=false;
     }
-    // Do not repeatedly cancel a one-time archive cook just because the
-    // player moved during startup. After mapping, cancel obsolete windows.
+    // Finish the first bounded import; later obsolete requests can be cancelled.
     if(ACTIVE_SOURCE && REGION_JOB.valid() && REQUEST_WINDOW!=target && REGION_CANCEL)
         REGION_CANCEL->store(true,std::memory_order_relaxed);
     if(REGION_JOB.valid() &&
@@ -1318,8 +1304,10 @@ int main(int argc, char **argv)
             scene && scene[0] != '\0')
             init::MODEL_PATH = scene;
         init::USD_EXECUTABLE = argv[0];
-        if (argc > 1 && std::strcmp(argv[1], "--cook-world") == 0) {
-            if (argc != 5) throw std::runtime_error("--cook-world requires source, destination and chunk size");
+        const bool regional_cook=argc>1&&std::strcmp(argv[1],"--cook-region")==0;
+        if (regional_cook || (argc > 1 && std::strcmp(argv[1], "--cook-world") == 0)) {
+            if (argc != (regional_cook?9:5))
+                throw std::runtime_error("Invalid cooker arguments");
             char *end = nullptr;
             const float size = std::strtof(argv[4], &end);
             if (end == argv[4] || *end != '\0' || !std::isfinite(size) || size < 1.f || size > 1024.f)
@@ -1344,7 +1332,27 @@ int main(int argc, char **argv)
                     throw std::runtime_error("World cooker exceeded process memory limit");
             };
             auto progress = std::make_shared<loading::Progress>(size);
-            init::cook_world_archive(argv[2], argv[3], size, checkpoint, progress);
+            if(regional_cook) {
+                regional_chunks::Cell center{};
+                for(unsigned k=0;k<3;++k) {
+                    char *tail=nullptr;
+                    const auto n=std::strtoll(argv[5+k],&tail,10);
+                    if(tail==argv[5+k]||*tail||n< -1073741824ll||n>1073741824ll)
+                        throw std::runtime_error("Invalid regional cell coordinate");
+                    center[k]=n;
+                }
+                char *tail=nullptr;
+                const auto radius=std::strtoul(argv[8],&tail,10);
+                if(tail==argv[8]||*tail||radius<1u||radius>16u)
+                    throw std::runtime_error("Invalid regional chunk radius");
+                model::register_usd_plugins(argv[0]);
+                openusd::ImportObserver observer;
+                observer.progress=[progress](const char *phase,uint64_t done,uint64_t total,
+                                             uint64_t detail,uint64_t detail_total) {
+                    progress->report(phase,done,total,detail,detail_total);
+                };
+                regional_chunks::cook(argv[2],argv[3],size,center,uint32_t(radius),checkpoint,observer);
+            } else init::cook_world_archive(argv[2], argv[3], size, checkpoint, progress);
             return 0;
         }
         // A cooked world is independent of the source USD at runtime.
@@ -1372,8 +1380,7 @@ int main(int argc, char **argv)
                 init::ARCHIVE_PATH, chunk_size, {});
             return 0;
         }
-        // Normal c build run automatically cooks a missing or outdated archive
-        // on the startup worker. A valid archive never triggers source import.
+        // Interactive startup cooks only missing cells; full-world cooking is explicit.
         init::ARCHIVE_MODE = !init::ARCHIVE_PATH.empty();
 
         uint32_t benchmark_frame_limit = 0u;

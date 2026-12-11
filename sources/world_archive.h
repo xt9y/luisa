@@ -422,28 +422,38 @@ namespace world_archive {
         std::shared_ptr<nanite_scene> scene;
         size_t placements{},cells{};
     };
-    inline BasicSnapshot extract_basic(std::shared_ptr<const BasicArchive> archive,
-            std::array<int64_t,3> center,uint32_t radius,const nanite_config &config,
-            const std::function<void()> &checkpoint={}) {
+    using BasicCell=std::array<int64_t,3>;
+    struct BasicSelection {
+        std::shared_ptr<const BasicArchive> archive;
+        std::set<BasicCell> cells; // authoritative cache entries for this batch
+    };
+    inline BasicSnapshot extract_basic(const std::vector<BasicSelection> &selections,
+            std::array<int64_t,3> center,uint32_t radius,float chunk_size,
+            const nanite_config &config,const std::function<void()> &checkpoint={}) {
         auto result=std::shared_ptr<nanite_scene>(nanite_scene_create(),nanite_scene_destroy);
         check(bool(result),"Cannot allocate basic snapshot");
         auto &s=*result->data;
         s.basic_flat=true;
         // Hold mapping ownership, but do not enable archive streaming mode:
         // every referenced page belongs to this snapshot and is pinned.
-        s.cook_backing=archive->mapping.owner;
-        s.spatial_chunk_size=archive->chunk_size;
+        auto owners=std::make_shared<std::vector<std::shared_ptr<const BasicArchive>>>();
+        s.cook_backing=owners;
+        s.spatial_chunk_size=chunk_size;
         struct Mesh {
             uint page_base{};
             std::span<const Cluster> clusters;
             uint material{};
             std::array<float,4> color{};
         };
-        std::map<uint,Mesh> meshes;
         uint64_t page_bytes=0u;
         const uint64_t byte_budget=uint64_t(config.page_pool_mib)*1024u*1024u;
         const size_t cluster_budget=config.visible_cluster_capacity;
         size_t placements=0u,cell_count=0u;
+        for(const auto &selection:selections) {
+        const auto &archive=selection.archive;
+        check(archive && archive->chunk_size==chunk_size,"Invalid chunk cache size");
+        owners->push_back(archive);
+        std::map<uint,Mesh> meshes;
         auto get_mesh=[&](uint id)->const Mesh& {
             auto found=meshes.find(id);
             if(found!=meshes.end())return found->second;
@@ -471,6 +481,7 @@ namespace world_archive {
             [](const BasicCellRecord &a,const auto &b){return a.cell<b;});
         for(;it!=archive->cells.end()&&it->cell[0]<=center[0]+r;++it) {
             const auto &cell=it->cell;
+            if(!selection.cells.count(cell))continue;
             const int64_t dx=cell[0]-center[0],dy=cell[1]-center[1],dz=cell[2]-center[2];
             if(std::abs(dy)>r||std::abs(dz)>r||dx*dx+dy*dy+dz*dz>r*r)continue;
             if(checkpoint)checkpoint();
@@ -498,6 +509,7 @@ namespace world_archive {
             const auto max=min+luisa::make_float3(size);
             s.lo=luisa::make_float3(std::min(s.lo.x,min.x),std::min(s.lo.y,min.y),std::min(s.lo.z,min.z));
             s.hi=luisa::make_float3(std::max(s.hi.x,max.x),std::max(s.hi.y,max.y),std::max(s.hi.z,max.z));
+        }
         }
         s.stored_triangles=s.source_triangles;
         result->prepared=result->sealed=true;
