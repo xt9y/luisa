@@ -194,6 +194,12 @@ namespace init
         return world_chunks::next_bounded_window(ACTIVE_WINDOW, player, CHUNK_RADIUS + 1u);
     }
 
+    // Storage cells are independent of the player's render-radius units.
+    // Avoid one archive header/unique aggregate per 8 m cube.
+    static float archive_cell_size(float player_chunk_size) {
+        return std::max(64.f, player_chunk_size);
+    }
+
     static void cook_world_archive(const std::string &source, const std::string &destination,
                                    float size, const std::function<void()> &checkpoint = {},
                                    const std::shared_ptr<loading::Progress> &progress = {}) {
@@ -205,7 +211,7 @@ namespace init
         });
         if (checkpoint) checkpoint();
         auto reader = std::make_shared<openusd::RegionalReader>(source.c_str());
-        model::Scene scene(reader, openusd::Region{}, nullptr, checkpoint, size);
+        model::Scene scene(reader, openusd::Region{}, nullptr, checkpoint, archive_cell_size(size));
         scene.set_archive_cook();
         openusd::ImportObserver observer;
         observer.progress = [progress](const char *phase, uint64_t done, uint64_t total,
@@ -283,7 +289,7 @@ namespace init
                 };
                 std::shared_ptr<model::Scene> scene;
                 if (!archive_path.empty()) {
-                    if (!world_archive::current(archive_path, path, size)) {
+                    if (!world_archive::current(archive_path, path, archive_cell_size(size))) {
                         if (!std::filesystem::is_regular_file(path))
                             throw std::runtime_error("Archive missing or incompatible and source USD is unavailable");
                         progress->report("Preparing world archive (first run or changed source)");
@@ -293,7 +299,7 @@ namespace init
                     progress->report("Mapping compiled Nanite world");
                     auto archived = world_archive::read(archive_path);
                     const auto &data = *archived->data;
-                    if (std::abs(data.spatial_chunk_size - size) > 1.e-5f)
+                    if (std::abs(data.spatial_chunk_size - archive_cell_size(size)) > 1.e-5f)
                         throw std::runtime_error("Archive chunk size differs from NANITE_CHUNK_SIZE; rebuild archive");
                     // Pick the nearest occupied cell without opening USD.
                     if (!EXPLICIT_SPAWN && !data.spatial_chunks.empty()) {
@@ -310,12 +316,12 @@ namespace init
                             const double distance = dx*dx + dz*dz + dy*dy;
                             if (distance < best) {
                                 best = distance;
-                                window.cell = {cell[0], cell[2]};
-                                // Clamp starting X/Z to the chosen cell, not a
-                                // potentially huge overlapping mesh's center.
-                                const auto center = world_chunks::center(window.cell, size);
-                                spawn[0] = float(center[0]);
-                                spawn[2] = float(center[1]);
+                                // Archive storage cells and player cells use
+                                // different scales. Select within the actual
+                                // occupied bounds, then convert to player units.
+                                spawn[0] = std::clamp(origin[0], chunk.lo.x, chunk.hi.x);
+                                spawn[2] = std::clamp(origin[2], chunk.lo.z, chunk.hi.z);
+                                window.cell = world_chunks::cell_at(spawn[0], spawn[2], size);
                                 spawn[1] = chunk.lo.y + 1.7f;
                             }
                         }
