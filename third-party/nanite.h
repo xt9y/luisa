@@ -13211,6 +13211,16 @@ struct Residency {
         offsets[page] = INVALID;
     }
 
+    bool can_admit(uint page, uint rank) const noexcept {
+        const uint count = scene.pages[page].count;
+        if (count > capacity) return false;
+        // A stable full pool with no lower-priority victim cannot admit
+        // this page. Do not repeatedly decompress it just to discard it.
+        for (const auto &run : free)
+            if (run.count >= count) return true;
+        return !evictable_pages.empty() && evictable_pages.begin()->priority < rank;
+    }
+
     void refresh_priority(uint page)
     {
         uint next = std::max(view_priority[page], near_priority[page]);
@@ -13224,7 +13234,7 @@ struct Residency {
         }
         priority[page] = next;
         if (next != 0u && offsets[page] == INVALID && request_state[page] == 0u &&
-            scene.pages[page].count <= capacity) {
+            can_admit(page, next)) {
             request_state[page] = 1u;
             pending_page_requests.push_back(page);
         }
@@ -13370,7 +13380,8 @@ struct Residency {
         decode_requests.reserve(pending_page_requests.size());
         deferred_requests.reserve(pending_page_requests.size());
         for (uint page : pending_page_requests) {
-            if (offsets[page] != INVALID || priority[page] == 0u) {
+            if (offsets[page] != INVALID || priority[page] == 0u ||
+                !can_admit(page, priority[page])) {
                 // Never change a resident priority without updating EvictionKey.
                 request_state[page] = 0u;
                 continue;
