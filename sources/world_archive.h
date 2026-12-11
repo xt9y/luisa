@@ -95,9 +95,12 @@ namespace world_archive {
 
     struct Writer {
         std::ofstream out, payload;
-        explicit Writer(const std::filesystem::path &metadata, const std::filesystem::path &path)
+        std::function<void()> checkpoint;
+        explicit Writer(const std::filesystem::path &metadata, const std::filesystem::path &path,
+                        std::function<void()> check_progress = {})
             : out(metadata, std::ios::binary | std::ios::trunc),
-              payload(path, std::ios::binary | std::ios::trunc) {
+              payload(path, std::ios::binary | std::ios::trunc),
+              checkpoint(std::move(check_progress)) {
             check(bool(out) && bool(payload), "Cannot create Nanite world archive");
         }
         uint64_t payload_offset() {
@@ -130,7 +133,10 @@ namespace world_archive {
         }
         template<class T, class F> void seq(std::vector<T> &v, F f) {
             scalar(uint64_t(v.size()));
-            for (auto &item : v) f(*this, item);
+            for (auto &item : v) {
+                if (checkpoint) checkpoint();
+                f(*this, item);
+            }
         }
         template<class T> void placements(std::vector<T> &owned, std::span<const T> &mapped) {
             static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 64u);
@@ -266,13 +272,49 @@ namespace world_archive {
                  v.aggregate_group_state_bound, v.aggregate_root_work_bound,
                  v.lo, v.hi, v.has_bounds);
     }
+    inline void prepare_region_metadata(Scene &s, Chunk &chunk) {
+        build_candidate_block_bounds(s, chunk,
+            chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
+        chunk.archive_candidate_costs.resize(chunk.archive_candidate_bounds.size());
+        for (size_t block = 0; block < chunk.archive_candidate_costs.size(); ++block)
+            chunk.archive_candidate_costs[block] = candidate_block_cost(s, chunk, block);
+        // Deduplicate asset references, not authored instances. The
+        // list is used only for coarse-to-fine residency transitions.
+        if (chunk.world_children.empty() && !s.world_roots.empty()) {
+            std::set<uint> meshes;
+            for (const auto &instance : chunk.instances_view())
+                meshes.insert(instance.mesh);
+            std::set<uint> assemblies;
+            for (const auto &instance : chunk.assemblies_view())
+                assemblies.insert(instance.assembly);
+            for (uint id : assemblies) {
+                const auto &a = s.assemblies[id];
+                for (const auto &part : a.parts) meshes.insert(part.mesh);
+                for (const auto &part : a.proxy_parts) meshes.insert(part.mesh);
+            }
+            chunk.archive_root_meshes.assign(meshes.begin(), meshes.end());
+        }
+
+    }
     template<class A> void scene(A &a, Scene &s) {
         a.values(s.spatial_proxy_bytes, s.shared_assembly_part_count,
                  s.shared_instance_count, s.spatial_chunk_size,
                  s.lo, s.hi, s.source_triangles, s.stored_triangles);
         a.seq(s.assets, [](auto &ar, auto &v) { asset(ar, v); });
         a.seq(s.assemblies, [](auto &ar, auto &v) { assembly(ar, v); });
-        a.seq(s.chunks, [](auto &ar, auto &v) { chunk(ar, v); });
+        a.seq(s.chunks, [&](auto &ar, auto &v) {
+            if constexpr (std::is_same_v<A, Writer>) {
+                // Bake one region at a time, then immediately release its
+                // temporary block metadata rather than keeping all in RAM.
+                prepare_region_metadata(s, v);
+            }
+            chunk(ar, v);
+            if constexpr (std::is_same_v<A, Writer>) {
+                std::vector<float4>().swap(v.archive_candidate_bounds);
+                std::vector<CandidateCost>().swap(v.archive_candidate_costs);
+                std::vector<uint>().swap(v.archive_root_meshes);
+            }
+        });
         a.vec(s.shared_mesh_usage);
         a.cells(s.spatial_chunks);
         a.vec(s.world_roots);
@@ -298,35 +340,11 @@ namespace world_archive {
         auto temporary = target; temporary += ".tmp";
         auto metadata = target; metadata += ".index.tmp";
         try {
-            Writer w(metadata, temporary);
+            Writer w(metadata, temporary, checkpoint);
             w.payload_scalar(magic); w.payload_scalar(version); w.payload_scalar(abi);
             w.payload_scalar(source.data->spatial_chunk_size);
             const auto offset_field = w.payload_offset();
             w.payload_scalar(uint64_t(0));
-            for (auto &chunk : source.data->chunks) {
-                if (checkpoint) checkpoint();
-                build_candidate_block_bounds(*source.data, chunk,
-                    chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
-                chunk.archive_candidate_costs.resize(chunk.archive_candidate_bounds.size());
-                for (size_t block = 0; block < chunk.archive_candidate_costs.size(); ++block)
-                    chunk.archive_candidate_costs[block] = candidate_block_cost(*source.data, chunk, block);
-                // Deduplicate asset references, not authored instances. The
-                // list is used only for coarse-to-fine residency transitions.
-                if (chunk.world_children.empty() && !source.data->world_roots.empty()) {
-                    std::set<uint> meshes;
-                    for (const auto &instance : chunk.instances_view())
-                        meshes.insert(instance.mesh);
-                    std::set<uint> assemblies;
-                    for (const auto &instance : chunk.assemblies_view())
-                        assemblies.insert(instance.assembly);
-                    for (uint id : assemblies) {
-                        const auto &a = source.data->assemblies[id];
-                        for (const auto &part : a.parts) meshes.insert(part.mesh);
-                        for (const auto &part : a.proxy_parts) meshes.insert(part.mesh);
-                    }
-                    chunk.archive_root_meshes.assign(meshes.begin(), meshes.end());
-                }
-            }
             scene(w, *source.data);
             w.out.flush(); check(bool(w.out), "Archive flush failed");
             w.out.close(); check(bool(w.out), "Archive close failed");
@@ -335,6 +353,7 @@ namespace world_archive {
             check(bool(index), "Cannot reopen archive index");
             std::vector<char> transfer(1024u * 1024u);
             while (index) {
+                if (checkpoint) checkpoint();
                 index.read(transfer.data(), std::streamsize(transfer.size()));
                 w.payload_bytes(transfer.data(), size_t(index.gcount()));
             }
