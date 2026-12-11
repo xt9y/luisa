@@ -40,7 +40,8 @@ static void draw_volume_debug()
                 draw->AddLine(point(x,render_center[b]-range),point(x,render_center[b]+range),IM_COL32(75,90,105,65));
                 draw->AddLine(point(render_center[a]-range,y),point(render_center[a]+range,y),IM_COL32(75,90,105,65));
             }
-            size_t occupied=0,eligible=0;
+            size_t occupied=0,eligible=0,visible=0;
+            const auto *samples=init::NANITE->renderer?&init::NANITE->renderer->vis.basic_visible_cells:nullptr;
             if(init::ACTIVE_SOURCE) {
                 const auto &cells=init::ACTIVE_SOURCE->get()->data->basic_occupied_cells;
                 for(const auto &c:cells) {
@@ -48,12 +49,14 @@ static void draw_volume_debug()
                     ++occupied;
                     const bool inside=init::render_cell_intersects(c);
                     eligible+=inside;
+                    const bool sampled=inside&&samples&&std::binary_search(samples->begin(),samples->end(),c);
+                    visible+=sampled;
                     if(!mode&&!inside)continue;
                     if(std::abs(double(c[a])-render_center[a])>range+1.||
                         std::abs(double(c[b])-render_center[b])>range+1.)continue;
                     const auto lo=point(double(c[a]),double(c[b]+1));
                     const auto hi=point(double(c[a]+1),double(c[b]));
-                    const ImU32 color=mode?(inside?IM_COL32(60,144,230,210):IM_COL32(80,115,157,150)):IM_COL32(40,197,158,210);
+                    const ImU32 color=mode?(inside?IM_COL32(60,144,230,210):IM_COL32(80,115,157,150)):(sampled?IM_COL32(40,224,158,240):IM_COL32(45,115,91,155));
                     draw->AddRectFilled(lo,hi,color);
                 }
             }
@@ -85,7 +88,7 @@ static void draw_volume_debug()
             ImGui::Dummy(ImVec2(side,side));
             ImGui::Text("Slice %lld | %zu resident occupied cells",(long long)layer,occupied);
             if(mode)ImGui::TextWrapped("Blue: resident | muted: halo | amber: requested nominal volume | green: render boundary");
-            else ImGui::TextWrapped("%zu render-eligible cells in slice. Green: exact volume; gold: camera. Occlusion can hide eligible cells.",eligible);
+            else ImGui::TextWrapped("%zu eligible / %zu sampled visible cells. Bright green: sampled visible; muted green: eligible; gold: camera. Thin surfaces may be missed by sampling.",eligible,visible);
         }
         ImGui::End();
     }
