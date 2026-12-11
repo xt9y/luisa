@@ -144,6 +144,7 @@ typedef struct nanite_camera {
        Zero radii select the snapshot's legacy default. */
     float render_center[3];
     float render_axes[3];
+    uint32_t debug_render_cells;
 } nanite_camera;
 
 typedef struct nanite_scene_info {
@@ -13783,6 +13784,9 @@ struct Visibility {
     lcompute::Buffer<float4> transforms;
     lcompute::Buffer<float4> colors;
     uint capacity;
+    uint64_t basic_submitted_triangles{},basic_visible_instances{};
+    bool basic_stats_valid=false;
+    std::vector<std::array<int64_t,3>> basic_visible_cells;
 
     Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream,
                uint pixels, uint shared_capacity = 0u,
@@ -16453,10 +16457,61 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     });
     #include "nanite-basic-visibility.inl"
     const bool profile=env_enabled("NANITE_BASIC_PROFILE");
+    // Sparse screen samples are strictly diagnostic. The render path never
+    // waits for them and no dense world-space occupancy buffer is needed.
+    constexpr uint sample_side=128u;
+    auto sample_depth=gpu.create_buffer<uint>(sample_side*sample_side);
+    auto gather_depth=gpu.compile<1>([&] {
+        UInt i=dispatch_id().x;
+        UInt x=min(((i%sample_side)*2u+1u)*width/(2u*sample_side),width-1u);
+        UInt y=min(((i/sample_side)*2u+1u)*height/(2u*sample_side),height-1u);
+        sample_depth->write(i,target->read(make_uint2(x,y)).y);
+    });
+    struct DiagnosticReadback {
+        lcompute::Event event;
+        uint64_t fence{};
+        bool pending=false,has_depth=false;
+        nanite_camera camera{};
+        std::vector<uint> counts,batches,depth;
+        DiagnosticReadback(lcompute::Device &gpu,uint draws,uint batches_count,uint samples):
+            event(gpu.create_event()),counts(draws),batches(batches_count),depth(samples) {}
+    };
+    auto diagnostic=std::make_shared<DiagnosticReadback>(gpu,draw_count,raster_batch_count,sample_side*sample_side);
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
-            history_valid=false,previous=nanite_camera{},request_epoch=0u]
+            history_valid=false,previous=nanite_camera{},request_epoch=0u,diagnostic_frame=0u]
            (const nanite_camera &camera, float lod_pixels, float, uint32_t, float) mutable {
         (void)visibility_resources;
+        ++diagnostic_frame;
+        if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
+            vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
+            for(uint j=0;j<draw_count;++j)vis.basic_visible_instances+=diagnostic->counts[j];
+            for(uint j=0;j<raster_batch_count;++j)vis.basic_submitted_triangles+=raster_triangle_cost[j]*diagnostic->batches[j];
+            vis.basic_stats_valid=true;
+            if(diagnostic->has_depth) {
+                const auto &c=diagnostic->camera;
+                auto &cells=vis.basic_visible_cells;cells.clear();
+                for(uint j=0;j<sample_side*sample_side;++j) {
+                    const float z=std::bit_cast<float>(diagnostic->depth[j]);
+                    if(!std::isfinite(z)||z<=0.f)continue;
+                    const uint px=std::min(((j%sample_side)*2u+1u)*width/(2u*sample_side),width-1u);
+                    const uint py=std::min(((j/sample_side)*2u+1u)*height/(2u*sample_side),height-1u);
+                    const double x=(2.*(double(px)+.5)/width-1.)*c.tan_half_fov_y*double(width)/height*z;
+                    const double y=(1.-2.*(double(py)+.5)/height)*c.tan_half_fov_y*z;
+                    std::array<int64_t,3> cell{};bool valid=true;
+                    for(unsigned k=0;k<3;++k) {
+                        const double v=std::floor((double(c.position[k])+double(c.forward[k])*z+
+                            double(c.right[k])*x+double(c.up[k])*y)/chunk_size);
+                        if(!std::isfinite(v)||std::abs(v)>1073741824.){valid=false;break;}
+                        cell[k]=int64_t(v);
+                    }
+                    if(valid)cells.push_back(cell);
+                }
+                std::sort(cells.begin(),cells.end());cells.erase(std::unique(cells.begin(),cells.end()),cells.end());
+            }
+            diagnostic->pending=false;
+        }
+        const bool async_measure=!diagnostic->pending&&
+            (diagnostic_frame==1u||diagnostic_frame%(camera.debug_render_cells?15u:60u)==0u);
         if(profile)stream << synchronize();
         const auto started=std::chrono::steady_clock::now();
         CommandList commands;
@@ -16541,7 +16596,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             }
             commands << select_dag_draws(eye,fwd,right,up,volume_center,volume_inv).dispatch(dag_draw_count*64u);
         };
-        const bool measure=profile&&sample_count==119u;
+        const bool measure=async_measure||(profile&&sample_count==119u);
         if(virtual_pages) {
             if(request_epoch==std::numeric_limits<uint>::max()) {
                 commands << clear_epochs().dispatch(page_count);
@@ -16590,7 +16645,22 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             commands << compact_page_requests().dispatch(pages.request_queue_capacity);
         }
         commands << copy().dispatch(pixels);
+        if(async_measure) {
+            diagnostic->camera=camera;
+            diagnostic->has_depth=camera.debug_render_cells!=0u;
+            if(diagnostic->has_depth) {
+                commands << gather_depth().dispatch(sample_side*sample_side);
+                commands << sample_depth.copy_to(diagnostic->depth.data());
+            }
+            commands << profile_counts.copy_to(diagnostic->counts.data())
+                     << raster_profile_counts.copy_to(diagnostic->batches.data());
+        }
         stream << std::move(commands.commit());
+        if(async_measure) {
+            auto signal=diagnostic->event.signal();
+            diagnostic->fence=signal.fence;diagnostic->pending=true;
+            stream << std::move(signal);
+        }
         if(profile) {
             stream << synchronize();
             const double ms=std::chrono::duration<double,std::milli>(
