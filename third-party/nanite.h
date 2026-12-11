@@ -230,6 +230,12 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
 /* Initialize resources on a private upload stream, then render/service on stream. */
 nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *device,
     void *stream, void *upload_stream, const nanite_config *config);
+/* Build a new immutable draw snapshot while retaining identical GPU page slots
+ * from the previously published basic renderer. The previous renderer must
+ * remain alive until initialization completes. */
+nanite_renderer *nanite_create_reusing(nanite_scene *scene, void *device,
+    void *stream, void *upload_stream, const nanite_config *config,
+    const nanite_renderer *previous);
 void nanite_destroy(nanite_renderer *renderer);
 /* Copy already resident pages for byte-identical reused compiled meshes. */
 int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer *source,
@@ -12988,6 +12994,8 @@ static std::vector<uint> flatten(
     return flat;
 }
 
+#include "nanite-basic-pool.inl"
+
 struct Residency {
     struct Run {
         uint begin;
@@ -13029,6 +13037,7 @@ struct Residency {
 
     uint capacity;
 
+    std::shared_ptr<BasicPoolLease> basic_lease;
     lcompute::Buffer<uint4> pool;
     lcompute::Buffer<uint> table;
     lcompute::Buffer<uint> requests;
@@ -13076,14 +13085,17 @@ struct Residency {
     }
 
     Residency(const Scene &s, lcompute::Device &gpu, lcompute::Stream &runtime_stream,
-              lcompute::Stream &stream, uint pool_mib) :
+              lcompute::Stream &stream, uint pool_mib,
+              const Residency *previous=nullptr) :
         scene(s),
         stream(runtime_stream),
         capacity(
             size_t(pool_mib) * 1024u * 1024u /
             (WORDS_PER_CLUSTER * sizeof(uint4))
         ),
-        pool(gpu.create_buffer<uint4>(
+        basic_lease(s.basic_flat ? make_basic_pool_lease(s,gpu,stream,capacity,
+            previous&&previous->basic_lease?previous->basic_lease->pool:nullptr) : nullptr),
+        pool(basic_lease ? basic_lease->pool->buffer : gpu.create_buffer<uint4>(
             size_t(capacity) * WORDS_PER_CLUSTER
         )),
         table(gpu.create_buffer<uint>(s.pages.size())),
@@ -13113,6 +13125,18 @@ struct Residency {
         free{{0, capacity}}
     {
         resident_pages.reserve(std::min<size_t>(s.pages.size(), capacity));
+        if(basic_lease) {
+            require(basic_lease->entries.size()==s.pages.size(),"Basic page lease mismatch");
+            for(uint i=0u;i<s.pages.size();++i)
+                mark_resident(i,basic_lease->entries[i]->slot);
+            free.clear(); // the shared pool, not legacy residency, owns slots
+            std::vector<uint> zeros(std::max<size_t>(1u,s.pages.size()),0u);
+            stream << table.copy_from(offsets.data())
+                   << requests.copy_from(zeros.data())
+                   << request_epochs.copy_from(zeros.data())
+                   << lcompute::synchronize();
+            return;
+        }
         last_view_requests.reserve(MAX_PAGE_REQUESTS_PER_FRAME);
         upload_staging.reserve(1024u);
         table_updates.reserve(8192u);
@@ -19217,9 +19241,10 @@ struct nanite_renderer {
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
-                    luisa::compute::Stream &upload_stream, nanite_config c, bool shared)
+                    luisa::compute::Stream &upload_stream, nanite_config c, bool shared,
+                    const nanite_renderer *previous=nullptr)
         : scene(std::move(s)), stream(st), config(c),
-          pages(*scene, gpu, st, upload_stream, c.page_pool_mib),
+          pages(*scene, gpu, st, upload_stream, c.page_pool_mib,previous?&previous->pages:nullptr),
           vis(*scene, gpu, upload_stream, c.width * c.height,
               shared ? c.visible_cluster_capacity : 0u,
               shared ? std::min(
@@ -19703,6 +19728,12 @@ nanite_renderer *nanite_create(nanite_scene *scene, void *device, void *stream,
 nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *device,
     void *stream, void *upload_stream, const nanite_config *config)
 {
+    return nanite_create_reusing(scene,device,stream,upload_stream,config,nullptr);
+}
+
+nanite_renderer *nanite_create_reusing(nanite_scene *scene, void *device,
+    void *stream, void *upload_stream, const nanite_config *config,const nanite_renderer *previous)
+{
     using namespace nanite_detail;
     return checked<nanite_renderer *>(nullptr, [&] {
         require(scene && !scene->failed && device && stream && upload_stream, "Invalid Nanite initialization");
@@ -19729,7 +19760,8 @@ nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *dev
         if (scene->data->basic_flat) {
             require(root_pool_mib <= c.page_pool_mib,
                     "Full-detail chunk geometry exceeds configured memory budget");
-            c.page_pool_mib = static_cast<uint32_t>(std::max<size_t>(1u,root_pool_mib));
+            // Keep stable shared slots across adjacent snapshots. The budget
+            // is the persistent pool capacity, not a per-window allocation.
         }
         if (root_pool_mib > 4096u)
             throw std::runtime_error(
@@ -19743,7 +19775,8 @@ nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *dev
         auto r = std::make_unique<nanite_renderer>(scene->data,
             *static_cast<lcompute::Device *>(device),
             *static_cast<lcompute::Stream *>(stream),
-            *static_cast<lcompute::Stream *>(upload_stream), c, shared);
+            *static_cast<lcompute::Stream *>(upload_stream), c, shared,
+            scene->data->basic_flat&&previous&&previous->scene->basic_flat?previous:nullptr);
         *static_cast<lcompute::Stream *>(upload_stream) << lcompute::synchronize();
         if (scene->data->load_progress) scene->data->load_progress("GPU resources ready", 1u, 1u);
         // Retain cell identities so a following resident window can reuse

@@ -264,6 +264,7 @@ namespace init
         REGION_JOB = std::async(std::launch::async,
             [window, spawn, path, archive_path, infer_spawn, chunk_mode, size, full_world, config, async_gpu,
              reader = REGION_READER, previous = ACTIVE_SOURCE,
+             previous_gpu = ARCHIVE_MODE?NANITE->renderer:nullptr,
              world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL, progress = LOAD_PROGRESS]() mutable {
                 auto checkpoint = [cancelled] {
                     if (cancelled->load(std::memory_order_relaxed))
@@ -401,8 +402,8 @@ namespace init
                     const auto gpu_begin = std::chrono::steady_clock::now();
                     try {
                         auto upload_stream = GPU.create_stream(luisa::compute::StreamTag::GRAPHICS);
-                        result.renderer.reset(nanite_create_with_upload_stream(result.scene->get(), &GPU,
-                            &STREAM, &upload_stream, &config));
+                        result.renderer.reset(nanite_create_reusing(result.scene->get(), &GPU,
+                            &STREAM, &upload_stream, &config, previous_gpu));
                         model::check(bool(result.renderer));
                     } catch (const std::exception &error) {
                         // Never silently block the interactive archive path.
@@ -1133,7 +1134,8 @@ static void service_basic_region()
                 if(!prepared.scene->empty()) {
                     model::check(nanite_get_scene_info(prepared.scene->get(),&info));
                     if(prepared.renderer)next=std::move(prepared.renderer);
-                    else next.reset(nanite_create(prepared.scene->get(),&GPU,&STREAM,&NANITE->config));
+                    else next.reset(nanite_create_reusing(prepared.scene->get(),&GPU,&STREAM,&STREAM,
+                        &NANITE->config,NANITE->renderer));
                     model::check(bool(next));
                 }
                 auto preview=create_nanite_preview(next.get());
