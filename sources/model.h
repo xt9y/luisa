@@ -53,6 +53,7 @@ namespace model
         NaniteScene _nanite{nullptr, nanite_scene_destroy};
         std::shared_ptr<openusd::RegionalReader> _reader;
         openusd::Region _region{};
+        uint64_t _reader_revision{};
         float _spatial_chunk_size = 2.f;
         std::map<MeshKey, uint32_t> _compiled_meshes;
         std::map<uint32_t, MeshRecord> _mesh_records;
@@ -83,6 +84,10 @@ namespace model
             if (_nanite) return;
             auto checkpoint = [&] { if (_checkpoint) _checkpoint(); };
             checkpoint();
+            if (_reader) {
+                if (_load_progress) _load_progress("Composing regional USD payloads", 0u, 0u);
+                _reader_revision = _reader->prepare_region(_region, _checkpoint);
+            }
             float spatial_chunk_size = _spatial_chunk_size;
             if (const char *value = std::getenv("NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
                 char *end = nullptr;
@@ -101,7 +106,11 @@ namespace model
             // A whole-world scan already visits every authored placement.
             // Don't evaluate millions of placement bounds just to exclude
             // the bootstrap region. Only reuse its compiled mesh/proxy data.
-            const bool incremental = reuse_compiled && !complete_world;
+            // A newly composed payload can introduce placements inside the
+            // old window (e.g. a prototype dependency). Reuse mesh hierarchies,
+            // but rebuild placement membership against the new composition.
+            const bool incremental = reuse_compiled && !complete_world &&
+                _reader_revision == _previous->_reader_revision;
             const auto *old = reuse_compiled ? _previous->_nanite.get() : nullptr;
             std::map<uint32_t, uint32_t> old_mesh_by_new;
             std::vector<uint32_t> old_mesh(old ? old->data->assets.size() : 0u,
