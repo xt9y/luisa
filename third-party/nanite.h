@@ -11769,6 +11769,7 @@ struct Page {
     uint count = 0;
     uint depth = 0;
     bool pinned = false;
+    bool world_pinned = false; // bounded HLOD roots available before refinement
 };
 
 struct Cluster {
@@ -13025,7 +13026,7 @@ struct Residency {
     // with an empty bounded pool; roots stream and evict just like detail,
     // with higher priority so children never starve their parent cut.
     bool pinned(uint page) const noexcept {
-        return !scene.archive_backing && scene.pages[page].pinned;
+        return scene.archive_backing ? scene.pages[page].world_pinned : scene.pages[page].pinned;
     }
 
     Residency(const Scene &s, lcompute::Device &gpu, lcompute::Stream &runtime_stream,
@@ -13072,10 +13073,9 @@ struct Residency {
         pending_page_requests.reserve(request_queue_capacity);
         size_t root_slots = 0;
 
-        if (!s.archive_backing)
-            for (const auto &p : s.pages)
-                if (p.pinned)
-                    root_slots += p.count;
+        for (const auto &p : s.pages)
+            if (s.archive_backing ? p.world_pinned : p.pinned)
+                root_slots += p.count;
 
         if (root_slots > capacity)
             throw std::runtime_error("Root geometry exceeds GPU pool");
@@ -15248,7 +15248,8 @@ static void build_world_hlod(Scene &scene) {
     };
     VoxelPrototypeCache cache(scene);
     const auto begin = std::chrono::steady_clock::now();
-    size_t attempted = 0u, published = 0u;
+    size_t attempted = 0u, published = 0u, pinned_bytes = 0u;
+    constexpr size_t root_budget = 8u*1024u*1024u;
     constexpr size_t max_attempts = 384u;
     constexpr size_t max_hlod_bytes = 48u*1024u*1024u;
     // 64m -> 256m -> 1024m -> 4096m with default archive cells.
@@ -15296,8 +15297,18 @@ static void build_world_hlod(Scene &scene) {
             if (scene.load_progress) scene.load_progress("Cooking world HLOD hierarchy", attempted, max_attempts);
             ChunkProxyBuild result;
             if (prepare_dense_voxel_proxy(scene, id, result, cache)) {
+                size_t bytes = 0u;
+                for (auto &page : result.output.pages) {
+                    if (!page.pinned) continue;
+                    bytes += size_t(page.count) * WORDS_PER_CLUSTER * sizeof(uint4);
+                    page.world_pinned = true;
+                }
+                if (bytes > root_budget - pinned_bytes) continue;
                 publish_chunk_proxy(scene, id, result);
-                published += scene.chunks[id].aggregate_assembly != INVALID;
+                if (scene.chunks[id].aggregate_assembly != INVALID) {
+                    pinned_bytes += bytes;
+                    ++published;
+                }
             }
         }
         level = std::move(grouped);
@@ -15306,8 +15317,8 @@ static void build_world_hlod(Scene &scene) {
         (void)cell;
         scene.world_roots.insert(scene.world_roots.end(), ids.begin(), ids.end());
     }
-    std::fprintf(stderr, "[world] HLOD hierarchy: %zu roots, %zu/%zu parent proxies\n",
-        scene.world_roots.size(), published, attempted);
+    std::fprintf(stderr, "[world] HLOD hierarchy: %zu roots, %zu/%zu parent proxies, %.2f MiB resident coarse roots\n",
+        scene.world_roots.size(), published, attempted, double(pinned_bytes)/1048576.);
 }
 
 static void build_spatial_chunk_proxies(Scene &scene) {
@@ -15468,10 +15479,9 @@ static uint shared_instance_count(const Scene &scene)
 
 static size_t required_root_pool_mib(const Scene &scene)
 {
-    if (scene.archive_backing) return 0u;
     size_t root_clusters = 0u;
     for (const auto &page : scene.pages) {
-        if (!page.pinned) continue;
+        if (!(scene.archive_backing ? page.world_pinned : page.pinned)) continue;
         if (page.count > std::numeric_limits<size_t>::max() - root_clusters)
             throw std::runtime_error("Root geometry size overflow");
         root_clusters += page.count;
@@ -18001,9 +18011,8 @@ static auto setup(
                         const auto &a = scene.assemblies[node.aggregate_assembly];
                         for (const auto &part : a.proxy_parts)
                             pages.request_world_mesh(part.mesh, wanted_roots);
-                        // Stream the selected parent's roots immediately.
-                        // At very high pressure the coarser cut is necessary
-                        // even if its pages are not yet resident.
+                        // Parent roots are permanently resident within the
+                        // explicit 8 MiB world-root budget.
                         consider_chunk(id, true);
                         return;
                     }
