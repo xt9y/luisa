@@ -16652,7 +16652,8 @@ static auto setup(
             Float proxy_error = projected_error(
                 bounds, shared_assembly_proxy_source_errors->read(assembly_id) *
                     base_scale, eye, up, height);
-            Bool use_proxy = shared_assembly_proxy_only->read(assembly_id) != 0u;
+            Bool proxy_only = shared_assembly_proxy_only->read(assembly_id) != 0u;
+            Bool use_proxy = proxy_only;
             if (!disable_assembly_proxies) {
                 Float ring = distance_band(bounds, eye);
                 Float threshold = world_chunk_size > 0.f
@@ -16660,6 +16661,26 @@ static auto setup(
                 use_proxy = use_proxy | ((ring >= 1.f) & (proxy_error <= threshold));
             }
             use_proxy = (assembly.w > 0u) & use_proxy;
+            // Do not replace source geometry with a proxy whose root pages
+            // have not arrived. CPU preflight reserves the maximum of both.
+            if (scene.archive_backing) {
+                if_(use_proxy & !proxy_only, [&] {
+                    Bool ready = true;
+                    for (auto part : dynamic_range(assembly.w)) {
+                        UInt mesh_id = shared_assembly_part_info->read(assembly.z + part).x;
+                        for (auto depth : dynamic_range(shared_max_levels)) {
+                            UInt2 roots = shared_mesh_root_group_ranges->read(
+                                mesh_id * shared_max_levels + depth);
+                            for (auto root : dynamic_range(roots.y)) {
+                                UInt group_id = shared_mesh_root_groups->read(roots.x + root);
+                                UInt page = shared_groups->read(group_id).x;
+                                ready = ready & (pages.table->read(page) != INVALID);
+                            }
+                        }
+                    }
+                    use_proxy = ready;
+                });
+            }
             UInt output_part_count = ite(use_proxy, assembly.w, assembly.y);
             UInt group_state_count = ite(use_proxy, group_states.y, group_states.x);
             UInt state_base = shared_instance_counts->atomic(2u)
@@ -18149,7 +18170,7 @@ static auto setup(
                         if (!self(self, child)) children_ready = false;
                     // Keep a complete coarse cut while the replacement roots
                     // arrive. Never submit the parent and descendants together.
-                    if (!children_ready && has_proxy && request_proxy(node, root_rank(id))) {
+                    if (!children_ready && has_proxy && request_proxy(node, root_rank(id) | 0x01000000u)) {
                         visible_chunks.resize(begin);
                         consider_chunk(id, true);
                         return true;
@@ -18363,7 +18384,8 @@ static auto setup(
                         estimated_assembly_candidates >= assembly_candidate_limit) continue;
                     // Capacity cannot make an unresident proxy drawable.
                     // Keep the source cut until every replacement root exists.
-                    if (scene.archive_backing && !request_proxy(chunk, root_rank(visible_chunk.id))) continue;
+                    if (scene.archive_backing && !request_proxy(chunk,
+                            root_rank(visible_chunk.id) | 0x01000000u)) continue;
                     estimated_output_parts -= old.parts - next.parts;
                     estimated_group_states -= old.states - next.states;
                     estimated_root_work -= old.roots - next.roots;
@@ -19616,8 +19638,9 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             !env_enabled("NANITE_BENCHMARK_FRAMES");
         const float requested_radius = renderer->config.streaming_radius;
         const float previous_radius = renderer->effective_streaming_radius;
-        // Capacity depends on the view and LOD settings, not elapsed frames.
-        // Never oscillate between failed probes while standing still.
+        // Capacity also changes as requested root pages become resident.
+        // Probe periodically at a stationary camera so an initial degraded
+        // radius or HLOD cut cannot become permanent.
         auto same3 = [](const float *a, const float *b) {
             return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
         };
@@ -19631,8 +19654,16 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             camera->tan_half_fov_y != last.tan_half_fov_y ||
             renderer->config.lod_pixels != renderer->capacity_lod ||
             renderer->config.world_chunk_radius != renderer->capacity_chunk_radius;
-        float radius = allow_fallback && !changed ? previous_radius : requested_radius;
-        float world_lod_scale = allow_fallback && !changed ?
+        const bool degraded = previous_radius != requested_radius ||
+            renderer->capacity_world_lod_scale > 1.f;
+        if (changed || !degraded || !allow_fallback)
+            renderer->radius_recovery_frames = 0u;
+        const bool retry_full_cut = allow_fallback && degraded && !changed &&
+            ++renderer->radius_recovery_frames >= 120u;
+        if (retry_full_cut) renderer->radius_recovery_frames = 0u;
+        const bool reuse_cut = allow_fallback && !changed && !retry_full_cut;
+        float radius = reuse_cut ? previous_radius : requested_radius;
+        float world_lod_scale = reuse_cut ?
             renderer->capacity_world_lod_scale : 1.f;
         for (;;) {
             try {
