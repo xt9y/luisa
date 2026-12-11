@@ -1573,6 +1573,32 @@ public:
                            lcompute::Float3 sun,bool read_residual=false) const {
         return sample_nodal(p,n,material,sun,read_residual);
     }
+    // Validation-only final gather. Re-evaluate the receiver's actual
+    // hemisphere, bypassing its interpolated response. At secondary hits
+    // use exact source visibility and the cached higher-bounce field.
+    lcompute::Float3 gather_indirect(lcompute::Float3 p,lcompute::Float3 n,
+            lcompute::UInt domain,lcompute::Float3 sun,uint32_t samples=128u) const {
+        using namespace lcompute;
+        Float3 sum=lcompute::make_float3(0.f);
+        Float3 axis=lcompute::make_float3(0.f,1.f,0.f);
+        if_(abs(n.y)>.9f,[&]{axis=lcompute::make_float3(1.f,0.f,0.f);});
+        Float3 tangent=normalize(cross(axis,n)),bitangent=cross(n,tangent);
+        Float4 origin=lo_;
+        Float3 o=p-origin.xyz()+n*(epsilon_*3.f);
+        for(auto j:lcompute::dynamic_range(samples)){
+            Float u=(cast<float>(j)+.5f)/float(samples);
+            Float a=(cast<float>(j)+.5f)*.6180339887498949f;
+            Float phi=2.f*float(pi)*(a-floor(a));
+            Float3 d=normalize(tangent*(sqrt(u)*cos(phi))+bitangent*(sqrt(u)*sin(phi))+n*sqrt(1.f-u));
+            auto h=trace(o,d,trace_distance_,0u,lcompute::make_float3(0.f),false);
+            if_(h.hit,[&]{
+                Float3 q=o+d*h.t+origin.xyz();
+                sum+=material_emission(h.material)+direct(q,h.normal,h.normal,h.material,sun,false)
+                    +sample_nodal(q,h.normal,h.material,sun).indirect;
+            });
+        }
+        return material_rho(domain)*sum/float(samples);
+    }
     // Independent diffuse path tracer. No GST coefficients, interpolation,
     // receiver mapping, or Nanite visibility are consulted.
     static lcompute::UInt random_bits(lcompute::UInt x) {
