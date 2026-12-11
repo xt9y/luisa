@@ -5,14 +5,17 @@ namespace regional_chunks {
 namespace fs=std::filesystem;
 using basic_chunks::Cell;
 using Cells=std::set<Cell>;
-inline Cells sphere(Cell center,uint32_t radius) {
+inline Cells sphere(Cell center,uint32_t radius,world_archive::BasicAxes axes={}) {
     Cells result;
-    const int64_t r=radius;
-    for(int64_t x=-r;x<=r;++x)
-        for(int64_t y=-r;y<=r;++y)
-            for(int64_t z=-r;z<=r;++z)
-                if(x*x+y*y+z*z<=r*r)
-                    result.insert({center[0]+x,center[1]+y,center[2]+z});
+    const int64_t rx=axes[0]?int64_t(axes[0])+1:radius;
+    const int64_t ry=axes[1]?int64_t(axes[1])+1:radius;
+    const int64_t rz=axes[2]?int64_t(axes[2])+1:radius;
+    for(int64_t x=-rx;x<=rx;++x)
+        for(int64_t y=-ry;y<=ry;++y)
+            for(int64_t z=-rz;z<=rz;++z) {
+                Cell cell{center[0]+x,center[1]+y,center[2]+z};
+                if(world_archive::stream_cell_intersects(cell,center,radius,axes))result.insert(cell);
+            }
     return result;
 }
 inline fs::path directory(const std::string &archive,float size) {
@@ -90,11 +93,11 @@ inline openusd::Region query(const Cells &cells,float size) {
 inline void cook(const std::string &source,const std::string &archive,float size,
                  Cell center,uint32_t radius,const std::function<void()> &checkpoint,
                  const openusd::ImportObserver &observer,
-                 openusd::RegionalReader *persistent_reader=nullptr) {
+                 openusd::RegionalReader *persistent_reader=nullptr,world_archive::BasicAxes axes={}) {
     using namespace nanite_detail;
     const auto dir=directory(archive,size);
     fs::create_directories(dir);
-    const auto requested=missing(dir,sphere(center,radius),source,size);
+    const auto requested=missing(dir,sphere(center,radius,axes),source,size);
     if(requested.empty())return;
     std::fprintf(stderr,"[chunks] regional import: %zu missing cells, no world cook\n",requested.size());
     const auto nonce=std::chrono::steady_clock::now().time_since_epoch().count();
@@ -153,11 +156,11 @@ inline void cook(const std::string &source,const std::string &archive,float size
 }
 inline world_archive::BasicSnapshot load(const std::string &source,const std::string &archive,
         float size,Cell center,uint32_t radius,const nanite_config &config,
-        const std::function<void()> &checkpoint) {
+        const std::function<void()> &checkpoint,world_archive::BasicAxes axes={}) {
     const auto dir=directory(archive,size);
     std::map<fs::path,Cells> packs;
     PackValidation validated;
-    for(const auto &c:sphere(center,radius)) {
+    for(const auto &c:sphere(center,radius,axes)) {
         if(checkpoint)checkpoint();
         auto path=cached_pack(dir,c,source,size,validated);
         world_archive::check(!path.empty(),"Requested cell has no completed cache entry");
@@ -168,6 +171,6 @@ inline world_archive::BasicSnapshot load(const std::string &source,const std::st
         if(checkpoint)checkpoint();
         selections.push_back({world_archive::open_basic(path.string()),std::move(cells)});
     }
-    return world_archive::extract_basic(selections,center,radius,size,config,checkpoint);
+    return world_archive::extract_basic(selections,center,radius,size,config,checkpoint,axes);
 }
 }
