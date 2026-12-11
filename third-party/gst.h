@@ -33,7 +33,7 @@ using luisa::make_uint4;
 constexpr uint32_t invalid = UINT32_MAX;
 constexpr uint32_t beam_branch=UINT32_MAX-1u;
 constexpr double pi = 3.14159265358979323846;
-constexpr uint32_t spatial_samples = 6u, refinement_directions = 32u;
+constexpr uint32_t spatial_samples = 6u;
 
 struct V {
     double x{}, y{}, z{};
@@ -65,7 +65,7 @@ struct Config {
     uint32_t solar_tiles=256,solar_max_candidates=24;
     uint32_t solar_subdivision=3;
     uint32_t max_iterations=96;
-    uint32_t refinement_ray_budget=24000000;
+    uint32_t refinement_ray_budget=48000000;
     double residual_tolerance=1.e-4;
     uint32_t visibility_budget_mib=512;
 };
@@ -111,7 +111,7 @@ struct Projection {
 };
 struct Patch {
     uint32_t key,material;
-    double area=0.,sun=0.,geometry_area=0.;
+    double area=0.,geometry_area=0.;
     V position_sum{},normal_sum{},anchor{},anchor_normal{};
     double anchor_weight=0.;
     std::array<float4,spatial_samples> points{},point_normals{};
@@ -267,7 +267,8 @@ struct Transport {
     std::vector<float> value;
     std::vector<float4> rho,emission,source_rho,source_emission;
     Visibility visibility;
-    std::vector<float> injection,quality;
+    std::vector<float> quality;
+    std::vector<float4> first_solar,first_emission;
     std::vector<float4> basis_meta;
     std::vector<uint32_t> solar_indices;
     std::vector<uint4> solar_beams;
@@ -909,45 +910,13 @@ struct Transport {
         if(!t.stats.visibility_available)throw std::runtime_error("GST P1 requires original model visibility within budget");
         t.build_solar_cache();
         const double eps=std::max(t.cell*1.e-5,1.e-7),limit=std::sqrt(dot(t.hi-t.lo,t.hi-t.lo))+t.cell*2.;
-        // The source is the same four solar directions and original geometry
-        // as the display/reference visibility. Integrate over deterministic
-        // samples drawn from each nodal mass; no coarse sun projection.
+        // Integrate the first reflected bounce directly on the original
+        // hit geometry, rather than looking up an interpolated solar source.
+        // This decouples sharp source visibility from the compressed matrix.
         std::atomic<uint32_t> next_node{0};
-        std::atomic<uint64_t> solar_rays{0};
-
-        auto inject=[&]{
-            uint64_t rays=0;
-            for(;;){
-                uint32_t first=next_node.fetch_add(128u);
-                if(first>=t.patches.size())break;
-                for(uint32_t i=first;i<std::min<size_t>(size_t(first)+128u,t.patches.size());++i){
-                    auto &p=t.patches[i];
-                    double sun=0.;
-                    for(uint32_t sample=0;sample<spatial_samples;++sample){
-                        V normal=unit(Visibility::point(p.point_normals[sample]));
-                        V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
-                        double sample_sun=0.;
-                        for(const auto &solar:t.solar_projections){
-                            V direction=Visibility::point(vec4(solar.d));
-                            double cosine=dot(normal,direction);
-                            if(cosine<=1.e-4)continue;
-                            ++rays;
-                            if(!t.visibility.trace_cpu(origin,direction,limit,eps*.1,true).hit)
-                                sample_sun+=cosine*.25;
-                        }
-                        sun+=sample_sun/(double(spatial_samples)*pi);
-                    }
-                    p.sun=p.area*sun;
-                }
-            }
-            solar_rays.fetch_add(rays);
-        };
         std::vector<std::thread> threads;
-        for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(inject);
-        inject();for(auto &thread:threads)thread.join();
-        t.stats.solar_quadrature_rays=solar_rays.load();
-        std::fprintf(stderr,"GST: exact-geometry solar source, %llu quadrature rays\n",
-            (unsigned long long)t.stats.solar_quadrature_rays);
+        std::array<V,4> solar_directions{};
+        for(uint32_t k=0;k<4u;++k)solar_directions[k]=Visibility::point(vec4(t.solar_projections[k].d));
         // Direct row construction. Each cosine-weighted ray represents
         // exactly 1/N incoming hemispherical measure. Misses are physical
         // escape; hits use the exact source chart and its nodal basis.
@@ -969,16 +938,21 @@ struct Transport {
             uint32_t quota=minimum+uint32_t(std::min(96.,std::floor(double(extra)*importance[i]/std::max(total_importance,1.e-30))));
             offsets[i+1u]=offsets[i]+quota;
         }
+        // Transport accuracy and coefficient capacity are independent.
+        // Area-proportional ray allocation concentrates integration on the
+        // surfaces that occupy the image rather than tiny ornamental charts.
         std::vector<double>().swap(importance);
+        t.first_solar.resize(n);t.first_emission.resize(n);
         t.col.resize(offsets.back());t.value.resize(offsets.back());
         std::vector<float> escape(n),missing(n),compression(n);
-        std::atomic<uint64_t> rays{0},unmapped{0};
+        std::atomic<uint64_t> rays{0},unmapped{0},solar_rays{0};
         std::atomic<uint32_t> compressed{0};
         if(uint64_t(config.refinement_ray_budget)<6ull*n)throw std::runtime_error("GST requires at least six rays per receiver node");
         const uint32_t ray_base=std::min(12u,config.refinement_ray_budget/n);
         const uint64_t extra_rays=config.refinement_ray_budget>uint64_t(ray_base)*n?
             config.refinement_ray_budget-uint64_t(ray_base)*n:0u;
-        uint64_t extra_slots=offsets.back()-uint64_t(minimum)*n;
+        // The cap prevents one very large node monopolizing startup work.
+        // Unused allocations are not charged to the measured ray count.
         auto radical_inverse=[](uint32_t x){
             x=(x<<16u)|(x>>16u);
             x=((x&0x55555555u)<<1u)|((x&0xaaaaaaaau)>>1u);
@@ -989,7 +963,7 @@ struct Transport {
         };
         next_node.store(0);
         auto integrate_rows=[&]{
-            uint64_t local_rays=0,local_unmapped=0;uint32_t local_compressed=0;
+            uint64_t local_rays=0,local_unmapped=0,local_solar=0;uint32_t local_compressed=0;
             std::vector<std::pair<uint32_t,double>> entries,compact;
             entries.reserve(384);compact.reserve(128);
             for(;;){
@@ -998,36 +972,64 @@ struct Transport {
                 for(uint32_t i=first;i<std::min(n,first+32u);++i){
                     const auto &p=t.patches[i];
                     uint32_t quota=offsets[i+1u]-offsets[i];
-                    uint32_t count=ray_base+uint32_t(std::min(84.,std::floor(double(extra_rays)*(quota-minimum)/std::max(1.,double(extra_slots)))));
+                    uint32_t count=ray_base+uint32_t(std::min(500.,std::floor(double(extra_rays)*p.area/mass)));
                     // Divide directions into interleaved spatial samples;
                     // stratify radius over the whole hemisphere at each site.
                     entries.clear();compact.clear();
                     double escaped=0.,lost=0.,half_sun[2]{},half_count[2]{};
-                    double phase=double(hash(i+1u,0x83a21f41u))/4294967296.;
+                    float4 first_solar=make_float4(0.f),first_emission=make_float4(0.f);
+                    const auto &receiver=t.material(p.material);
+                    // Common random numbers on the same chart side reduce
+                    // artificial node-to-node variation on planar surfaces.
+                    uint32_t chart_seed=hash(p.material+1u,(p.key>>28u)^0x83a21f41u);
+                    double phase=double(chart_seed)/4294967296.;
+                    double radial_phase=double(hash(chart_seed,0x294a3d79u))/4294967296.;
+                    double compression_phase=double(hash(i+1u,0x76bd35c1u))/4294967296.;
+                    auto fract=[](double x){return x-std::floor(x);};
                     for(uint32_t j=0;j<count;++j){
                         uint32_t sample=j%spatial_samples,angular=j/spatial_samples;
                         V normal=unit(Visibility::point(p.point_normals[sample]));
                         V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
                         V tangent=unit(cross(std::abs(normal.y)>.9?V{1,0,0}:V{0,1,0},normal));
                         V bitangent=cross(normal,tangent);
-                        double u=(j+.5)/count;
-                        double phi=2.*pi*(radical_inverse(angular)+phase+sample*.6180339887498949);
+                        // A progressive two-dimensional low-discrepancy
+                        // sequence, shifted independently at each spatial
+                        // sample. All prefixes cover the hemisphere.
+                        double u=fract(radical_inverse(angular)+radial_phase+sample*.7548776662466927);
+                        double phi=2.*pi*fract((angular+.5)*.6180339887498949+phase+sample*.5698402909980532);
                         V d=unit(tangent*(std::sqrt(u)*std::cos(phi))+bitangent*(std::sqrt(u)*std::sin(phi))+normal*std::sqrt(1.-u));
                         auto hit=t.visibility.trace_cpu(origin,d,limit,eps*.1);
                         ++local_rays;uint32_t half=(sample+angular)&1u;
                         half_count[half]+=1.;
                         const double w=1./count;
                         if(!hit.hit){escaped+=w;continue;}
-                        auto b=t.basis(origin+d*hit.distance+t.lo,hit.normal,hit.material);
+                        V point=origin+d*hit.distance;
+                        const auto &source=t.material(hit.material);
+                        double sunlight=0.;
+                        // All four discrete solar directions at the actual
+                        // hit point, not at a cache node. Use the same light
+                        // and geometric-normal convention as the reference.
+                        V shadow_origin=point+hit.normal*(eps*3.);
+                        for(const V direction:solar_directions){
+                            double cosine=dot(hit.normal,direction);
+                            if(cosine<=1.e-4)continue;
+                            ++local_solar;
+                            if(!t.visibility.trace_cpu(shadow_origin,direction,limit,eps*.1,true).hit)
+                                sunlight+=cosine/(4.*pi);
+                        }
+                        first_solar+=source.rho*float(w*sunlight);
+                        first_emission+=source.emission*float(w);
+                        half_sun[half]+=sunlight*pi*(double(source.rho.x)+source.rho.y+source.rho.z)/3.;
+                        auto b=t.basis(point+t.lo,hit.normal,hit.material);
                         for(uint32_t k=0;k<3u;++k){
                             double f=b.weight[k];if(f<=1.e-12)continue;
                             uint32_t target=existing(b.key[k],hit.material);
                             if(target==invalid){lost+=w*f;++local_unmapped;continue;}
                             entries.emplace_back(target,w*f);
-                            const auto &q=t.patches[target];
-                            half_sun[half]+=f*q.sun/std::max(q.area,1.e-30)*pi;
                         }
                     }
+                    t.first_solar[i]=receiver.rho*first_solar;
+                    t.first_emission[i]=receiver.rho*first_emission;
                     std::sort(entries.begin(),entries.end(),[](auto a,auto b){return a.first<b.first;});
                     for(auto e:entries){
                         if(!compact.empty()&&compact.back().first==e.first)compact.back().second+=e.second;
@@ -1054,7 +1056,7 @@ struct Transport {
                         double step=tail/slots,cumulative=compact[keep].second;
                         uint32_t k=keep,previous=invalid;
                         for(uint32_t j=0;j<slots;++j){
-                            double target=(j+phase)*step;
+                            double target=(j+compression_phase)*step;
                             while(k+1u<compact.size()&&target>=cumulative)cumulative+=compact[++k].second;
                             auto id=compact[k].first;
                             if(id==previous)t.value[at-1u]+=float(step);
@@ -1076,7 +1078,7 @@ struct Transport {
                     t.quality[i]=float(std::clamp(std::max({lost,split,error*.5}),0.,1.));
                 }
             }
-            rays.fetch_add(local_rays);unmapped.fetch_add(local_unmapped);compressed.fetch_add(local_compressed);
+            rays.fetch_add(local_rays);unmapped.fetch_add(local_unmapped);compressed.fetch_add(local_compressed);solar_rays.fetch_add(local_solar);
         };
         threads.clear();
         for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(integrate_rows);
@@ -1107,6 +1109,7 @@ struct Transport {
         t.stats.mean_escape=escaped_mass/mass;t.stats.mean_missing=missing_mass/mass;
         t.stats.mean_compression_l1=compression_mass/mass;
         t.stats.integrated_seeds=n;t.stats.refinement_rays=rays.load();
+        t.stats.solar_quadrature_rays=solar_rays.load();
         t.stats.refinement_unmapped=unmapped.load();t.stats.compressed_rows=compressed.load();
         std::fprintf(stderr,"GST: max receiver row mass closure error %.8g\n",t.stats.max_row_closure);
         std::fprintf(stderr,"GST: %u receiver rows, %u links, %llu rays, %llu compressed rows; area-weighted escape %.6f missing %.6f compression L1 %.6f\n",
@@ -1116,12 +1119,10 @@ struct Transport {
         for(uint32_t i=0;i<n;++i){
             const auto &p=t.patches[i];const auto &m=t.material(p.material);
             t.rho.push_back(m.rho);t.emission.push_back(m.emission);
-            double sun=std::clamp(p.sun/std::max(p.area,1.e-30),0.,1./pi);
             double sum=0.;for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=t.value[j];
             for(uint32_t j=t.incident_row[i];j<t.incident_row[i+1];++j)sum+=t.incident_weights[j];
             t.stats.max_row=std::max(t.stats.max_row,sum);
             if(sum>1.00001)throw std::runtime_error("GST nonconservative receiver row");
-            t.injection.push_back(float(sun));
         }
         for(const auto &m:t.materials){t.source_rho.push_back(m.rho);t.source_emission.push_back(m.emission);}
         // Exact chart-local nodal key. Three direct hash lookups per receiver,
@@ -1169,8 +1170,8 @@ class Gpu {
     lcompute::Buffer<float4> solar_params_;
     lcompute::Buffer<float4> visibility_nodes_,visibility_vertices_;
     lcompute::Buffer<uint4> visibility_triangles_;
-    lcompute::Buffer<float> injection_,residual_;
-    lcompute::Buffer<float4> rho_,emission_,source_rho_,source_emission_,b_[2],response_[2],basis_meta_;
+    lcompute::Buffer<float> residual_;
+    lcompute::Buffer<float4> rho_,first_solar_,first_emission_,source_rho_,source_emission_,b_[2],response_[2],basis_meta_;
     lcompute::Buffer<float> node_quality_;
     template<class T> lcompute::Buffer<T> upload(const std::vector<T> &src){
         auto b=gpu_.create_buffer<T>(std::max<size_t>(1,src.size()));
@@ -1186,8 +1187,8 @@ class Gpu {
     }
     lcompute::Float4 source(lcompute::UInt i,lcompute::UInt mode) const {
         using namespace lcompute;
-        Float4 s=rho_->read(i)*injection_->read(i);
-        if_(mode==1u,[&]{s=emission_->read(i);});
+        Float4 s=first_solar_->read(i);
+        if_(mode==1u,[&]{s=first_emission_->read(i);});
         return s;
     }
 public:
@@ -1211,7 +1212,7 @@ public:
         incident_row_=upload(t.incident_row);incident_side_=upload(t.incident_side);incident_weights_=upload(t.incident_weights);
         const uint32_t sides=uint32_t(t.block_row.size()-1u);
         block_means_=alloc<float4>(std::max(1u,sides));
-        injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
+        rho_=upload(t.rho);first_solar_=upload(t.first_solar);first_emission_=upload(t.first_emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);
         solar_beams_=upload(t.solar_beams);solar_indices_=upload(t.solar_indices);
         std::vector<float4> solar_params;
@@ -1228,9 +1229,9 @@ public:
         }
         for(auto &b:b_)b=alloc<float4>(n_);
         for(auto &b:response_)b=alloc<float4>(n_);
-        // The mass-lumped P1 nonnegative basis has diagonal area mass. For fixed reflectance
-        // transport is linear, so independently solve unit sun and imported
-        // emission responses once, then combine them in the image shader.
+        // Solve the indirect-only field I = H + R F I. H is the first
+        // reflection integrated using original hit positions and solar
+        // visibility. Only subsequent reflections use the compressed matrix.
         auto prepare=gpu_.compile<1>([&](UInt mode){
             UInt i=dispatch_id().x;b_[0]->write(i,source(i,mode));
         });
@@ -1256,7 +1257,7 @@ public:
         auto finish=gpu_.compile<1>([&](UInt mode,UInt parity){
             UInt i=dispatch_id().x;Float4 b=b_[0]->read(i);
             if_(parity!=0u,[&]{b=b_[1]->read(i);});
-            Float4 r=max(b-source(i,mode),lcompute::make_float4(0.f));
+            Float4 r=max(b,lcompute::make_float4(0.f));
             if_(mode==0u,[&]{response_[0]->write(i,r);});
             if_(mode==1u,[&]{response_[1]->write(i,r);});
 
@@ -1267,7 +1268,7 @@ public:
         for(uint32_t mode=0;mode<2;++mode){
             std::vector<float4> d(n_),b(n_),next(n_),actual(n_),means(sides);
             for(uint32_t i=0;i<n_;++i){
-                d[i]=mode==1?t.emission[i]:t.rho[i]*t.injection[i];
+                d[i]=mode==1?t.first_emission[i]:t.first_solar[i];
                 b[i]=d[i];
             }
             uint32_t iterations=0;
@@ -1315,7 +1316,7 @@ public:
             stream_<<response_[mode].copy_to(actual.data())<<lcompute::synchronize();
             double e=0.,r=0.;
             for(uint32_t i=0;i<n_;++i)for(uint32_t c=0;c<3;++c){
-                double ref=std::max(0.f,b[i][c]-d[i][c]),out=actual[i][c];
+                double ref=std::max(0.f,b[i][c]),out=actual[i][c];
                 if(!std::isfinite(out))throw std::runtime_error("GST nonfinite GPU response");
                 e+=(out-ref)*(out-ref);r+=ref*ref;
             }
@@ -1331,7 +1332,7 @@ public:
         finish=Shader1D<uint32_t,uint32_t>{};
         for(auto &s:step)s=Shader1D<uint32_t>{};
         for(auto &s:reduce)s=Shader1D<>{};
-        release(row_);release(col_);release(value_);release(rho_);release(emission_);
+        release(row_);release(col_);release(value_);release(rho_);release(first_solar_);release(first_emission_);
         release(block_row_);release(block_nodes_);release(block_weights_);release(incident_row_);
         release(incident_side_);release(incident_weights_);release(block_means_);
         for(auto &b:b_)release(b);
@@ -1518,16 +1519,6 @@ public:
         lcompute::Float weight,unresolved,residual;
         lcompute::Bool gathered,repaired;
     };
-    struct Responses { lcompute::Float3 solar,emissive; };
-    Responses radiance(lcompute::UInt patch,lcompute::UInt material,bool outgoing) const {
-        using namespace lcompute;
-        Float3 solar=response_[0]->read(patch).xyz(),emissive=response_[1]->read(patch).xyz();
-        if(outgoing){
-            solar+=material_rho(material)*injection_->read(patch);
-            emissive+=material_emission(material);
-        }
-        return {solar,emissive};
-    }
     Sample sample_nodal(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt domain,
                         lcompute::Float3 sun,bool read_residual=false) const {
         using namespace lcompute;
