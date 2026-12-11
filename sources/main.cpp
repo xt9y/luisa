@@ -100,11 +100,28 @@ namespace init
     bool ARCHIVE_MODE = false;
     bool BASIC_REGION_READY = false;
     bool BASIC_COMPLETE_ARCHIVE = false;
-    std::optional<std::array<float,3>> BASIC_PENDING_POSITION;
     std::string ARCHIVE_PATH;
     float CHUNK_SIZE = 8.f;
-    uint32_t CHUNK_RADIUS = 2u; // small full-detail sphere, not an LOD distance
+    uint32_t CHUNK_RADIUS = 2u; // base render radius, in chunks
+    world_archive::BasicAxes RENDER_AXES{2u,2u,2u};
+    std::array<float,3> RENDER_CENTER{};
+    bool CHUNKS_FROZEN=false,SHOW_RENDER_CHUNKS=false,SHOW_STREAM_CHUNKS=false;
     bool SHOW_CHUNK_BORDERS = false;
+    static ChunkWindow stream_window(const std::array<float,3> &position) {
+        world_archive::BasicAxes axes{RENDER_AXES[0]+1u,RENDER_AXES[1]+1u,RENDER_AXES[2]+1u};
+        return {world_chunks::cell_at(position[0],position[1],position[2],CHUNK_SIZE),
+            std::max({axes[0],axes[1],axes[2]}),axes};
+    }
+    static bool render_cell_intersects(const std::array<int64_t,3> &cell) {
+        double q=0.;
+        for(unsigned k=0;k<3;++k) {
+            const double lo=double(cell[k])*CHUNK_SIZE,hi=lo+CHUNK_SIZE;
+            const double d=std::max({lo-RENDER_CENTER[k],double(RENDER_CENTER[k])-hi,0.});
+            const double n=d/(double(RENDER_AXES[k])*CHUNK_SIZE);
+            q+=n*n;
+        }
+        return q<=1.;
+    }
     std::optional<openusd::PlacementBounds> WORLD_BOUNDS;
     ChunkWindow ACTIVE_WINDOW{}, REQUEST_WINDOW{};
     std::optional<ChunkWindow> FAILED_WINDOW;
@@ -307,14 +324,14 @@ namespace init
                     if(complete) {
                         progress->report("Querying sparse cooked world");
                         std::vector<world_archive::BasicSelection> selection{{complete,{},true}};
-                        auto snapshot=world_archive::extract_basic(selection,center,window.radius,size,config,checkpoint);
+                        auto snapshot=world_archive::extract_basic(selection,center,window.radius,size,config,checkpoint,window.axes);
                         scene=std::make_shared<model::Scene>(complete,
                             std::move(snapshot.scene),snapshot.placements,snapshot.cells);
                     } else {
-                    if(window.radius>16u)
+                    if(window.radius>17u)
                         throw std::runtime_error("Large radii require the explicitly prepared sparse world archive");
                     const auto dir=regional_chunks::directory(archive_path,size);
-                    const auto wanted=regional_chunks::sphere(center,window.radius);
+                    const auto wanted=regional_chunks::sphere(center,window.radius,window.axes);
                     const auto missing=regional_chunks::missing(dir,wanted,path,size);
                     if(!missing.empty()) {
                         if(!std::filesystem::is_regular_file(path))
@@ -324,7 +341,7 @@ namespace init
                         // Reuse the USD stage and its placement index across
                         // cache misses. Cached-only startups never open USD.
                         const char *isolated=std::getenv("NANITE_ISOLATED_COOK");
-                        if(isolated&&std::strcmp(isolated,"1")==0) {
+                        if(isolated&&std::strcmp(isolated,"1")==0&&!window.axes[0]) {
                             cook_process::run(USD_EXECUTABLE,path,archive_path,size,checkpoint,
                                 {std::to_string(center[0]),std::to_string(center[1]),
                                  std::to_string(center[2]),std::to_string(window.radius)});
@@ -336,12 +353,12 @@ namespace init
                                 progress->report(p,d,t,dd,dt);
                             };
                             observer.placement=[progress](double x,double z,unsigned event){progress->placement(x,z,event);};
-                            regional_chunks::cook(path,archive_path,size,center,window.radius,checkpoint,observer,reader.get());
+                            regional_chunks::cook(path,archive_path,size,center,window.radius,checkpoint,observer,reader.get(),window.axes);
                         }
                     }
                     checkpoint();
                     progress->report("Loading full-detail chunk sphere from cache");
-                    auto snapshot=regional_chunks::load(path,archive_path,size,center,window.radius,config,checkpoint);
+                    auto snapshot=regional_chunks::load(path,archive_path,size,center,window.radius,config,checkpoint,window.axes);
                     scene=std::make_shared<model::Scene>(nullptr,
                         std::move(snapshot.scene),snapshot.placements,snapshot.cells);
                     }
@@ -590,6 +607,8 @@ namespace renderer
         draw->PopClipRect();
     }
 
+    #include "sources/chunk_debug.inl"
+
     static void imgui()
     {
         for (Shader shader : init::SHADERS) {
@@ -636,19 +655,34 @@ namespace renderer
             const auto cell=world_chunks::cell_at(CAMERA->pos.x,CAMERA->pos.y,CAMERA->pos.z,init::CHUNK_SIZE);
             ImGui::Text("Player chunk: %lld, %lld, %lld",(long long)cell.x,(long long)cell.y,(long long)cell.z);
             ImGui::Text("Chunk: %.0f x %.0f x %.0f m",init::CHUNK_SIZE,init::CHUNK_SIZE,init::CHUNK_SIZE);
-            // A live slider drag must not create one import per frame.
-            static int draft_radius=int(init::CHUNK_RADIUS);
             const bool loading=init::REGION_JOB.valid();
-            if(!ImGui::IsAnyItemActive())draft_radius=int(init::CHUNK_RADIUS);
-            ImGui::BeginDisabled(loading);
-            ImGui::SliderInt("Render distance (chunks)",&draft_radius,1,init::BASIC_COMPLETE_ARCHIVE?128:16);
-            if(ImGui::IsItemDeactivatedAfterEdit())
-                init::CHUNK_RADIUS=uint32_t(draft_radius);
+            if(ImGui::Button(init::CHUNKS_FROZEN?"Resume chunk updates":"Freeze chunk updates")) {
+                init::CHUNKS_FROZEN=!init::CHUNKS_FROZEN;
+                if(init::CHUNKS_FROZEN&&init::REGION_CANCEL)
+                    init::REGION_CANCEL->store(true,std::memory_order_relaxed);
+                if(!init::CHUNKS_FROZEN)init::FAILED_WINDOW.reset();
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s",init::CHUNKS_FROZEN?"Frozen":"Following camera");
+            const int limit=init::BASIC_COMPLETE_ARCHIVE?512:16;
+            ImGui::BeginDisabled(init::CHUNKS_FROZEN);
+            int base=int(init::CHUNK_RADIUS);
+            if(ImGui::SliderInt("Render radius (chunks)",&base,1,limit)) {
+                init::CHUNK_RADIUS=uint32_t(base);
+                init::RENDER_AXES.fill(uint32_t(base));
+            }
+            const char *axis_labels[]={"Radius X (chunks)","Radius Y (chunks)","Radius Z (chunks)"};
+            for(unsigned k=0;k<3;++k) {
+                int value=int(init::RENDER_AXES[k]);
+                if(ImGui::SliderInt(axis_labels[k],&value,1,limit))init::RENDER_AXES[k]=uint32_t(value);
+            }
+            if(ImGui::Button("Reset to sphere"))init::RENDER_AXES.fill(init::CHUNK_RADIUS);
             ImGui::EndDisabled();
-            if(loading)ImGui::TextUnformatted("Preparing next complete sphere; current sphere stays visible.");
-            ImGui::Text("Requested sphere radius: %.1f m",init::CHUNK_RADIUS*init::CHUNK_SIZE);
-            if(init::BASIC_REGION_READY)
-                ImGui::Text("Active complete sphere: %.1f m",init::ACTIVE_WINDOW.radius*init::CHUNK_SIZE);
+            ImGui::Text("Render XYZ: %u / %u / %u chunks",init::RENDER_AXES[0],init::RENDER_AXES[1],init::RENDER_AXES[2]);
+            ImGui::Text("Stream XYZ: %u / %u / %u chunks (+1)",init::RENDER_AXES[0]+1,init::RENDER_AXES[1]+1,init::RENDER_AXES[2]+1);
+            if(loading)ImGui::TextWrapped("Streaming replacement; resident geometry remains available.");
+            ImGui::Checkbox("Render volume debug",&init::SHOW_RENDER_CHUNKS);
+            ImGui::Checkbox("Streamed chunks debug",&init::SHOW_STREAM_CHUNKS);
             ImGui::Text("State: %s",init::REGION_STATUS.c_str());
             if(ImGui::SliderFloat("Projected error (px)",&init::NANITE->config.lod_pixels,.25f,4.f,"%.2f"))
                 if(init::NANITE->renderer)nanite_set_lod_pixels(init::NANITE->renderer,init::NANITE->config.lod_pixels);
@@ -664,6 +698,7 @@ namespace renderer
                 init::FAILED_WINDOW.reset();
             init::draw_loading_progress(CAMERA->pos.x,CAMERA->pos.z);
             ImGui::End();
+            draw_volume_debug();
             return;
         }
         if (init::CHUNK_MODE) {
@@ -822,16 +857,17 @@ namespace init
             FULL_WORLD_MODE = FULL_WORLD_STARTUP = false;
             EXPLICIT_SPAWN = true; // never search another region or move the player
             BASIC_COMPLETE_ARCHIVE=world_archive::current(ARCHIVE_PATH,MODEL_PATH,CHUNK_SIZE);
-            if(CHUNK_RADIUS>(BASIC_COMPLETE_ARCHIVE?128u:16u))
-                throw std::runtime_error("Radius above 16 requires a prepared sparse world archive (NANITE_BUILD_WORLD_ARCHIVE=1); maximum 128");
+            if(CHUNK_RADIUS>(BASIC_COMPLETE_ARCHIVE?512u:16u))
+                throw std::runtime_error("Radius above 16 requires a prepared sparse world archive (NANITE_BUILD_WORLD_ARCHIVE=1); maximum 512");
+            RENDER_AXES.fill(CHUNK_RADIUS);
+            RENDER_CENTER=spawn;
         }
         init::NANITE->config = nanite_default_config();
         init::NANITE->config.world_chunk_size = CHUNK_MODE ? CHUNK_SIZE : 0.f;
         init::NANITE->config.world_chunk_radius = CHUNK_MODE && !FULL_WORLD_MODE ? CHUNK_RADIUS : 0u;
         if (FULL_WORLD_MODE) init::NANITE->config.page_pool_mib = 128u;
         if (ARCHIVE_MODE) {
-            // The loader is the only distance gate. The renderer receives
-            // an already complete local snapshot and uses no camera LOD.
+            // Snapshot streaming and exact render-volume clipping are independent.
             init::NANITE->config.world_chunk_size=0.f;
             init::NANITE->config.world_chunk_radius=0u;
             init::NANITE->config.lod_pixels=.5f;
@@ -1119,19 +1155,27 @@ static void service_basic_region()
 {
     using namespace init;
     const auto pos=::renderer::CAMERA->pos;
-    const auto wanted=BASIC_PENDING_POSITION.value_or(std::array<float,3>{pos.x,pos.y,pos.z});
-    const ChunkWindow target{world_chunks::cell_at(wanted[0],wanted[1],wanted[2],CHUNK_SIZE),CHUNK_RADIUS};
+    const std::array<float,3> wanted{pos.x,pos.y,pos.z};
+    const ChunkWindow target=stream_window(wanted);
     if (FAILED_WINDOW && *FAILED_WINDOW!=target) FAILED_WINDOW.reset();
+    if(REGION_JOB.valid()&&REGION_CANCEL&&
+        (CHUNKS_FROZEN||REQUEST_WINDOW.axes!=target.axes))
+        REGION_CANCEL->store(true,std::memory_order_relaxed);
 
-    // A window is a transaction. Keep drawing the complete current sphere
-    // while preparing the next one. Commit the new position and geometry
-    // together, so no frame displays an incomplete or out-of-radius window.
+    // Keep the resident snapshot visible during movement. The fragment
+    // cutoff follows the live (or frozen) render volume, not this snapshot.
     if(REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
         try {
             auto prepared=REGION_JOB.get();
             REGION_READER=prepared.reader;
-            if(prepared.window==target) {
+            auto distance=[&](const ChunkWindow &w) {
+                const double x=double(w.cell.x)-target.cell.x,y=double(w.cell.y)-target.cell.y,z=double(w.cell.z)-target.cell.z;
+                return x*x+y*y+z*z;
+            };
+            if(!CHUNKS_FROZEN&&prepared.window.axes==target.axes&&
+                (!BASIC_REGION_READY||ACTIVE_WINDOW.axes!=target.axes||
+                 distance(prepared.window)<=distance(ACTIVE_WINDOW))) {
                 std::unique_ptr<nanite_renderer,decltype(&nanite_destroy)> next(nullptr,nanite_destroy);
                 nanite_scene_info info{};
                 if(!prepared.scene->empty()) {
@@ -1151,14 +1195,9 @@ static void service_basic_region()
                 if(NANITE->renderer)nanite_set_lod_pixels(NANITE->renderer,NANITE->config.lod_pixels);
                 NANITE->info=info;
                 ACTIVE_SOURCE=std::move(prepared.scene);
-                ACTIVE_WINDOW=target;
-                if(BASIC_PENDING_POSITION) {
-                    const auto &p=*BASIC_PENDING_POSITION;
-                    ::renderer::CAMERA->pos=luisa::make_float3(p[0],p[1],p[2]);
-                    BASIC_PENDING_POSITION.reset();
-                }
+                ACTIVE_WINDOW=prepared.window;
                 BASIC_REGION_READY=true;
-                REGION_STATUS="Full-detail sphere ready";
+                REGION_STATUS="Streaming snapshot ready";
                 if(LOAD_PROGRESS)LOAD_PROGRESS->publish({});
             } else {
                 // Retain the current complete window; the new cache entries
@@ -1177,7 +1216,7 @@ static void service_basic_region()
             }
         }
     }
-    if((!BASIC_REGION_READY||ACTIVE_WINDOW!=target)&&!REGION_JOB.valid()&&!FAILED_WINDOW)
+    if(!CHUNKS_FROZEN&&(!BASIC_REGION_READY||ACTIVE_WINDOW!=target)&&!REGION_JOB.valid()&&!FAILED_WINDOW)
         request_region(target,wanted,false);
 }
 
@@ -1665,20 +1704,7 @@ int main(int argc, char **argv)
 #endif
             {
                 auto &camera=*renderer::CAMERA;
-                const auto before=camera.pos;
                 camera.update();
-                // Permit rotation and local movement, but don't outrun a
-                // full-detail chunk import. A stable request is necessary
-                // to publish a complete sphere instead of a partial scene.
-                if(init::ARCHIVE_MODE) {
-                    const auto cell=world_chunks::cell_at(camera.pos.x,camera.pos.y,camera.pos.z,init::CHUNK_SIZE);
-                    if(init::BASIC_REGION_READY&&cell!=init::ACTIVE_WINDOW.cell) {
-                        if(!init::REGION_JOB.valid())
-                            init::BASIC_PENDING_POSITION=std::array<float,3>{camera.pos.x,camera.pos.y,camera.pos.z};
-                        camera.pos=before;
-                    } else if(!init::BASIC_REGION_READY&&init::REGION_JOB.valid()&&cell!=init::REQUEST_WINDOW.cell)
-                        camera.pos=before;
-                }
             }
 #if NANITE_DEBUG_TIMING
             if (benchmark_frames && !benchmark_camera_path.empty()) {
@@ -1730,9 +1756,14 @@ int main(int argc, char **argv)
             }
 #endif
             const auto pos=renderer::CAMERA->pos;
-            const init::ChunkWindow desired{world_chunks::cell_at(pos.x,pos.y,pos.z,init::CHUNK_SIZE),init::CHUNK_RADIUS};
-            init::FRAME_RENDERED = !init::ARCHIVE_MODE ||
-                (init::BASIC_REGION_READY&&init::ACTIVE_WINDOW.cell==desired.cell);
+            if(init::ARCHIVE_MODE) {
+                if(!init::CHUNKS_FROZEN)init::RENDER_CENTER={pos.x,pos.y,pos.z};
+                for(unsigned k=0;k<3;++k) {
+                    view.render_center[k]=init::RENDER_CENTER[k];
+                    view.render_axes[k]=float(init::RENDER_AXES[k])*init::CHUNK_SIZE;
+                }
+            }
+            init::FRAME_RENDERED = !init::ARCHIVE_MODE || init::BASIC_REGION_READY;
             if(!init::FRAME_RENDERED)init::PREVIEW_READY=false;
             if (!init::ARCHIVE_MODE && init::NANITE->renderer && init::CHUNK_MODE && !init::FULL_WORLD_MODE)
                 nanite_set_world_chunk_radius(init::NANITE->renderer, init::CHUNK_RADIUS);
