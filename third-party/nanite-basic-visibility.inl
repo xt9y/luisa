@@ -2,6 +2,7 @@
 // All depth comparisons are conservative; historical rejects are recovered
 // using current-frame occluders before publication.
     const uint block_count=narrow(block_bounds.size());
+    require(block_count>0u,"Empty basic visibility hierarchy");
     auto instance_metadata=upload(gpu,upload_stream,instance_meta);
     auto instance_bounds=upload(gpu,upload_stream,scene.basic_instance_bounds);
     // Bottom-up eight-way spatial BVH. Leaves retain the exact instance
@@ -90,20 +91,23 @@
         const auto level=hierarchy_levels.back();
         const uint first_parent=narrow(node_bounds_cpu.size());
         for(uint begin=0u;begin<level.y;begin+=8u) {
-            const uint parent=narrow(node_bounds_cpu.size());
             const uint children=std::min(8u,level.y-begin);
-            for(uint j=0u;j<children;++j)
-                node_meta_cpu[level.x+begin+j].x=parent;
             node_bounds_cpu.push_back(enclose_spheres(children,[&](uint j) {
                 return node_bounds_cpu[level.x+begin+j];
             }));
-            node_meta_cpu.push_back(u2(INVALID,INVALID));
+            node_meta_cpu.push_back(u2(level.x+begin,children));
         }
         hierarchy_levels.push_back(u2(first_parent,narrow(node_bounds_cpu.size())-first_parent));
     }
     auto coarse_bounds=upload(gpu,upload_stream,node_bounds_cpu);
     auto node_meta=upload(gpu,upload_stream,node_meta_cpu);
-    auto node_visible=gpu.create_buffer<uint>(node_bounds_cpu.size());
+    // Each level owns a disjoint queue slice exactly as large as its
+    // node population. Unique parentage bounds all atomic reservations.
+    const uint hierarchy_level_count=narrow(hierarchy_levels.size());
+    const uint hierarchy_root=hierarchy_levels.back().x;
+    auto hierarchy_queue=gpu.create_buffer<uint>(node_bounds_cpu.size());
+    auto hierarchy_counts=gpu.create_buffer<uint>(hierarchy_level_count);
+    auto hierarchy_dispatch=gpu.create_indirect_dispatch_buffer(1u);
     auto draw_base=upload(gpu,upload_stream,draw_base_cpu);
     auto cut_counts=upload(gpu,upload_stream,cut_count_cpu);
     auto cut_errors=upload(gpu,upload_stream,cut_error_cpu);
@@ -169,7 +173,19 @@
     auto active_blocks=gpu.create_buffer<uint>(block_count);
     auto active_block_count=gpu.create_buffer<uint>(1u);
     auto visible_dispatch=gpu.create_indirect_dispatch_buffer(1u);
-    auto reset_blocks=gpu.compile<1>([&] {active_block_count->write(0u,0u);});
+    auto reset_blocks=gpu.compile<1>([&] {
+        UInt i=dispatch_id().x;
+        if_(i>=hierarchy_level_count,[&]{return_();});
+        if_(i==0u,[&]{active_block_count->write(0u,0u);});
+        Bool root=i==hierarchy_level_count-1u;
+        hierarchy_counts->write(i,cast<uint>(root));
+        if_(root,[&]{hierarchy_queue->write(hierarchy_root,hierarchy_root);});
+    });
+    auto prepare_hierarchy=gpu.compile<1>([&](IndirectDispatchBufferVar args,UInt level) {
+        UInt n=hierarchy_counts->read(level);
+        UInt groups=n/64u+cast<uint>((n%64u)!=0u);
+        set_indirect_candidate_blocks64(args,groups);
+    });
     auto prepare_visible_blocks=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
         set_indirect_candidate_blocks64(args,active_block_count->read(0u));
     });
@@ -240,19 +256,21 @@
         if_(i>=draw_count,[&]{return_();});
         draw_args->write(i*4u+1u,0u);
     });
-    auto cull_blocks=gpu.compile<1>([&](UInt first,UInt count,Float4 eye,Float4 fwd,Float4 right,Float4 up) {
-        UInt i=dispatch_id().x;
-        if_(i>=count,[&]{return_();});
-        i+=first;
-        UInt2 meta=node_meta->read(i);
-        node_visible->write(i,0u);
-        if_(meta.x!=INVALID,[&]{if_(node_visible->read(meta.x)==0u,[&]{return_();});});
-        if_(in_frustum(coarse_bounds->read(i),eye,fwd,right,up),[&]{
-            node_visible->write(i,1u);
-            if_(meta.y!=INVALID,[&]{
-                UInt slot=active_block_count->atomic(0u).fetch_add(1u);
-                active_blocks->write(slot,meta.y);
-            });
+    auto cull_blocks=gpu.compile<2>([&](UInt level,UInt first,UInt next_first,
+        Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+        set_block_size(64u,1u,1u);
+        UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
+        if_(i>=hierarchy_counts->read(level),[&]{return_();});
+        UInt node=hierarchy_queue->read(first+i);
+        if_(!in_frustum(coarse_bounds->read(node),eye,fwd,right,up),[&]{return_();});
+        UInt2 meta=node_meta->read(node);
+        if_(meta.x==INVALID,[&]{
+            UInt slot=active_block_count->atomic(0u).fetch_add(1u);
+            active_blocks->write(slot,meta.y);
+        }).else_([&]{
+            UInt slot=hierarchy_counts->atomic(level-1u).fetch_add(meta.y);
+            for(auto j:dynamic_range(meta.y))
+                hierarchy_queue->write(next_first+slot+j,meta.x+j);
         });
     });
     auto emit_instance=[&](UInt draw,UInt id) {
@@ -339,7 +357,7 @@
     std::vector<uint64_t> triangle_cost;
     for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
-        coarse_bounds,node_meta,node_visible,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,
+        coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
