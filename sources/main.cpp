@@ -109,15 +109,36 @@ namespace init
             world_chunks::half_width(window, size), true};
     }
 
+    static std::optional<uint64_t> world_radius(world_chunks::Cell center)
+    {
+        if (!WORLD_BOUNDS || !WORLD_BOUNDS->valid) return {};
+        try {
+            const auto &b = *WORLD_BOUNDS;
+            const auto lo = world_chunks::cell_at(b.min_x, b.min_z, CHUNK_SIZE);
+            const auto hi = world_chunks::cell_at(b.max_x, b.max_z, CHUNK_SIZE);
+            return std::max(world_chunks::ring(center, lo), world_chunks::ring(center, hi));
+        } catch (const std::runtime_error &) { return {}; }
+    }
+
     static uint32_t ring_limit(world_chunks::Cell center)
     {
-        if (!WORLD_BOUNDS || !WORLD_BOUNDS->valid) return CHUNK_RADIUS;
-        const auto &b = *WORLD_BOUNDS;
-        const auto lo = world_chunks::cell_at(b.min_x, b.min_z, CHUNK_SIZE);
-        const auto hi = world_chunks::cell_at(b.max_x, b.max_z, CHUNK_SIZE);
-        const auto needed = std::max({uint64_t(2), world_chunks::ring(center, lo),
-                                     world_chunks::ring(center, hi)});
-        return uint32_t(std::min<uint64_t>(CHUNK_RADIUS, needed));
+        const auto needed = world_radius(center);
+        return needed ? uint32_t(std::min<uint64_t>(CHUNK_RADIUS, std::max<uint64_t>(2u, *needed))) : CHUNK_RADIUS;
+    }
+
+    static bool world_fully_covered(ChunkWindow window)
+    {
+        const auto needed = world_radius(window.cell);
+        return needed && *needed <= window.radius;
+    }
+
+    static ChunkWindow next_chunk_window(world_chunks::Cell player)
+    {
+        // Once every authored placement is covered, no camera movement can
+        // reveal an unloaded object. Keep the final renderer immutable.
+        if (world_fully_covered(ACTIVE_WINDOW) && ACTIVE_WINDOW.radius <= CHUNK_RADIUS)
+            return ACTIVE_WINDOW;
+        return world_chunks::next_window(ACTIVE_WINDOW, player, ring_limit(ACTIVE_WINDOW.cell));
     }
 
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {})
@@ -144,7 +165,7 @@ namespace init
                     if (!reader)
                         reader = std::make_shared<openusd::RegionalReader>(path.c_str());
                     scene = std::make_shared<model::Scene>(reader,
-                        region_for(window, size), previous, checkpoint);
+                        region_for(window, size), previous, checkpoint, size);
                 } else {
                     scene = std::make_shared<model::Scene>(path);
                 }
@@ -153,7 +174,7 @@ namespace init
                     spawn = reader->suggest_start();
                     window.cell = world_chunks::cell_at(spawn[0], spawn[2], size);
                     scene = std::make_shared<model::Scene>(reader, region_for(window, size),
-                        nullptr, checkpoint);
+                        nullptr, checkpoint, size);
                     scene->prepare();
                 }
                 checkpoint();
@@ -311,7 +332,9 @@ namespace renderer
             draw->AddLine(project(a, za), project(b, zb), color, thickness);
         };
         const int radius = int(std::min(8u, std::max(2u, init::CHUNK_RADIUS)));
-        for (int dz = -radius; dz <= radius; ++dz) for (int dx = -radius; dx <= radius; ++dx) {
+        for (int layer = radius; layer >= 0; --layer)
+        for (int dz = -layer; dz <= layer; ++dz) for (int dx = -layer; dx <= layer; ++dx) {
+            if (std::max(std::abs(dx), std::abs(dz)) != layer) continue;
             const world_chunks::Cell cell{player.x + dx, player.z + dz};
             const auto ring = world_chunks::ring(cell, player);
             const bool resident = init::ACTIVE_WINDOW.contains(cell);
@@ -369,6 +392,7 @@ namespace renderer
             ImGui::Text("Loaded ring: c%u | target c%u", init::ACTIVE_WINDOW.radius,
                 init::ring_limit(init::ACTIVE_WINDOW.cell));
             ImGui::Text("Window cells: %llu", (unsigned long long)init::ACTIVE_WINDOW.count());
+            if (init::world_fully_covered(init::ACTIVE_WINDOW)) ImGui::TextUnformatted("Authored world covered");
             ImGui::Text("c0: %s | c1: %s", init::ACTIVE_WINDOW.contains(cell) ? "loaded" : "pending",
                 init::ACTIVE_WINDOW.covers({cell, 1u}) ? "loaded" : "pending");
             ImGui::Checkbox("Chunk borders", &init::SHOW_CHUNK_BORDERS);
@@ -679,12 +703,12 @@ static void service_world_region()
     const auto pos = ::renderer::CAMERA->pos;
     const auto player = world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE);
     const auto limit = ring_limit(ACTIVE_WINDOW.cell);
-    const ChunkWindow target = world_chunks::next_window(ACTIVE_WINDOW, player, limit);
+    const ChunkWindow target = next_chunk_window(player);
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
     if (FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
     if (REGION_JOB.valid() && REGION_CANCEL &&
-        !world_chunks::can_publish(ACTIVE_WINDOW, REQUEST_WINDOW, player, limit))
+        (target == ACTIVE_WINDOW || !world_chunks::can_publish(ACTIVE_WINDOW, REQUEST_WINDOW, player, limit)))
         REGION_CANCEL->store(true, std::memory_order_relaxed);
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -694,7 +718,7 @@ static void service_world_region()
             WORLD_BOUNDS = prepared.world_bounds;
             // A useful in-flight ring remains useful after a small movement.
             // The old coverage is kept until the candidate can cover c0/c1.
-            if (world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
+            if (target != ACTIVE_WINDOW && world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
@@ -758,8 +782,7 @@ static void service_world_region()
     // This is the only normal load trigger: desired integer cell/window
     // differs from the committed one. No camera-distance threshold.
     // Recompute after publication: a one-cell catch-up can now expand.
-    const ChunkWindow next_target = world_chunks::next_window(
-        ACTIVE_WINDOW, player, ring_limit(ACTIVE_WINDOW.cell));
+    const ChunkWindow next_target = next_chunk_window(player);
     if (!REGION_JOB.valid() && next_target != ACTIVE_WINDOW &&
         (!FAILED_WINDOW || *FAILED_WINDOW != next_target))
         request_region(next_target, {pos.x, pos.y, pos.z});
