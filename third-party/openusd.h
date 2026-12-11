@@ -77,6 +77,10 @@ public:
     std::array<float, 3> suggest_start() const;
     PlacementBounds world_bounds() const;
     void release_stage();
+    // Load only payloads whose conservative bounds can intersect this region.
+    // Unknown bounds and prototype dependencies are always included.
+    uint64_t prepare_region(const Region &region,
+                            const std::function<void()> &checkpoint = {});
     void stream(const Region &region, const MeshReceiver &mesh_receiver,
                 const InstanceReceiver &instance_receiver,
                 const AssemblyReceiver &assembly_receiver,
@@ -1350,7 +1354,7 @@ namespace openusd
         }
     }
 
-    static UsdStageRefPtr open_scene_stage(const char *path)
+    static UsdStageRefPtr open_scene_stage(const char *path, bool complete = true)
     {
         if (!path || !*path) throw std::runtime_error("A USD scene path is required");
         const std::filesystem::path file(path);
@@ -1362,9 +1366,10 @@ namespace openusd
                 "GLB is an interchange format. Convert the scene to USD before runtime loading.");
 
         UsdStageRefPtr stage = UsdStage::Open(
-            std::filesystem::absolute(file).string(), UsdStage::LoadAll);
+            std::filesystem::absolute(file).string(), UsdStage::LoadNone);
         if (!stage)
             throw std::runtime_error("OpenUSD could not open scene: " + file.string());
+        if (complete) stage->Load(); // explicit offline/full-scene import only
         return stage;
     }
 
@@ -1372,8 +1377,14 @@ namespace openusd
         std::string path;
         UsdStageRefPtr stage;
         detail::StageIndex index;
-        explicit Impl(const char *p) : path(p), stage(open_scene_stage(p)) {}
-        void ensure_stage() { if (!stage) stage = open_scene_stage(path.c_str()); }
+        uint64_t revision = 1u;
+        explicit Impl(const char *p) : path(p), stage(open_scene_stage(p, false)) {}
+        void ensure_stage() {
+            if (!stage) {
+                stage = open_scene_stage(path.c_str(), false);
+                ++revision;
+            }
+        }
     };
     RegionalReader::RegionalReader(const char *path)
         : _impl(std::make_shared<Impl>(path)) {}
@@ -1381,7 +1392,96 @@ namespace openusd
     {
         _impl->index = detail::StageIndex{};
         _impl->stage = UsdStageRefPtr{};
+        ++_impl->revision;
     }
+
+    uint64_t RegionalReader::prepare_region(const Region &region,
+                                           const std::function<void()> &checkpoint)
+    {
+        _impl->ensure_stage();
+        auto &stage = _impl->stage;
+        auto cancel = [&] { if (checkpoint) checkpoint(); };
+        auto invalidate = [&] {
+            _impl->index = detail::StageIndex{};
+            ++_impl->revision;
+        };
+        // Opening with LoadNone avoids composing every payload upfront.
+        // Payloads with no trustworthy authored model extents must be loaded
+        // conservatively; references are composed by USD independently.
+        for (;;) {
+            cancel();
+            const auto paths = stage->FindLoadable();
+            SdfPathSet unloaded;
+            for (const auto &path : paths) {
+                auto prim = stage->GetPrimAtPath(path);
+                if (prim && !prim.IsLoaded()) unloaded.insert(path);
+            }
+            if (unloaded.empty()) break;
+            SdfPathSet dependencies;
+            if (region.radius > 0.) {
+                // A prototype can reside far from its instancer. Do not
+                // spatially reject a payload required by a composed instancer.
+                for (const auto &prim : UsdPrimRange(
+                         stage->GetPseudoRoot(), UsdTraverseInstanceProxies())) {
+                    if (UsdGeomPointInstancer instancer{prim}; instancer) {
+                        SdfPathVector targets;
+                        instancer.GetPrototypesRel().GetTargets(&targets);
+                        dependencies.insert(targets.begin(), targets.end());
+                    }
+                }
+            }
+            UsdGeomXformCache xforms(UsdTimeCode::Default());
+            const auto conversion = detail::scene_conversion(stage);
+            SdfPathSet entering;
+            for (const auto &path : unloaded) {
+                cancel();
+                bool needed = !(region.radius > 0.);
+                for (const auto &target : dependencies)
+                    if (target.HasPrefix(path) || path.HasPrefix(target)) {
+                        needed = true;
+                        break;
+                    }
+                if (!needed) {
+                    const auto prim = stage->GetPrimAtPath(path);
+                    const auto attr = prim.GetAttribute(TfToken("extentsHint"));
+                    VtVec3fArray extents;
+                    bool known = attr && attr.HasAuthoredValueOpinion() &&
+                        attr.Get(&extents, UsdTimeCode::Default()) &&
+                        extents.size() >= 2u && extents.size() % 2u == 0u;
+                    GfRange3d range;
+                    if (known) {
+                        const auto &values = std::as_const(extents);
+                        for (size_t i = 0; i < values.size(); i += 2u) {
+                            const auto &lo = values[i], &hi = values[i+1u];
+                            for (unsigned axis = 0; axis < 3u; ++axis)
+                                known = known && std::isfinite(lo[axis]) &&
+                                    std::isfinite(hi[axis]) && lo[axis] <= hi[axis];
+                            if (!known) break;
+                            range.UnionWith(GfRange3d(GfVec3d(lo), GfVec3d(hi)));
+                        }
+                    }
+                    const auto box = known ? detail::placement_bounds(range,
+                        xforms.GetLocalToWorldTransform(prim) * conversion) : PlacementBounds{};
+                    needed = !box.valid || intersects(region, box);
+                }
+                if (needed) entering.insert(path);
+            }
+            if (entering.empty()) break;
+            // Do not load descendants blindly: newly revealed nested payloads
+            // are tested on the next iteration. Reset cached prim handles
+            // before composition changes, including cancellation/error paths.
+            invalidate();
+            stage->LoadAndUnload(entering, SdfPathSet{}, UsdLoadWithoutDescendants);
+            for (const auto &path : entering) {
+                const auto prim = stage->GetPrimAtPath(path);
+                if (prim && !prim.IsLoaded())
+                    throw std::runtime_error("Could not load USD payload: " + path.GetString());
+            }
+            std::fprintf(stderr, "[usd] composed %zu entering/dependency payloads\n", entering.size());
+        }
+        return _impl->revision;
+    }
+
     std::array<float, 3> RegionalReader::suggest_start() const
     {
         _impl->ensure_stage();
