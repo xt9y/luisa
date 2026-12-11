@@ -66,7 +66,7 @@ using BoundsReceiver = std::function<void(const PlacementBounds &)>;
 struct ImportObserver {
     // done/total are actual source groups, not elapsed-time estimates.
     std::function<void(const char *, uint64_t, uint64_t, uint64_t, uint64_t)> progress;
-    // phase 0: discovered, 1: compiled, 2: no geometry.
+    // phase 0: discovered, 1: compiled, 2: no geometry, 3: estimated owner cell.
     std::function<void(double, double, unsigned)> placement;
 };
 class RegionalReader {
@@ -76,6 +76,7 @@ public:
     explicit RegionalReader(const char *path);
     std::array<float, 3> suggest_start() const;
     PlacementBounds world_bounds() const;
+    void release_stage();
     void stream(const Region &region, const MeshReceiver &mesh_receiver,
                 const InstanceReceiver &instance_receiver,
                 const AssemblyReceiver &assembly_receiver,
@@ -876,6 +877,37 @@ namespace openusd
             }
 
             groups_total = index.meshes.size() + index.instancers.size();
+            // The whole-world view gets an inexpensive map before any mesh
+            // compilation. Mesh origins are exact; point locations are
+            // estimates until prototype transforms are evaluated. Never use
+            // this visualization-only prepass to reject geometry.
+            if (observer && observer->placement && !bounded_region) {
+                uint64_t mapped = 0u;
+                observer->progress ? observer->progress("Mapping source placement origins", mapped, groups_total, 0u, 0u) : void();
+                for (const auto &prim : index.meshes) {
+                    check_cancel();
+                    const auto world = xforms.GetLocalToWorldTransform(prim) * conversion;
+                    observe(world, 3u);
+                    if ((++mapped & 63u) == 0u) observer->progress ? observer->progress("Mapping source placement origins", mapped, groups_total, 0u, 0u) : void();
+                }
+                for (const auto &instancer : index.instancers) {
+                    check_cancel();
+                    VtVec3fArray point_positions;
+                    if (instancer.GetPositionsAttr().Get(&point_positions, UsdTimeCode::Default())) {
+                        const auto mask = instancer.ComputeMaskAtTime(UsdTimeCode::Default());
+                        const auto world = xforms.GetLocalToWorldTransform(instancer.GetPrim()) * conversion;
+                        const auto &points = std::as_const(point_positions);
+                        for (size_t i = 0; i < points.size(); ++i) {
+                            if ((i & 4095u) == 0u) check_cancel();
+                            if (mask.size() == points.size() && !mask[i]) continue;
+                            const auto p = world.Transform(GfVec3d(points[i]));
+                            observer->placement(p[0], p[2], 3u);
+                        }
+                    }
+                    ++mapped;
+                    if (observer->progress) observer->progress("Mapping source placement origins", mapped, groups_total, 0u, 0u);
+                }
+            }
             report("Importing meshes");
             for (const UsdPrim &prim : index.meshes) {
                 check_cancel();
@@ -1260,14 +1292,22 @@ namespace openusd
     }
 
     struct RegionalReader::Impl {
+        std::string path;
         UsdStageRefPtr stage;
         detail::StageIndex index;
-        explicit Impl(const char *path) : stage(open_scene_stage(path)) {}
+        explicit Impl(const char *p) : path(p), stage(open_scene_stage(p)) {}
+        void ensure_stage() { if (!stage) stage = open_scene_stage(path.c_str()); }
     };
     RegionalReader::RegionalReader(const char *path)
         : _impl(std::make_shared<Impl>(path)) {}
+    void RegionalReader::release_stage()
+    {
+        _impl->index = detail::StageIndex{};
+        _impl->stage = UsdStageRefPtr{};
+    }
     std::array<float, 3> RegionalReader::suggest_start() const
     {
+        _impl->ensure_stage();
         // Only used when an unspecified origin contains no supported mesh.
         // Authored extents hints can avoid evaluating the full world bound.
         UsdGeomBBoxCache cache(UsdTimeCode::Default(),
@@ -1287,6 +1327,7 @@ namespace openusd
 
     PlacementBounds RegionalReader::world_bounds() const
     {
+        _impl->ensure_stage();
         UsdGeomBBoxCache cache(UsdTimeCode::Default(),
             {UsdGeomTokens->default_, UsdGeomTokens->render,
              UsdGeomTokens->proxy, UsdGeomTokens->guide}, true, true);
@@ -1307,6 +1348,7 @@ namespace openusd
         if (!mesh_receiver || !instance_receiver || !assembly_receiver ||
             !assembly_instance_receiver)
             throw std::runtime_error("USD regional receivers must all be provided");
+        _impl->ensure_stage();
         (void)detail::import_stage(_impl->stage, &mesh_receiver, &instance_receiver,
             &assembly_receiver, &assembly_instance_receiver, &region,
             &bounds_receiver, exclude, &_impl->index, &checkpoint, observer);
