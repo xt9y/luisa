@@ -53,6 +53,7 @@ struct Config {
     uint32_t angular_order=4;
     uint32_t shadow_page_budget_mib=32;
     uint32_t max_iterations=32;
+    uint32_t refinement_ray_budget=750000;
     double residual_tolerance=1.e-4;
     uint32_t visibility_budget_mib=512;
 };
@@ -60,7 +61,8 @@ struct Stats {
     uint64_t triangles=0, samples=0, overflow_columns=0, dropped_pairs=0, dropped_patches=0;
     uint32_t directions=0, patches=0, native_patches=0, coefficients=0, max_probe=1;
     uint64_t coverage_seeds=0, seed_budget_misses=0, seed_subdivision_limits=0, unresolved_seeds=0;
-    uint64_t geometry_supports=0;
+    uint64_t geometry_supports=0,integrated_seeds=0,refinement_rays=0,refinement_unmapped=0,refinement_skipped=0;
+    uint64_t scaled_rows=0;
     double geometry_area=0.,projected_area=0.;
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
     uint64_t visibility_triangles=0,visibility_bytes=0;
@@ -184,6 +186,41 @@ struct Visibility {
         std::vector<uint32_t>().swap(order);std::vector<uint32_t>().swap(remap);
         build_node(0u,uint32_t(triangles.size()),std::max(cell*2.e-6,1.e-8));
         return true;
+    }
+    struct CpuHit { double distance; V normal; uint32_t material=invalid; bool hit=false; };
+    CpuHit trace_cpu(V o,V d,double limit,double eps,bool any_hit=false)const{
+        CpuHit result{limit,{},invalid,false};
+        if(nodes.empty())return result;
+        auto safe=[](double x){return std::abs(x)<1.e-15?std::copysign(1.e-15,x):x;};
+        V inv{1./safe(d.x),1./safe(d.y),1./safe(d.z)};
+        for(uint32_t node=0;node<nodes.size()/2u;){
+            const auto &lo=nodes[node*2u],&hi=nodes[node*2u+1u];
+            V l{(lo.x-o.x)*inv.x,(lo.y-o.y)*inv.y,(lo.z-o.z)*inv.z};
+            V h{(hi.x-o.x)*inv.x,(hi.y-o.y)*inv.y,(hi.z-o.z)*inv.z};
+            V mn=low(l,h),mx=high(l,h);
+            double t0=std::max({mn.x,mn.y,mn.z,eps}),t1=std::min({mx.x,mx.y,mx.z,result.distance});
+            if(t0>t1){node=lo.w<0.f?node+1u:uint32_t(hi.w);continue;}
+            if(lo.w<0.f){
+                uint32_t first=uint32_t(-lo.w)-1u,count=uint32_t(hi.w);
+                for(uint32_t k=0;k<count;++k){
+                    const auto &t=triangles[first+k];
+                    V a=point(vertices[t.x]),e1=point(vertices[t.y])-a,e2=point(vertices[t.z])-a;
+                    V h=cross(d,e2);double det=dot(e1,h);
+                    if(std::abs(det)<1.e-20)continue;
+                    V q=o-a;double u=dot(q,h)/det;
+                    if(u< -1.e-9||u>1.+1.e-9)continue;
+                    V r=cross(q,e1);double v=dot(d,r)/det;
+                    if(v< -1.e-9||u+v>1.+1.e-9)continue;
+                    double z=dot(e2,r)/det;
+                    if(z<=eps||z>=result.distance)continue;
+                    V normal=unit(cross(e1,e2));if(dot(normal,d)>0.)normal=normal*(-1.);
+                    result={z,normal,t.w,true};
+                    if(any_hit)return result;
+                }
+            }
+            ++node;
+        }
+        return result;
     }
     size_t bytes()const{
         return vertices.size()*sizeof(float4)+triangles.size()*sizeof(uint4)+nodes.size()*sizeof(float4);
@@ -338,7 +375,9 @@ struct Transport {
                     uint64_t id=(uint64_t(tri.material)<<32)|k;
                     auto found=ids.find(id);
                     if(found!=ids.end()){
-                        t.patches[found->second].geometry_area+=area;continue;
+                        auto &existing=t.patches[found->second];
+                        if(existing.geometry_area==0.&&area>0.){existing.anchor=p-t.lo;existing.anchor_normal=nn;}
+                        existing.geometry_area+=area;continue;
                     }
                     if(t.patches.size()>=config.max_patches){++t.stats.seed_budget_misses;continue;}
                     uint32_t i=uint32_t(t.patches.size());
@@ -574,6 +613,110 @@ struct Transport {
             // A geometry/coverage failure must not masquerade as working GI.
             throw std::runtime_error("GST: no resolved surface footprints in imported scene");
         }
+        // Deterministic targeted quadrature for positive-area supports that
+        // were missed by the global projected sweep. Promote only supports
+        // for which a bounded geometric integration was actually performed.
+        // Reciprocal weights are stored once; later row limiting is symmetric.
+        t.stats.visibility_available=build_visibility(t.visibility,t.lo,t.cell,
+            size_t(config.visibility_budget_mib)*1048576u);
+        t.stats.visibility_triangles=t.visibility.triangles.size();
+        t.stats.visibility_bytes=t.visibility.bytes();
+        if(t.stats.visibility_available){
+            std::vector<uint32_t> candidates;
+            for(uint32_t i=0;i<t.patches.size();++i)
+                if(t.patches[i].area==0.&&t.patches[i].geometry_area>0.)candidates.push_back(i);
+            std::sort(candidates.begin(),candidates.end(),[&](uint32_t a,uint32_t b){
+                const double x=t.patches[a].geometry_area,y=t.patches[b].geometry_area;
+                return x==y?a<b:x>y;
+            });
+            // Reserve enough rays for the worst-case 12 + 27 + four sun queries.
+            const uint32_t promoted_count=std::min(uint32_t(candidates.size()),config.refinement_ray_budget/43u);
+            t.stats.refinement_skipped=candidates.size()-promoted_count;
+            std::vector<uint8_t> promoted(t.patches.size(),0);
+            for(uint32_t j=0;j<promoted_count;++j){
+                uint32_t i=candidates[j];auto &p=t.patches[i];
+                p.area=p.geometry_area;p.position_sum=p.anchor*p.area;
+                p.normal_sum=p.anchor_normal*p.area;promoted[i]=1;
+            }
+            const double eps=std::max(t.cell*1.e-5,1.e-7),limit=std::sqrt(dot(t.hi-t.lo,t.hi-t.lo))+t.cell*2.;
+            const std::array<double,2> x2{-1./std::sqrt(3.),1./std::sqrt(3.)};
+            const std::array<double,3> x3{-std::sqrt(3./5.),0.,std::sqrt(3./5.)};
+            const std::array<double,3> w3{5./9.,8./9.,5./9.};
+            for(uint32_t j=0;j<promoted_count;++j){
+                uint32_t i=candidates[j];auto &p=t.patches[i];
+                V origin=p.anchor+p.anchor_normal*(eps*3.);
+                struct DirectionHit {uint32_t id;double weight;};
+                std::vector<DirectionHit> samples;samples.reserve(27);
+                auto integrate=[&](uint32_t order){
+                    samples.clear();double total=0.;
+                    for(uint32_t chart=0;chart<3u;++chart)
+                    for(uint32_t a=0;a<order;++a)for(uint32_t b=0;b<order;++b){
+                        double x=order==2u?x2[a]:x3[a],y=order==2u?x2[b]:x3[b];
+                        double wa=order==2u?1.:w3[a],wb=order==2u?1.:w3[b];
+                        V d=chart==0?V{1.,x,y}:chart==1?V{x,1.,y}:V{x,y,1.};
+                        double l2=dot(d,d);d=unit(d);
+                        double cosine=dot(d,p.anchor_normal);
+                        if(cosine<0.){d=d*(-1.);cosine=-cosine;}
+                        double w=wa*wb*cosine/(pi*l2*std::sqrt(l2));
+                        total+=w;uint32_t target=invalid;
+                        if(w>1.e-12){
+                            ++t.stats.refinement_rays;
+                            auto hit=t.visibility.trace_cpu(origin,d,limit,eps*.1);
+                            if(hit.hit){
+                                V q=origin+d*hit.distance+t.lo;
+                                auto found=ids.find((uint64_t(hit.material)<<32)|t.key(q,axis(hit.normal),hit.normal));
+                                if(found!=ids.end()&&t.patches[found->second].area>0.)target=found->second;
+                                else ++t.stats.refinement_unmapped;
+                            }
+                        }
+                        samples.push_back({target,w});
+                    }
+                    return total;
+                };
+                double total=integrate(2u);
+                bool discontinuity=false;
+                for(const auto &q:samples)if(q.id!=samples.front().id){discontinuity=true;break;}
+                if(discontinuity)total=integrate(3u);
+                if(total>0.)for(const auto &q:samples){
+                    if(q.id==invalid||q.weight<=0.)continue;
+                    // If both endpoints were refined, average their independent
+                    // quadratures rather than counting the connection twice.
+                    double w=p.area*q.weight/total;
+                    if(promoted[q.id])w*=.5;
+                    // exchange() doubles diagonal projected pairs; a single
+                    // receiver quadrature should contribute its own weight.
+                    exchange(i,q.id,w);
+                }
+                // Independent direct injection for newly integrated supports.
+                p.sun=0.;
+                for(const auto &solar:t.solar_projections){
+                    double cosine=dot(p.anchor_normal,solar.d);
+                    if(cosine<=0.)continue;
+                    ++t.stats.refinement_rays;
+                    if(!t.visibility.trace_cpu(origin,solar.d,limit,eps*.1,true).hit)
+                        p.sun+=p.area*cosine/(4.*pi);
+                }
+                ++t.stats.integrated_seeds;
+            }
+            std::fprintf(stderr,"GST: integrated %llu missed supports with %llu bounded adaptive rays; %llu deferred, %llu unmapped hits\n",
+                (unsigned long long)t.stats.integrated_seeds,(unsigned long long)t.stats.refinement_rays,
+                (unsigned long long)t.stats.refinement_skipped,(unsigned long long)t.stats.refinement_unmapped);
+        }
+        // Enforce the row bound without destroying reciprocity. Scaling one
+        // undirected exchange by min(endpoint factors) bounds both rows.
+        // This is a conservative correction, not an exact integration proof.
+        std::vector<double> row_mass(t.patches.size(),0.);
+        for(auto [k,w]:edges){
+            uint32_t a=uint32_t(k>>32),b=uint32_t(k);
+            row_mass[a]+=w;if(a!=b)row_mass[b]+=w;
+        }
+        for(uint32_t i=0;i<row_mass.size();++i){
+            if(row_mass[i]>t.patches[i].area&&row_mass[i]>0.){
+                row_mass[i]=t.patches[i].area/row_mass[i];++t.stats.scaled_rows;
+            }else row_mass[i]=1.;
+        }
+        for(auto &[k,w]:edges)w*=std::min(row_mass[uint32_t(k>>32)],row_mass[uint32_t(k)]);
+        std::vector<double>().swap(row_mass);
         // Native supports must occupy the first contiguous range for the
         // repair pass. Reindex edges after the geometry-first integration.
         std::vector<uint32_t> remap(t.patches.size());
@@ -656,10 +799,6 @@ struct Transport {
         // If a scene exceeds it, the old projected visibility remains explicit;
         // never advertise exact visibility when the original model is absent.
         std::vector<std::pair<uint64_t,double>>().swap(sorted);
-        t.stats.visibility_available=build_visibility(t.visibility,t.lo,t.cell,
-            size_t(config.visibility_budget_mib)*1048576u);
-        t.stats.visibility_triangles=t.visibility.triangles.size();
-        t.stats.visibility_bytes=t.visibility.bytes();
         std::fprintf(stderr,"GST: model visibility %s, %llu triangles, %.2f MiB\n",
             t.stats.visibility_available?"enabled":"UNAVAILABLE (budget or empty geometry)",
             (unsigned long long)t.stats.visibility_triangles,
