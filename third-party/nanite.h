@@ -12196,6 +12196,7 @@ struct Scene {
     };
     std::vector<BasicDraw> basic_draws;
     std::vector<float4> basic_instance_bounds;
+    std::vector<float4> basic_local_cluster_bounds;
     std::vector<float> basic_instance_scales;
     std::vector<uint> basic_voxel_cluster_base;
     std::vector<uint4> basic_voxel_words;
@@ -16303,6 +16304,86 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         submitted_triangles+=d.triangles*d.instances.size();
         padded_triangles+=uint64_t(d.cluster_count)*LANES*d.instances.size();
     }
+    // Keep LOD selection on complete prototype cuts. For large cuts,
+    // subdivide only the raster submission, never the selected topology.
+    // Extra instance-list storage and draw fanout are strictly bounded.
+    const bool cluster_batching=!env_enabled("NANITE_BASIC_REFERENCE")&&
+        !env_enabled("NANITE_BASIC_NO_CLUSTER_CULL")&&
+        scene.basic_local_cluster_bounds.size()==records.size();
+    constexpr uint extra_draw_limit=2048u;
+    constexpr uint extra_slot_limit=4u*1024u*1024u;
+    uint extra_draws=0u,extra_slots=0u;
+    std::vector<uint> raster_args_cpu,split_batch_ids;
+    std::vector<uint4> raster_batch_meta_cpu;
+    std::vector<float4> raster_batch_bounds_cpu;
+    std::vector<uint64_t> raster_triangle_cost;
+    for(uint draw=0u;draw<scene.basic_draws.size();++draw) {
+        const auto &d=scene.basic_draws[draw];
+        const uint n=narrow(scene.basic_draws[d.source_draw].instances.size());
+        const uint original_base=draw_base_cpu[draw];
+        uint batches=1u;
+        if(cluster_batching&&d.cluster_count>16u) {
+            const uint desired=1u+(d.cluster_count-1u)/8u;
+            const uint slots_left=extra_slot_limit-extra_slots;
+            const uint by_memory=n?slots_left/n:0u;
+            batches=std::max(1u,std::min({desired,1u+extra_draw_limit-extra_draws,by_memory}));
+        }
+        if(batches>1u) {
+            extra_draws+=batches-1u;
+            extra_slots+=batches*n;
+        }
+        uint vertex=args[draw*4u+2u];
+        uint consumed=0u;
+        for(uint b=0u;b<batches;++b) {
+            const uint count=d.cluster_count/batches+uint(b<d.cluster_count%batches);
+            const uint begin=d.first_cluster+consumed;
+            consumed+=count;
+            uint base=original_base;
+            if(batches>1u) {
+                base=narrow(instances.size());
+                require(uint64_t(base)+n<=INVALID,"Basic raster batch instance range exceeded");
+                instances.resize(size_t(base)+n,0u);
+            }
+            uint verts=0u;
+            std::array<double,3> lo,hi;
+            lo.fill(std::numeric_limits<double>::infinity());
+            hi.fill(-std::numeric_limits<double>::infinity());
+            for(uint j=begin;j<begin+count;++j) {
+                records[j].y=base;
+                verts+=records[j].z*3u;
+                if(batches>1u) {
+                    const auto sphere=scene.basic_local_cluster_bounds[j];
+                    const double c[3]={sphere.x,sphere.y,sphere.z};
+                    for(unsigned k=0;k<3;++k) {
+                        lo[k]=std::min(lo[k],c[k]-double(sphere.w));
+                        hi[k]=std::max(hi[k],c[k]+double(sphere.w));
+                    }
+                }
+            }
+            float4 bound=f4(0.f,0.f,0.f,0.f);
+            if(batches>1u) {
+                const float x=float((lo[0]+hi[0])*.5),y=float((lo[1]+hi[1])*.5),z=float((lo[2]+hi[2])*.5);
+                double radius=0.;
+                for(uint j=begin;j<begin+count;++j) {
+                    const auto sphere=scene.basic_local_cluster_bounds[j];
+                    const double dx=double(sphere.x)-x,dy=double(sphere.y)-y,dz=double(sphere.z)-z;
+                    radius=std::max(radius,std::sqrt(dx*dx+dy*dy+dz*dz)+double(sphere.w));
+                }
+                const double pad=1.e-4+1.e-6*std::max({radius,std::abs(double(x)),std::abs(double(y)),std::abs(double(z))});
+                bound=f4(x,y,z,float(radius+pad));
+                split_batch_ids.push_back(narrow(raster_batch_meta_cpu.size()));
+            }
+            raster_batch_bounds_cpu.push_back(bound);
+            raster_batch_meta_cpu.push_back(u4(draw,base,original_base,uint(batches>1u)));
+            raster_args_cpu.insert(raster_args_cpu.end(),{verts,batches>1u?0u:args[draw*4u+1u],vertex,0u});
+            raster_triangle_cost.push_back(verts/3u);
+            vertex+=verts;
+        }
+        require(consumed==d.cluster_count&&vertex==args[draw*4u+2u]+args[draw*4u],"Invalid basic raster partition");
+    }
+    const uint raster_batch_count=narrow(raster_batch_meta_cpu.size());
+    const uint split_batch_count=narrow(split_batch_ids.size());
+    require(uint64_t(instances.size())+triangles.size()<=INVALID,"Basic raster address range exceeded");
     const uint triangle_offset=narrow(instances.size());
     const uint input_count=narrow(source_cpu.size());
     auto source_instances=upload(gpu,upload_stream,source_cpu);
@@ -16311,6 +16392,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     auto raster_list=upload(gpu,upload_stream,records);
     auto instance_ids=upload(gpu,upload_stream,instances);
     auto draw_args=upload(gpu,upload_stream,args);
+    auto raster_args=upload(gpu,upload_stream,raster_args_cpu);
+    auto raster_batch_meta=upload(gpu,upload_stream,raster_batch_meta_cpu);
+    auto raster_batch_bounds=upload(gpu,upload_stream,raster_batch_bounds_cpu);
+    auto split_batches=upload(gpu,upload_stream,split_batch_ids);
+    std::fprintf(stderr,"[basic] %u raster batches (%u spatially culled), %.2f MiB extra instance lists\n",
+        raster_batch_count,split_batch_count,double(extra_slots)*sizeof(uint)/1048576.);
     std::fprintf(stderr,"[basic] %u draws in one render pass; %llu source triangles/frame; %llu padded triangles eliminated; %zu unique triangle IDs\n",
         draw_count,(unsigned long long)submitted_triangles,
         (unsigned long long)(padded_triangles-submitted_triangles),triangles.size());
@@ -16399,7 +16486,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             luisa::vector<RasterMesh> meshes;
             meshes.emplace_back(luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
             commands << std::move(launcher).draw_indirect_batch(std::move(meshes),
-                draw_args.view(), draw_count, 4u*sizeof(uint32_t), format,
+                raster_args.view(), raster_batch_count, 4u*sizeof(uint32_t), format,
                 Viewport{0u, 0u, width, height}, state, &depth, target.view());
         };
         auto pyramid=[&]{
@@ -16430,15 +16517,21 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
                 prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
         }
+        if(culling) {
+            commands << prepare_raster_batches().dispatch(raster_batch_count);
+            if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up).dispatch(split_batch_count*64u);
+        }
         draw();
-        if(measure)commands << snapshot_counts(false).dispatch(draw_count);
+        if(measure)commands << snapshot_counts(false).dispatch(std::max(draw_count,raster_batch_count));
         if(occlusion) {
             if(history_valid) {
                 pyramid();
                 commands << reset_draws().dispatch(draw_count);
                 commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
+                commands << prepare_raster_batches().dispatch(raster_batch_count);
+                if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up).dispatch(split_batch_count*64u);
                 draw();
-                if(measure)commands << snapshot_counts(true).dispatch(draw_count);
+                if(measure)commands << snapshot_counts(true).dispatch(std::max(draw_count,raster_batch_count));
             }
             pyramid();
             history_valid=true;previous=camera;
@@ -16455,12 +16548,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 std::chrono::steady_clock::now()-started).count();
             sum_ms+=ms;max_ms=std::max(max_ms,ms);
             if(++sample_count==120u) {
-                std::vector<uint> counts(draw_count);
-                stream << profile_counts.copy_to(counts.data()) << synchronize();
+                std::vector<uint> counts(draw_count),batch_counts(raster_batch_count);
+                stream << profile_counts.copy_to(counts.data())
+                       << raster_profile_counts.copy_to(batch_counts.data()) << synchronize();
                 uint64_t drawn=0u,visible_instances=0u;
-                for(uint i=0u;i<draw_count;++i) {
-                    drawn+=triangle_cost[i]*counts[i];visible_instances+=counts[i];
-                }
+                for(uint i=0u;i<draw_count;++i)visible_instances+=counts[i];
+                for(uint i=0u;i<raster_batch_count;++i)drawn+=raster_triangle_cost[i]*batch_counts[i];
                 std::fprintf(stderr,"[basic-profile] mean %.3f ms, max %.3f ms, submitted %llu / %llu resident triangles; %llu / %u instances\n",
                     sum_ms/sample_count,max_ms,(unsigned long long)drawn,(unsigned long long)submitted_triangles,
                     (unsigned long long)visible_instances,input_count);
