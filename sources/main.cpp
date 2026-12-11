@@ -235,6 +235,63 @@ namespace init
                 std::chrono::steady_clock::now() - begin).count());
     }
 
+    struct ArchiveDeferred : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
+    static bool archive_deferred(const std::string &path, const std::string &source, float size) {
+        const auto marker = path + ".deferred";
+        std::error_code ec;
+        const auto marked = std::filesystem::last_write_time(marker, ec);
+        if (ec) return false;
+        const auto modified = std::filesystem::last_write_time(source, ec);
+        if (ec || modified > marked) return false;
+        std::ifstream in(marker);
+        uint32_t version{};
+        float stored_size{};
+        std::string stored_source;
+        in >> version >> stored_size;
+        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        std::getline(in, stored_source);
+        return bool(in) && version == world_archive::version &&
+            stored_size == archive_cell_size(size) && stored_source == source;
+    }
+
+    static void auto_cook_world_archive(const std::string &source, const std::string &path,
+                                       float size, const std::function<void()> &checkpoint,
+                                       const std::shared_ptr<loading::Progress> &progress) {
+        if (archive_deferred(path, source, size))
+            throw ArchiveDeferred("Previous automatic archive cook exceeded its startup budget");
+        // Full-world USD conversion is not a prerequisite for playing.
+        // On very large worlds stop automatic cooking before it causes
+        // sustained memory pressure, and use the existing bounded importer.
+        // An explicit offline build remains available without this guard.
+        const auto begin = std::chrono::steady_clock::now();
+        auto last_check = begin - std::chrono::seconds(1);
+        std::string limit;
+        auto bounded_checkpoint = [&] {
+            checkpoint();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_check < std::chrono::milliseconds(100)) return;
+            last_check = now;
+            const double mib = loading::memory_mib();
+            if (mib >= 3072.0) limit = "3 GiB process footprint";
+            else if (now - begin >= std::chrono::seconds(15)) limit = "15 second startup budget";
+            if (!limit.empty()) throw ArchiveDeferred("Automatic archive cook exceeded " + limit);
+        };
+        try {
+            cook_world_archive(source, path, size, bounded_checkpoint, progress);
+        } catch (...) {
+            if (limit.empty()) throw;
+            // Do not retry the same oversized world on every launch.
+            // Source/version changes or an explicit offline cook supersede this.
+            std::ofstream out(path + ".deferred", std::ios::trunc);
+            out << world_archive::version << ' ' << archive_cell_size(size) << '\n'
+                << source << '\n';
+            throw ArchiveDeferred("Automatic archive cook exceeded " + limit);
+        }
+    }
+
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {},
                                bool full_world = false)
     {
@@ -293,7 +350,7 @@ namespace init
                         if (!std::filesystem::is_regular_file(path))
                             throw std::runtime_error("Archive missing or incompatible and source USD is unavailable");
                         progress->report("Preparing world archive (first run or changed source)");
-                        cook_world_archive(path, archive_path, size, checkpoint, progress);
+                        auto_cook_world_archive(path, archive_path, size, checkpoint, progress);
                     }
                     checkpoint();
                     progress->report("Mapping compiled Nanite world");
@@ -1126,6 +1183,14 @@ static void service_world_region()
             }
         } catch (const world_chunks::Cancelled &) {
             REGION_STATUS = "Superseded chunk request cancelled";
+        } catch (const ArchiveDeferred &error) {
+            // No renderer exists yet. The next request below imports c0
+            // directly and expands only the player-centered working set.
+            ARCHIVE_MODE = false;
+            FULL_WORLD_MODE = FULL_WORLD_STARTUP = false;
+            FAILED_WINDOW.reset();
+            REGION_STATUS = std::string(error.what()) + "; switching to regional streaming";
+            std::fprintf(stderr, "[archive] %s\n", REGION_STATUS.c_str());
         } catch (const std::exception &error) {
             FAILED_WINDOW = REQUEST_WINDOW;
             REGION_STATUS = std::string("Chunk load failed: ") + error.what();
