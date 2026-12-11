@@ -2,12 +2,17 @@
 // Native, versioned runtime archive. Generated offline by the same Luisa
 // build; it is not an interchange format. Only load trusted local archives.
 // Include after NANITE_IMPLEMENTATION so the frozen scene types are available.
+#include <array>
 #include <bit>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -77,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 1u;
+    inline constexpr uint32_t version = 2u;
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -113,6 +118,18 @@ namespace world_archive {
         template<class T, class F> void seq(std::vector<T> &v, F f) {
             scalar(uint64_t(v.size()));
             for (auto &item : v) f(*this, item);
+        }
+        template<class T> void placements(std::vector<T> &owned, std::span<const T> &mapped) {
+            static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 64u);
+            const auto view = mapped.empty() ? std::span<const T>{owned} : mapped;
+            scalar(uint64_t(view.size()));
+            const auto pos = out.tellp();
+            check(pos >= std::streampos(0), "Cannot align archived placement array");
+            const auto offset = uint64_t(std::streamoff(pos));
+            const size_t padding = (alignof(T) - offset % alignof(T)) % alignof(T);
+            const std::array<unsigned char, 64> zeros{};
+            bytes(zeros.data(), padding);
+            bytes(view.data(), view.size_bytes());
         }
         void page(Page &p) {
             values(p.count, p.depth, p.pinned);
@@ -162,6 +179,16 @@ namespace world_archive {
             v.resize(n);
             for (auto &item : v) f(*this, item);
         }
+        template<class T> void placements(std::vector<T> &owned, std::span<const T> &mapped) {
+            static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 64u);
+            const auto n = count(sizeof(T));
+            const auto address = reinterpret_cast<uintptr_t>(p);
+            const size_t padding = (alignof(T) - address % alignof(T)) % alignof(T);
+            take(padding);
+            const auto *src = take(n * sizeof(T));
+            owned.clear();
+            mapped = std::span<const T>{reinterpret_cast<const T *>(src), n};
+        }
         void page(Page &p) {
             values(p.count, p.depth, p.pinned);
             const auto n = count(1u);
@@ -204,7 +231,10 @@ namespace world_archive {
                  v.proxy_source_error, v.proxy_only);
     }
     template<class A> void chunk(A &a, Chunk &v) {
-        a.vec(v.instances); a.vec(v.assemblies);
+        a.placements(v.instances, v.mapped_instances);
+        a.placements(v.assemblies, v.mapped_assemblies);
+        a.vec(v.archive_candidate_bounds);
+        a.scalar(v.archive_aggregate_bounds);
         a.values(v.aggregate_instance, v.aggregate_assembly, v.aggregate_error,
                  v.aggregate_proxy_bytes, v.output_part_bound, v.group_state_bound,
                  v.root_work_bound, v.aggregate_output_part_bound,
@@ -243,6 +273,9 @@ namespace world_archive {
         try {
             Writer w(temporary);
             w.scalar(magic); w.scalar(version); w.scalar(abi);
+            for (auto &chunk : source.data->chunks)
+                build_candidate_block_bounds(*source.data, chunk,
+                    chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
             scene(w, *source.data);
             w.out.flush(); check(bool(w.out), "Archive flush failed");
             w.out.close(); check(bool(w.out), "Archive close failed");
@@ -263,8 +296,7 @@ namespace world_archive {
         check(std::endian::native == std::endian::little, "Archive requires little endian");
         auto mapping = map(path);
         Reader r{mapping.data, mapping.size};
-        uint64_t m{}; uint32_t v{}; decltype(abi) const *unused = nullptr;
-        (void)unused;
+        uint64_t m{}; uint32_t v{};
         std::array<uint32_t, abi.size()> stamp{};
         r.values(m, v, stamp);
         check(m == magic && v == version && stamp == abi,
