@@ -11777,6 +11777,7 @@ struct Asset {
     uint page_base = 0;
     uint material = INVALID;
     bool double_sided = false;
+    bool voxel_proxy = false;
 
     float4 color = luisa::make_float4(.7f, .7f, .7f, 1.f);
     float3 bounds_min = luisa::make_float3(std::numeric_limits<float>::max());
@@ -14279,6 +14280,156 @@ static bool proxy_coverage_matches(const ProxyCoverage &source,
     return true;
 }
 
+// Conservative surface voxelization: rasterize triangle/box overlap into a
+// bounded grid, OR-reduce the occupancy pyramid, and greedily mesh exposed
+// faces. This runs on unique prototypes, never on every world placement.
+// The resulting geometry uses the same Nanite pages/rasterizer as meshes.
+struct VoxelSurface {
+    std::vector<float> positions;
+    std::vector<uint> indices;
+    float error{};
+};
+static VoxelSurface build_voxel_surface(const std::vector<float> &positions,
+                                        const std::vector<uint> &indices) {
+    constexpr int fine = 16;
+    constexpr size_t max_tests = 1000000u;
+    const size_t triangles = indices.size()/3u;
+    if (triangles < 128u || positions.empty()) return {};
+    const size_t target = std::min<size_t>(2048u, triangles/2u);
+    using V = std::array<double,3>;
+    V lo{DBL_MAX,DBL_MAX,DBL_MAX}, hi{-DBL_MAX,-DBL_MAX,-DBL_MAX};
+    for (uint id : indices) for (int a=0;a<3;++a) {
+        const double v = positions[size_t(id)*3u+a];
+        lo[a]=std::min(lo[a],v); hi[a]=std::max(hi[a],v);
+    }
+    const double cell = std::max({hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2]})/(fine-2);
+    if (!(cell>1.e-10) || !std::isfinite(cell)) return {};
+    for (double &v : lo) v-=cell*.5;
+    auto idx=[](int n,int x,int y,int z){return size_t((z*n+y)*n+x);};
+    auto dot=[](V a,V b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];};
+    auto sub=[](V a,V b){return V{a[0]-b[0],a[1]-b[1],a[2]-b[2]};};
+    auto cross=[](V a,V b){return V{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};};
+    std::vector<uint8_t> voxels(fine*fine*fine,0u);
+    size_t tests=0;
+    for (size_t t=0;t<indices.size();t+=3u) {
+        V p[3];
+        for (int j=0;j<3;++j) for (int a=0;a<3;++a)
+            p[j][a]=(double(positions[size_t(indices[t+j])*3u+a])-lo[a])/cell;
+        int mn[3],mx[3];
+        for (int a=0;a<3;++a) {
+            mn[a]=std::clamp(int(std::floor(std::min({p[0][a],p[1][a],p[2][a]})-1.e-8)),0,fine-1);
+            mx[a]=std::clamp(int(std::floor(std::max({p[0][a],p[1][a],p[2][a]})+1.e-8)),0,fine-1);
+        }
+        // Three coordinate axes are covered by the triangle AABB.
+        // Test the plane normal and the nine edge-cross-box axes.
+        const V e[3]={sub(p[1],p[0]),sub(p[2],p[1]),sub(p[0],p[2])};
+        V axes[10]; axes[0]=cross(e[0],e[1]);
+        for(int j=0;j<3;++j) for(int a=0;a<3;++a) {
+            V basis{}; basis[a]=1.;
+            axes[1+j*3+a]=cross(e[j],basis);
+        }
+        struct Interval{V axis;double low,high,r;};
+        Interval intervals[10]; int used=0;
+        for(const auto &a:axes) {
+            const double norm=std::abs(a[0])+std::abs(a[1])+std::abs(a[2]);
+            if(norm<1.e-14) continue;
+            const double x=dot(a,p[0]),y=dot(a,p[1]),z=dot(a,p[2]);
+            intervals[used++]={a,std::min({x,y,z}),std::max({x,y,z}),norm*(.5+1.e-8)};
+        }
+        for(int z=mn[2];z<=mx[2];++z) for(int y=mn[1];y<=mx[1];++y) for(int x=mn[0];x<=mx[0];++x) {
+            if(++tests>max_tests) return {};
+            auto &occupied=voxels[idx(fine,x,y,z)];
+            if(occupied) continue;
+            const V c{double(x)+.5,double(y)+.5,double(z)+.5};
+            bool hit=true;
+            for(int i=0;i<used;++i) {
+                const auto &v=intervals[i];
+                const double middle=dot(v.axis,c);
+                if(v.low>middle+v.r || v.high<middle-v.r){hit=false;break;}
+            }
+            if(hit) occupied=1u;
+        }
+    }
+    // Try fine-to-coarse occupancy levels. Never remove an occupied child
+    // during reduction. Choose the finest level that earns its memory cost.
+    for(int n=fine;n>=4;n/=2) {
+        const double step=cell*double(fine/n);
+        auto solid=[&](int x,int y,int z) {
+            return x>=0&&y>=0&&z>=0&&x<n&&y<n&&z<n&&voxels[idx(n,x,y,z)]!=0;
+        };
+        // Distance from an occupied cell to the exposed boundary. Needed
+        // because an occupied interior cell may not have an exposed face.
+        std::vector<int> depth(voxels.size(),-1);
+        std::vector<size_t> queue;
+        queue.reserve(voxels.size());
+        for(int z=0;z<n;++z) for(int y=0;y<n;++y) for(int x=0;x<n;++x) if(solid(x,y,z)) {
+            if(!solid(x-1,y,z)||!solid(x+1,y,z)||!solid(x,y-1,z)||!solid(x,y+1,z)||!solid(x,y,z-1)||!solid(x,y,z+1)) {
+                const auto i=idx(n,x,y,z);depth[i]=0;queue.push_back(i);
+            }
+        }
+        int max_depth=0;
+        for(size_t h=0;h<queue.size();++h) {
+            const size_t i=queue[h]; const int x=int(i%n),y=int(i/n%n),z=int(i/(n*n));
+            for(int axis=0;axis<3;++axis) for(int sign:{-1,1}) {
+                int p[3]={x,y,z};p[axis]+=sign;
+                if(!solid(p[0],p[1],p[2])) continue;
+                const size_t j=idx(n,p[0],p[1],p[2]);
+                if(depth[j]>=0) continue;
+                depth[j]=depth[i]+1;max_depth=std::max(max_depth,depth[j]);queue.push_back(j);
+            }
+        }
+        VoxelSurface out;
+        out.error=float((double(max_depth)+2.)*std::sqrt(3.)*step);
+        std::vector<uint> vertices(size_t(n+1)*(n+1)*(n+1),INVALID);
+        auto vertex=[&](const std::array<int,3> &p) {
+            uint &id=vertices[idx(n+1,p[0],p[1],p[2])];
+            if(id==INVALID) {
+                id=uint(out.positions.size()/3u);
+                for(int a=0;a<3;++a) out.positions.push_back(float(lo[a]+p[a]*step));
+            }
+            return id;
+        };
+        bool over=false;
+        for(int axis=0;axis<3&&!over;++axis) for(int sign:{-1,1}) {
+            const int u=(axis+1)%3,v=(axis+2)%3;
+            for(int layer=0;layer<n&&!over;++layer) {
+                std::vector<uint8_t> mask(size_t(n)*n,0u);
+                for(int j=0;j<n;++j) for(int i=0;i<n;++i) {
+                    int p[3]{};p[axis]=layer;p[u]=i;p[v]=j;
+                    if(!solid(p[0],p[1],p[2]))continue;
+                    p[axis]+=sign;
+                    if(!solid(p[0],p[1],p[2]))mask[size_t(j)*n+i]=1u;
+                }
+                for(int j=0;j<n&&!over;++j) for(int i=0;i<n;++i) {
+                    if(!mask[size_t(j)*n+i])continue;
+                    int w=1,h=1;
+                    while(i+w<n&&mask[size_t(j)*n+i+w])++w;
+                    while(j+h<n) {
+                        bool ok=true;for(int k=0;k<w;++k)if(!mask[size_t(j+h)*n+i+k]){ok=false;break;}
+                        if(!ok)break;++h;
+                    }
+                    for(int a=0;a<h;++a)for(int b=0;b<w;++b)mask[size_t(j+a)*n+i+b]=0u;
+                    if(out.indices.size()/3u+2u>target){over=true;break;}
+                    std::array<int,3> p{};p[axis]=layer+(sign>0);p[u]=i;p[v]=j;
+                    const uint a=vertex(p);p[u]+=w;const uint b=vertex(p);
+                    p[v]+=h;const uint c=vertex(p);p[u]-=w;const uint d=vertex(p);
+                    if(sign>0)out.indices.insert(out.indices.end(),{a,b,c,a,c,d});
+                    else out.indices.insert(out.indices.end(),{a,c,b,a,d,c});
+                }
+            }
+            if(over)break;
+        }
+        if(!over&&!out.indices.empty())return out;
+        if(n==4)break;
+        const int half=n/2;
+        std::vector<uint8_t> coarse(size_t(half)*half*half,0u);
+        for(int z=0;z<n;++z)for(int y=0;y<n;++y)for(int x=0;x<n;++x)
+            if(solid(x,y,z))coarse[idx(half,x/2,y/2,z/2)]=1u;
+        voxels.swap(coarse);
+    }
+    return {};
+}
+
 static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *input = nullptr) {
     // Source asset IDs are global; newly compiled proxy IDs belong to the
     // output scene. Isolating these lets each chunk build independently.
@@ -14296,9 +14447,10 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *
         assembly.root_work_count += part_root_work;
     }
 
-    // A one-part assembly already has its own virtualized mesh LOD.
-    // Rebuilding a second triangle hierarchy cannot reduce placement work.
-    if (assembly.parts.size() == 1u) return;
+    // One-part prototypes may benefit from a voxel shell, but never
+    // duplicate their original triangle hierarchy as a triangle proxy.
+    const bool single_part = assembly.parts.size() == 1u;
+    if (single_part && (input || env_enabled("NANITE_DISABLE_VOXEL_LOD"))) return;
     size_t input_triangles = 0u;
     constexpr size_t max_prototype_triangles = 65536u;
     for (const auto &part : assembly.parts) {
@@ -14429,6 +14581,17 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *
     for (auto &[key, input] : inputs) {
         (void)key;
         if (input.indices.empty()) continue;
+        VoxelSurface voxel;
+        if (!env_enabled("NANITE_DISABLE_VOXEL_LOD"))
+            voxel = build_voxel_surface(input.positions, input.indices);
+        const bool voxelized = !voxel.indices.empty();
+        if (single_part && !voxelized) return;
+        if (voxelized) {
+            input.positions = std::move(voxel.positions);
+            input.indices = std::move(voxel.indices);
+            input.has_normals = input.has_uvs = false;
+            input.normals.clear(); input.uvs.clear();
+        }
 
         const size_t source_triangle_count = input.indices.size() / 3u;
         const float simplification_error_scale =
@@ -14441,6 +14604,10 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *
         std::vector<uint> simplified_indices(input.indices.size());
         float simplification_error_relative = 0.f;
         size_t simplified_index_count = 0u;
+        if (voxelized) {
+            simplified_indices = input.indices;
+            simplified_index_count = simplified_indices.size();
+        } else {
         const bool guard_coverage = !env_enabled("NANITE_PROXY_LEGACY");
         const auto source_coverage = guard_coverage
             ? proxy_coverage(input.positions, input.indices.data(), input.indices.size())
@@ -14484,8 +14651,9 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *
             simplified_index_count = input.indices.size();
             simplification_error_relative = 0.f;
         }
+        }
         simplified_indices.resize(simplified_index_count);
-        const float simplification_error_world =
+        const float simplification_error_world = voxelized ? voxel.error :
             simplification_error_relative * simplification_error_scale;
         require(std::isfinite(simplification_error_world) &&
                     simplification_error_world >= 0.f,
@@ -14524,6 +14692,7 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *
         std::copy_n(input.color, 4u, mesh.base_color);
 
         Asset proxy = cluster(mesh, scene, false);
+        proxy.voxel_proxy = voxelized;
         assembly.proxy_source_error = std::max(
             assembly.proxy_source_error, input.source_error +
                 simplification_error_world + proxy.root_error);
