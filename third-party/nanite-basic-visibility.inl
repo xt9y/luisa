@@ -239,7 +239,10 @@
     });
     auto deferred=gpu.create_buffer<uint>(input_count);
     std::vector<uint4> mip_cpu;
-    uint mip_words=0u,mw=width,mh=height,scale=1u;
+    // A conservative 2x2 maximum-depth base saves the full-resolution
+    // HZB level and its separate reduction dispatch. Pixel-sized queries
+    // remain conservative because each base texel includes every source pixel.
+    uint mip_words=0u,mw=(width+1u)/2u,mh=(height+1u)/2u,scale=2u;
     for(;;) {
         mip_cpu.push_back(u4(mip_words,mw,mh,scale));mip_words+=mw*mh;
         if(mw==1u&&mh==1u)break;
@@ -248,10 +251,16 @@
     const uint mip_count=narrow(mip_cpu.size());
     auto mip_info=upload(gpu,upload_stream,mip_cpu);
     auto hzb=gpu.create_buffer<uint>(mip_words);
-    auto hzb_base=gpu.compile<1>([&] {
-        UInt i=dispatch_id().x;
-        if_(i>=pixels,[&]{return_();});
-        hzb->write(i,target->read(make_uint2(i%width,i/width)).y);
+    auto hzb_base=gpu.compile<2>([&] {
+        UInt2 xy=dispatch_id().xy();
+        UInt4 dst=mip_info->read(0u);
+        if_((xy.x>=dst.y)|(xy.y>=dst.z),[&]{return_();});
+        UInt value=0u;
+        for(uint y=0;y<2u;++y)for(uint x=0;x<2u;++x) {
+            UInt2 p=xy*2u+make_uint2(x,y);
+            if_((p.x<width)&(p.y<height),[&]{value=max(value,target->read(p).y);});
+        }
+        hzb->write(xy.y*dst.y+xy.x,value);
     });
     auto hzb_reduce=gpu.compile<2>([&](UInt level) {
         UInt4 src=mip_info->read(level-1u),dst=mip_info->read(level);
