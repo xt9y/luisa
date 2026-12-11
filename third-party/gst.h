@@ -33,7 +33,7 @@ using luisa::make_uint4;
 constexpr uint32_t invalid = UINT32_MAX;
 constexpr uint32_t beam_branch=UINT32_MAX-1u;
 constexpr double pi = 3.14159265358979323846;
-constexpr uint32_t spatial_samples = 12u;
+constexpr uint32_t spatial_samples = 16u;
 constexpr uint32_t group_bit=0x80000000u;
 
 struct V {
@@ -89,7 +89,8 @@ struct Stats {
     uint64_t visibility_triangles=0,visibility_bytes=0;
     bool visibility_available=false;
     double max_row=0.,mean_escape=0.,mean_missing=0.,mean_compression_l1=0.,max_row_closure=0.;
-    uint64_t compressed_rows=0,correction_rays=0,correction_nodes=0;
+    uint64_t compressed_rows=0,correction_rays=0,correction_nodes=0,correction_solar_rays=0,pilot_rays=0;
+    double mean_compression_radiance=0.;
     double physical_residual_rms=0.,physical_residual_se=0.,correction_rms=0.;
     bool gradients_active=false;
     uint64_t detail_rays=0,detail_shadow_rays=0,detail_cells=0,detail_candidates=0;
@@ -117,12 +118,35 @@ struct Projection {
         p=p-center; return {dot(p,u),dot(p,v),dot(p,d)};
     }
 };
+// Compact actual-surface reservoir with octahedral normals.
+struct SurfaceSite {
+    float x=0.f,y=0.f,z=0.f;uint32_t normal_bits=0u;
+    V position()const{return {x,y,z};}
+    V normal()const{
+        double a=double(normal_bits&65535u)/32767.5-1.,b=double(normal_bits>>16u)/32767.5-1.;
+        double c=1.-std::abs(a)-std::abs(b);
+        if(c<0.){
+            double old=a;a=std::copysign(1.-std::abs(b),a);b=std::copysign(1.-std::abs(old),b);
+        }
+        return unit({a,b,c});
+    }
+    static SurfaceSite make(V p,V n){
+        double scale=1./std::max(std::abs(n.x)+std::abs(n.y)+std::abs(n.z),1.e-30);
+        double a=n.x*scale,b=n.y*scale;
+        if(n.z<0.){
+            double old=a;a=std::copysign(1.-std::abs(b),a);b=std::copysign(1.-std::abs(old),b);
+        }
+        auto encode=[](double v){return uint32_t(std::lround(std::clamp(v*.5+.5,0.,1.)*65535.));};
+        return {float(p.x),float(p.y),float(p.z),encode(a)|(encode(b)<<16u)};
+    }
+};
+static_assert(sizeof(SurfaceSite)==16u);
 struct Patch {
     uint32_t key,material;
     double area=0.,geometry_area=0.;
     V position_sum{},normal_sum{},anchor{},anchor_normal{};
     double anchor_weight=0.;
-    std::array<float4,spatial_samples> points{},point_normals{};
+    std::array<SurfaceSite,spatial_samples> points{};
     uint32_t samples=0;
 };
 
@@ -877,7 +901,7 @@ struct Transport {
                         for(uint32_t k=0;k<spatial_samples;++k){
                             uint32_t h=hash(serial+k*0x9e3779b9u,id+1u);
                             if(serial==1u||double(h)/4294967296.<w/patch.geometry_area){
-                                patch.points[k]=vec4(p-t.lo);patch.point_normals[k]=vec4(nn);
+                                patch.points[k]=SurfaceSite::make(p-t.lo,nn);
                             }
                         }
                     }
@@ -961,8 +985,42 @@ struct Transport {
         if(uint64_t(config.refinement_ray_budget)<6ull*n)throw std::runtime_error("GST requires at least six rays per receiver node");
         const uint64_t construction_budget=config.physical_correction&&config.max_iterations?
             std::max<uint64_t>(6ull*n,uint64_t(config.refinement_ray_budget)*2u/3u):config.refinement_ray_budget;
-        const uint32_t ray_base=uint32_t(std::min<uint64_t>(12u,construction_budget/n));
-        const uint64_t extra_rays=construction_budget-uint64_t(ray_base)*n;
+        // Independent geometric pilot measures nearby visibility changes.
+        // Its rays are charged to the same construction budget.
+        const uint32_t pilot=construction_budget>=16ull*n?4u:0u;
+        const uint64_t main_budget=construction_budget-uint64_t(pilot)*n;
+        const uint32_t ray_base=uint32_t(std::min<uint64_t>(12u,main_budget/n));
+        const uint64_t extra_rays=main_budget-uint64_t(ray_base)*n;
+        std::vector<double> sample_importance(n);
+        next_node.store(0);
+        auto pilot_rows=[&]{
+            for(;;){
+                uint32_t first=next_node.fetch_add(32u);if(first>=n)break;
+                for(uint32_t i=first;i<std::min(n,first+32u);++i){
+                    auto &p=t.patches[i];double near=0.,variation=0.,last=-1.;
+                    double scale=std::max(t.cell*.02,std::sqrt(p.area));
+                    for(uint32_t j=0;j<pilot;++j){
+                        const auto &site=p.points[j];
+                        V normal=site.normal(),o=site.position()+normal*(eps*3.);
+                        V tangent=unit(cross(std::abs(normal.y)>.9?V{1,0,0}:V{0,1,0},normal));
+                        V bitangent=cross(normal,tangent);
+                        double phi=2.*pi*(double(j)*.25+double(hash(p.material+1u,0xa9d342efu))/4294967296.);
+                        V d=unit(tangent*(.70710678118*std::cos(phi))+bitangent*(.70710678118*std::sin(phi))+normal*.70710678118);
+                        auto h=t.visibility.trace_cpu(o,d,limit,eps*.1);
+                        double value=h.hit?1./(1.+h.distance/scale):0.;
+                        near=std::max(near,value);
+                        if(last>=0.)variation=std::max(variation,std::abs(value-last));
+                        last=value;
+                    }
+                    sample_importance[i]=p.area*(1.+3.*near+4.*variation);
+                }
+            }
+        };
+        threads.clear();
+        for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(pilot_rows);
+        pilot_rows();for(auto &thread:threads)thread.join();
+        double total_samples=0.;for(double v:sample_importance)total_samples+=v;
+        t.stats.pilot_rays=uint64_t(pilot)*n;
         // Shared same-chart, same-side far-field groups. No near-field
         // interaction is replaced by a group on geometric grounds alone.
         struct Group {V center{};double radius=0.,area=0.;};
@@ -987,7 +1045,7 @@ struct Transport {
                 g.center=g.center*(1./g.area);
                 for(size_t j=begin;j<end;++j){
                     uint32_t i=order[j].second;auto &p=t.patches[i];
-                    for(const auto &q:p.points){V d=Visibility::point(q)-g.center;g.radius=std::max(g.radius,std::sqrt(dot(d,d)));}
+                    for(const auto &q:p.points){V d=q.position()-g.center;g.radius=std::max(g.radius,std::sqrt(dot(d,d)));}
                     parent[i]=id;t.block_nodes.push_back(i);t.block_weights.push_back(float(p.area/g.area));
                 }
                 groups.push_back(g);t.block_row.push_back(uint32_t(t.block_nodes.size()));
@@ -1017,7 +1075,7 @@ struct Transport {
                 for(uint32_t i=first;i<std::min(n,first+32u);++i){
                     const auto &p=t.patches[i];
                     uint32_t quota=offsets[i+1u]-offsets[i];
-                    uint32_t count=ray_base+uint32_t(std::min(500.,std::floor(double(extra_rays)*p.area/mass)));
+                    uint32_t count=ray_base+uint32_t(std::min(500.,std::floor(double(extra_rays)*sample_importance[i]/std::max(total_samples,1.e-30))));
                     t.integration_count[i]=count;
                     // Divide directions into interleaved spatial samples;
                     // stratify radius over the whole hemisphere at each site.
@@ -1034,8 +1092,8 @@ struct Transport {
                     auto fract=[](double x){return x-std::floor(x);};
                     for(uint32_t j=0;j<count;++j){
                         uint32_t sample=j%(spatial_samples/2u),angular=j/(spatial_samples/2u);
-                        V normal=unit(Visibility::point(p.point_normals[sample]));
-                        V origin=Visibility::point(p.points[sample])+normal*(eps*3.);
+                        V normal=p.points[sample].normal();
+                        V origin=p.points[sample].position()+normal*(eps*3.);
                         V tangent=unit(cross(std::abs(normal.y)>.9?V{1,0,0}:V{0,1,0},normal));
                         V bitangent=cross(normal,tangent);
                         // A progressive two-dimensional low-discrepancy
@@ -1172,7 +1230,7 @@ struct Transport {
         t.stats.far_blocks=groups.size();t.stats.compressed_pairs=grouped_links.load();
         t.stats.mean_escape=escaped_mass/mass;t.stats.mean_missing=missing_mass/mass;
         t.stats.mean_compression_l1=compression_mass/mass;
-        t.stats.integrated_seeds=n;t.stats.refinement_rays=rays.load();
+        t.stats.integrated_seeds=n;t.stats.refinement_rays=rays.load()+t.stats.pilot_rays;
         t.stats.solar_quadrature_rays=solar_rays.load();
         t.stats.refinement_unmapped=unmapped.load();t.stats.compressed_rows=compressed.load();
         std::fprintf(stderr,"GST: max receiver row mass closure error %.8g\n",t.stats.max_row_closure);
@@ -1507,7 +1565,7 @@ public:
                     for(uint32_t k=0;k<size;++k){
                         uint32_t i=candidates[start+k];id[k]=i;
                         const auto &p=t.patches[i];
-                        for(uint32_t j=0;j<sites;++j){pos[k*sites+j]=p.points[j+sites];nor[k*sites+j]=p.point_normals[j+sites];}
+                        for(uint32_t j=0;j<sites;++j){pos[k*sites+j]=vec4(p.points[j+sites].position());nor[k*sites+j]=vec4(p.points[j+sites].normal());}
                         double best=0.;guide[k]=make_float4(0.f);
                         for(uint32_t j=t.row[i];j<t.row[i+1u];++j){
                             uint32_t target=t.col[j];
