@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 6u; // region payload ranges and world HLOD graph
+    inline constexpr uint32_t version = 7u; // HLOD root residency and independent payload ranges
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -144,7 +144,7 @@ namespace world_archive {
             payload_bytes(view.data(), view.size_bytes());
         }
         void page(Page &p) {
-            values(p.count, p.depth, p.pinned);
+            values(p.count, p.depth, p.pinned, p.world_pinned);
             scalar(uint64_t(p.bytes_size()));
             scalar(payload_offset());
             payload_bytes(p.bytes_data(), p.bytes_size());
@@ -210,7 +210,7 @@ namespace world_archive {
             mapped = std::span<const T>{reinterpret_cast<const T *>(src), size_t(n)};
         }
         void page(Page &p) {
-            values(p.count, p.depth, p.pinned);
+            values(p.count, p.depth, p.pinned, p.world_pinned);
             uint64_t n{}, offset{};
             values(n, offset);
             check(p.count != 0u && n != 0u && n <= std::numeric_limits<size_t>::max(),
@@ -258,6 +258,7 @@ namespace world_archive {
         a.vec(v.archive_candidate_bounds);
         a.scalar(v.archive_aggregate_bounds);
         a.vec(v.world_children);
+        a.vec(v.archive_root_meshes);
         a.values(v.aggregate_instance, v.aggregate_assembly, v.aggregate_error,
                  v.aggregate_proxy_bytes, v.output_part_bound, v.group_state_bound,
                  v.root_work_bound, v.aggregate_output_part_bound,
@@ -301,9 +302,26 @@ namespace world_archive {
             w.payload_scalar(source.data->spatial_chunk_size);
             const auto offset_field = w.payload_offset();
             w.payload_scalar(uint64_t(0));
-            for (auto &chunk : source.data->chunks)
+            for (auto &chunk : source.data->chunks) {
                 build_candidate_block_bounds(*source.data, chunk,
                     chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
+                // Deduplicate asset references, not authored instances. The
+                // list is used only for coarse-to-fine residency transitions.
+                if (chunk.world_children.empty() && !source.data->world_roots.empty()) {
+                    std::set<uint> meshes;
+                    for (const auto &instance : chunk.instances_view())
+                        meshes.insert(instance.mesh);
+                    std::set<uint> assemblies;
+                    for (const auto &instance : chunk.assemblies_view())
+                        assemblies.insert(instance.assembly);
+                    for (uint id : assemblies) {
+                        const auto &a = source.data->assemblies[id];
+                        for (const auto &part : a.parts) meshes.insert(part.mesh);
+                        for (const auto &part : a.proxy_parts) meshes.insert(part.mesh);
+                    }
+                    chunk.archive_root_meshes.assign(meshes.begin(), meshes.end());
+                }
+            }
             scene(w, *source.data);
             w.out.flush(); check(bool(w.out), "Archive flush failed");
             w.out.close(); check(bool(w.out), "Archive close failed");
@@ -407,6 +425,15 @@ namespace world_archive {
                 incoming[root] = 1u;
             }
             for (auto v : incoming) check(v == 1u, "Unreachable HLOD region");
+        }
+        for (const auto &chunk : s.chunks)
+            for (uint mesh : chunk.archive_root_meshes)
+                check(mesh < s.assets.size(), "Invalid region root asset ID");
+        size_t pinned_bytes = 0u;
+        for (const auto &page : s.pages) if (page.world_pinned) {
+            check(page.pinned && page.count <= (8u*1024u*1024u - pinned_bytes) /
+                (WORDS_PER_CLUSTER * sizeof(uint4)), "Invalid world root page budget");
+            pinned_bytes += size_t(page.count) * WORDS_PER_CLUSTER * sizeof(uint4);
         }
         for (const auto &asset : s.assets)
             check(asset.page_base <= s.pages.size() &&
