@@ -12193,7 +12193,17 @@ struct Scene {
         uint cut_count=1u;
         uint source_draw=INVALID;
         uint kind{}; // triangle or directional-coverage brick cut
+        uint dag_group=INVALID,dag_child=INVALID;
+        bool adaptive_source=false;
     };
+    struct BasicDagGroup {
+        float4 bounds;
+        float error{};
+        uint page{},source{},depth{},parent_first{},parent_count{},state_base{};
+    };
+    std::vector<BasicDagGroup> basic_dag_groups;
+    std::vector<uint> basic_dag_parents;
+    uint basic_dag_state_count{};
     std::vector<BasicDraw> basic_draws;
     std::vector<float4> basic_instance_bounds;
     std::vector<float4> basic_local_cluster_bounds;
@@ -16322,7 +16332,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         const uint n=narrow(scene.basic_draws[d.source_draw].instances.size());
         const uint original_base=draw_base_cpu[draw];
         uint batches=1u;
-        if(cluster_batching&&d.cluster_count>16u) {
+        if(cluster_batching&&!d.adaptive_source&&d.dag_group==INVALID&&d.cluster_count>16u) {
             const uint desired=1u+(d.cluster_count-1u)/8u;
             const uint slots_left=extra_slot_limit-extra_slots;
             const uint by_memory=n?slots_left/n:0u;
