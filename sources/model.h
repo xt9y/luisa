@@ -58,6 +58,8 @@ namespace model
         std::map<std::string, uint32_t> _material_ids;
         std::map<AssemblyKey, uint32_t> _assembly_ids;
         std::vector<Placement> _placements;
+        // Exact old->new compiled mesh IDs for GPU page migration.
+        std::vector<uint32_t> _previous_mesh_remap;
         std::shared_ptr<const Scene> _previous;
         std::function<void()> _checkpoint;
         size_t _retained{}, _added{}, _reused_meshes{}, _reused_chunks{};
@@ -318,6 +320,7 @@ namespace model
                 }
             }
             checkpoint();
+            _previous_mesh_remap = std::move(old_mesh);
             _nanite = std::move(built);
             _previous.reset();
             _path.clear();
@@ -342,6 +345,7 @@ namespace model
         size_t added() const noexcept { return _added; }
         size_t reused_meshes() const noexcept { return _reused_meshes; }
         size_t reused_chunks() const noexcept { return _reused_chunks; }
+        const std::vector<uint32_t> &previous_mesh_remap() const noexcept { return _previous_mesh_remap; }
         Scene(Scene &&) noexcept = default;
         Scene &operator=(Scene &&) noexcept = default;
         Scene(const Scene &) = delete;
