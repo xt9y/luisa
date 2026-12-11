@@ -288,7 +288,16 @@ namespace renderer
             }
             return visibility.finish(cell);
         };
-        const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit, build_visibility);
+        gst::Config transport_config;
+        if(const char *v=std::getenv("GST_TRANSPORT_RAYS")){
+            char *end=nullptr;
+            unsigned long long count=std::strtoull(v,&end,10);
+            if(end!=v&&*end=='\0'&&count>=6000000ull&&count<=512000000ull)
+                transport_config.refinement_ray_budget=uint32_t(count);
+        }
+        if(const char *v=std::getenv("GST_FIRST_BOUNCE_ONLY");v&&v[0]=='1')
+            transport_config.max_iterations=0u;
+        const auto transport = gst::Transport::build(lo, hi, std::move(materials), visit, build_visibility,transport_config);
         GI = std::make_unique<gst::Gpu>(init::GPU, init::STREAM, transport);
         std::fprintf(stderr, "GST: %.2f MiB device payload (chart P1 diffuse transport)\n",
                      double(GI->device_bytes()) / 1048576.);
@@ -652,7 +661,7 @@ namespace renderer
     struct ReferenceViews {
         bool ready=false,diff_ready=false,valid=false,running=false,matched=true,gst_valid=false;
         bool cached_matched=true,matched_ready=false,nanite_ready=false,geometry_ready=false;
-        bool exact_direct=false,cached_exact_direct=false;
+        bool exact_direct=false,cached_exact_direct=false,final_gather=false,cached_final_gather=false;
         using GeometryShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
         GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
@@ -824,16 +833,19 @@ namespace renderer
                         if_(bias>0.f,[&]{heat=lcompute::make_float3(s,0.f,0.f);});
                     });
                     if_(kind==3u,[&]{heat=lcompute::make_float3(clamp(sqrt(se2)*gain,0.f,1.f));});
+                    if_(kind==5u,[&]{Float3 c=max(a,lcompute::make_float3(0.f));heat=pow(c/(1.f+c),lcompute::make_float3(1.f/2.2f));});
+                    if_(kind==6u,[&]{Float3 c=max(b,lcompute::make_float3(0.f));heat=pow(c/(1.f+c),lcompute::make_float3(1.f/2.2f));});
                     out.write(xy,lcompute::make_float4(heat,1.f));
                 });
                 diff_ready=true;
             }
-            if(!gst_valid||cached_matched!=matched||cached_exact_direct!=exact_direct||(!matched&&cached_lod!=init::NANITE->config.lod_pixels)){
+            if(!gst_valid||cached_matched!=matched||cached_exact_direct!=exact_direct||cached_final_gather!=final_gather||(!matched&&cached_lod!=init::NANITE->config.lod_pixels)){
                 if(matched){
                     const auto vis=nanite_get_buffers(init::NANITE->renderer);
                     if(!matched_ready){
                         auto &gi=*GI;
-                        matched_shader=init::GPU.compile<2>([&,vis](lcompute::ImageFloat gd,lcompute::ImageFloat giout,
+                        const bool gather=final_gather;
+                        matched_shader=init::GPU.compile<2>([&,vis,gather](lcompute::ImageFloat gd,lcompute::ImageFloat giout,
                             lcompute::Float4 eye,lcompute::Float4 fwd,lcompute::Float4 right,lcompute::Float4 up,
                             lcompute::Float4 sun,lcompute::UInt2 size,lcompute::UInt use_exact){
                             using namespace lcompute;
@@ -845,7 +857,8 @@ namespace renderer
                                 if_(use_exact!=0u,[&]{d=gi.direct(h.position,h.normal,h.normal,h.domain,sun.xyz(),false);})
                                 .else_([&]{d=gi.direct(h.position,h.normal,h.normal,h.domain,sun.xyz(),true);});
                                 d+=gi.material_emission(h.domain);
-                                i=gi.sample_realtime(h.position,h.normal,h.domain,sun.xyz()).indirect;
+                                if(gather)i=gi.gather_indirect(h.position,h.normal,h.domain,sun.xyz());
+                                else i=gi.sample_realtime(h.position,h.normal,h.domain,sun.xyz()).indirect;
                             });
                             gd.write(xy,lcompute::make_float4(d,1.f));giout.write(xy,lcompute::make_float4(i,1.f));
                         });
@@ -862,7 +875,7 @@ namespace renderer
                     if(!nanite_ready){direct_shader=compile_view(14u);indirect_shader=compile_view(15u);nanite_ready=true;}
                     draw(direct_shader,gst_direct,view);draw(indirect_shader,gst_indirect,view);
                 }
-                cached_matched=matched;cached_exact_direct=exact_direct;cached_lod=init::NANITE->config.lod_pixels;gst_valid=true;
+                cached_matched=matched;cached_exact_direct=exact_direct;cached_final_gather=final_gather;cached_lod=init::NANITE->config.lod_pixels;gst_valid=true;
             }
             if(error_kind==4){
                 // Original primary depth vs current Nanite visibility. No
@@ -974,12 +987,15 @@ namespace renderer
                 else {
                     ImGui::TextUnformatted(running?"Tracing | Enter to pause":"Paused | Enter to trace");
                     ImGui::Checkbox("Match original primary geometry",&matched);
-                    if(matched)ImGui::Checkbox("Exact BVH direct (validation)",&exact_direct);
+                    if(matched){
+                        ImGui::Checkbox("Exact BVH direct (validation)",&exact_direct);
+                        if(ImGui::Checkbox("128-ray final gather (validation)",&final_gather)){matched_ready=false;gst_valid=false;}
+                    }
                     ImGui::Combo("Component",&error_component,"Combined\0Direct + emission\0Indirect\0");
-                    ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RMS (floor .005)\0Signed luminance (red over / blue under)\0PT standard error\0Geometry depth mismatch\0");
+                    ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RMS (floor .005)\0Signed luminance (red over / blue under)\0PT standard error\0Geometry depth mismatch\0GST component (HDR preview)\0Reference component (HDR preview)\0");
                     ImGui::SliderFloat("Error gain",&gain,.25f,16.f);
                     const bool settings_changed=!gst_valid||cached_matched!=matched||
-                        cached_exact_direct!=exact_direct||cached_error_kind!=error_kind||
+                        cached_exact_direct!=exact_direct||cached_final_gather!=final_gather||cached_error_kind!=error_kind||
                         cached_component!=error_component||cached_gain!=gain||diff_spp!=spp;
                     // Matched comparisons use the frozen camera, even if the
                     // live camera has moved. Raster comparisons cannot reuse
@@ -996,6 +1012,7 @@ namespace renderer
                             report_matched?"matched":"Nanite",report_component==1?"direct":report_component==2?"indirect":"combined",
                             report_spp,rmse,nrmse*100.);
                         ImGui::Text("Signed %.5g | PT SE %.5g | p95 %.5g | p99 %.5g",signed_bias,noise,p95,p99);
+                        ImGui::Text("Noise-adjusted RMSE estimate %.5g",std::sqrt(std::max(0.,rmse*rmse-noise*noise)));
                     }
                     auto available=ImGui::GetContentRegionAvail();
                     if(available.x>1.f&&available.y>24.f){
@@ -1115,7 +1132,7 @@ namespace renderer
                 GI->stats.patches,(unsigned long long)GI->stats.basis_node_bound,GI->stats.basis_scale);
             ImGui::Text("Coarsened P1: %llu | constant charts: %llu",
                 (unsigned long long)GI->stats.coarsened_charts,(unsigned long long)GI->stats.constant_charts);
-            ImGui::Text("Solar injection rays: %llu",(unsigned long long)GI->stats.solar_quadrature_rays);
+            ImGui::Text("First-reflection solar rays: %llu",(unsigned long long)GI->stats.solar_quadrature_rays);
             ImGui::Text("Integrated receiver rows: %llu | deferred: %llu",
                 (unsigned long long)GI->stats.integrated_seeds,(unsigned long long)GI->stats.refinement_skipped);
             ImGui::Text("Transport rays: %llu | unmapped: %llu | scaled rows: %llu",
