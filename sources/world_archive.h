@@ -82,7 +82,7 @@ namespace world_archive {
     // ABI stamp prevents accidentally opening archives from incompatible
     // architectures/debug configurations. Bump schema when fields change.
     inline constexpr uint64_t magic = 0x31444c524f57414eull;
-    inline constexpr uint32_t version = 2u;
+    inline constexpr uint32_t version = 3u; // comprehensive spatial proxy cook
     inline constexpr std::array<uint32_t, 13> abi{
         uint32_t(sizeof(size_t)), uint32_t(sizeof(bool)),
         uint32_t(sizeof(float3)), uint32_t(sizeof(float4)),
@@ -273,6 +273,7 @@ namespace world_archive {
         try {
             Writer w(temporary);
             w.scalar(magic); w.scalar(version); w.scalar(abi);
+            w.scalar(source.data->spatial_chunk_size);
             for (auto &chunk : source.data->chunks)
                 build_candidate_block_bounds(*source.data, chunk,
                     chunk.archive_candidate_bounds, chunk.archive_aggregate_bounds);
@@ -292,6 +293,29 @@ namespace world_archive {
         }
     }
 
+    inline bool current(const std::string &path, const std::string &source, float chunk_size) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (!fs::is_regular_file(path, ec)) return false;
+        const auto archive_time = fs::last_write_time(path, ec);
+        if (ec) return false;
+        if (fs::is_regular_file(source, ec)) {
+            const auto source_time = fs::last_write_time(source, ec);
+            if (ec || source_time > archive_time) return false;
+        }
+        // Read only the header, never fault in world geometry to decide
+        // whether cooking is necessary.
+        std::ifstream in(path, std::ios::binary);
+        uint64_t m{}; uint32_t v{};
+        std::array<uint32_t, abi.size()> stamp{};
+        float size{};
+        in.read(reinterpret_cast<char *>(&m), sizeof(m));
+        in.read(reinterpret_cast<char *>(&v), sizeof(v));
+        in.read(reinterpret_cast<char *>(stamp.data()), sizeof(stamp));
+        in.read(reinterpret_cast<char *>(&size), sizeof(size));
+        return bool(in) && m == magic && v == version && stamp == abi && size == chunk_size;
+    }
+
     inline std::shared_ptr<nanite_scene> read(const std::string &path) {
         check(std::endian::native == std::endian::little, "Archive requires little endian");
         auto mapping = map(path);
@@ -301,6 +325,8 @@ namespace world_archive {
         r.values(m, v, stamp);
         check(m == magic && v == version && stamp == abi,
               "Incompatible Nanite world archive; rebuild it with this executable");
+        float chunk_size{};
+        r.scalar(chunk_size);
         auto result = std::shared_ptr<nanite_scene>(nanite_scene_create(), nanite_scene_destroy);
         check(bool(result), "Cannot allocate Nanite archive scene");
         result->data->archive_backing = mapping.owner;
@@ -309,7 +335,8 @@ namespace world_archive {
         const auto &s = *result->data;
         check(!s.pages.empty() && !s.chunks.empty() &&
               s.shared_mesh_usage.size() == s.assets.size() &&
-              std::isfinite(s.spatial_chunk_size) && s.spatial_chunk_size > 0.f,
+              std::isfinite(s.spatial_chunk_size) && s.spatial_chunk_size > 0.f &&
+              chunk_size == s.spatial_chunk_size,
               "Invalid Nanite world archive metadata");
         for (const auto &[cell, id] : s.spatial_chunks) {
             (void)cell; check(id < s.chunks.size(), "Invalid archive cell index");
