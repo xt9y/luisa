@@ -12078,6 +12078,7 @@ struct Chunk {
     AssemblyInstance aggregate_instance{};
     uint aggregate_assembly{INVALID};
     float aggregate_error{};
+    size_t aggregate_proxy_bytes{};
     uint64_t output_part_bound{};
     uint64_t group_state_bound{};
     uint64_t root_work_bound{};
@@ -15027,6 +15028,7 @@ static void publish_chunk_proxy(Scene &scene, uint chunk_id, ChunkProxyBuild &re
     constexpr size_t budget = 32u*1024u*1024u;
     if (bytes > budget - std::min(budget, scene.spatial_proxy_bytes)) return;
     scene.spatial_proxy_bytes += bytes;
+    chunk.aggregate_proxy_bytes = bytes;
     const uint mesh_base = narrow(scene.assets.size());
     const uint page_base = narrow(scene.pages.size());
     narrow(scene.assets.size() + output.assets.size());
