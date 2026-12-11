@@ -12993,6 +12993,9 @@ struct Residency {
     std::vector<uint> priority;
     std::vector<uint> view_priority, near_priority;
     std::vector<uint> last_view_requests, last_near_requests;
+    // Keep requests monotonic for one unchanged archive view. Camera
+    // movement or a LOD/radius change invalidates the accumulated set.
+    bool reset_view_priorities = true;
     std::vector<uint> resident_pages;
     std::vector<uint> resident_positions;
     std::set<EvictionKey, EvictionKeyLess> evictable_pages;
@@ -13323,6 +13326,17 @@ struct Residency {
 
     void enqueue_requests(const uint2 *compact, uint compact_count)
     {
+        if (scene.archive_backing && !reset_view_priorities) {
+            for (uint i = 0u; i < compact_count; ++i) {
+                const uint page = compact[i].x, requested = compact[i].y;
+                if (page >= scene.pages.size() || requested == 0u) continue;
+                if (view_priority[page] == 0u) last_view_requests.push_back(page);
+                view_priority[page] = std::max(view_priority[page], requested);
+                refresh_priority(page);
+            }
+            return;
+        }
+        reset_view_priorities = false;
         auto old = std::move(last_view_requests);
         last_view_requests.clear();
         for (uint page : old) view_priority[page] = 0u;
@@ -19246,6 +19260,8 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
                 radius = radius == 0.f ? initial : std::max(.5f, radius * .8f);
             }
         }
+        if (changed || radius != previous_radius)
+            renderer->pages.reset_view_priorities = true;
         renderer->capacity_camera = *camera;
         renderer->capacity_lod = renderer->config.lod_pixels;
         renderer->capacity_chunk_radius = renderer->config.world_chunk_radius;
