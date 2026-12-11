@@ -739,13 +739,18 @@ namespace init
             } else throw std::runtime_error("NANITE_WORLD_LOAD must be background, startup or regional");
         }
         std::array<float, 3> spawn{};
-        // JungleRuins temple overlook. Y is elevation; north is -Z,
-        // west is -X. Keep benchmark and other scene defaults unchanged.
-        // Do not guess the temple coordinates again: the debug pose can
-        // be copied from the exact view and supplied as an explicit spawn.
-        float spawn_yaw = 0.f;
-        float spawn_pitch = 0.f;
-        bool spawn_rotation = false;
+        // Authored JungleRuins spawn, copied from the in-game camera.
+        // Explicit environment overrides and other scenes remain supported.
+        const bool jungle_spawn = !benchmark &&
+            std::string(MODEL_PATH).find("JungleRuins") != std::string::npos;
+        if (jungle_spawn) {
+            spawn = {581.109253f, 21.304462f, -789.144287f};
+            EXPLICIT_SPAWN = true;
+        }
+        float spawn_yaw = jungle_spawn ?
+            std::remainder(-784.722900f, 360.f) * 0.01745329252f : 0.f;
+        float spawn_pitch = jungle_spawn ? -25.324736f * 0.01745329252f : 0.f;
+        bool spawn_rotation = jungle_spawn;
         if (const char *value = std::getenv("NANITE_START_ROTATION"); value && *value && !benchmark) {
             char *end = nullptr;
             const float yaw_degrees = std::strtof(value, &end);
