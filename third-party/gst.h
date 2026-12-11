@@ -156,8 +156,13 @@ struct Visibility {
             build_node(first,mid,pad);build_node(mid,last,pad);
             end=float(nodes.size()/2);
         }
-        nodes[node*2u]=vec4(lo-V{pad,pad,pad},code);
-        nodes[node*2u+1u]=vec4(hi+V{pad,pad,pad},end);
+        // Round outward even when the float ULP exceeds the requested pad.
+        auto outward=[](double x,bool upper){
+            return std::nextafter(float(x),upper?std::numeric_limits<float>::infinity():
+                -std::numeric_limits<float>::infinity());
+        };
+        nodes[node*2u]=make_float4(outward(lo.x-pad,false),outward(lo.y-pad,false),outward(lo.z-pad,false),code);
+        nodes[node*2u+1u]=make_float4(outward(hi.x+pad,true),outward(hi.y+pad,true),outward(hi.z+pad,true),end);
     }
     bool reserve(uint64_t vertex_count,uint64_t triangle_count,size_t budget){
         // Balanced leaves contain 8..16 triangles. A conservative upper bound
@@ -262,8 +267,7 @@ struct Transport {
     Visibility visibility;
     std::vector<float> injection,quality;
     std::vector<float4> basis_meta;
-    std::vector<float> shadow_depth,shadow_fine;
-    std::vector<uint32_t> shadow_pages,solar_indices;
+    std::vector<uint32_t> solar_indices;
     std::vector<uint4> solar_beams;
     std::array<Projection,4> solar_projections;
     Projection shadow_projection;
@@ -1081,8 +1085,10 @@ struct Transport {
             else ++it;
         }
         struct RefinedRow{std::vector<std::pair<uint32_t,double>> weights;double missing=0.;uint64_t rays=0,unmapped=0;};
-        std::vector<RefinedRow> rows(refined);
-        next_node.store(0);
+        // Batch CPU refinement to bound scratch memory independently of the ray budget.
+        constexpr uint32_t refinement_batch=512u;
+        std::vector<RefinedRow> rows;
+        uint32_t batch_begin=0u;
         auto refine=[&]{
             // Stratified cosine-weighted hemisphere quadrature. A fixed
             // low-discrepancy azimuth sequence avoids the old 12/27-ray
@@ -1098,8 +1104,8 @@ struct Transport {
             };
             for(;;){
                 uint32_t index=next_node.fetch_add(1u);
-                if(index>=refined)break;
-                uint32_t i=candidates[index];
+                if(index>=rows.size())break;
+                uint32_t i=candidates[batch_begin+index];
                 const auto &p=t.patches[i];
                 auto &row=rows[index];
                 for(uint32_t sample=0;sample<spatial_samples;++sample){
@@ -1136,19 +1142,23 @@ struct Transport {
                 row.weights.resize(used);
             }
         };
-        threads.clear();
-        for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(refine);
-        refine();for(auto &thread:threads)thread.join();
-        for(uint32_t index=0;index<refined;++index){
-            uint32_t i=candidates[index];auto &row=rows[index];
-            t.quality[i]=float(std::clamp(row.missing,0.,1.));
-            t.stats.refinement_rays+=row.rays;t.stats.refinement_unmapped+=row.unmapped;
-            for(auto [j,w]:row.weights){
-                // Both refined directions represent the same reciprocal pair.
-                if(selected[j])w*=.5;
-                exchange(i,j,w);
+        for(batch_begin=0;batch_begin<refined;batch_begin+=refinement_batch){
+            rows.clear();rows.resize(std::min(refinement_batch,refined-batch_begin));
+            next_node.store(0);
+            threads.clear();
+            for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(refine);
+            refine();for(auto &thread:threads)thread.join();
+            for(uint32_t index=0;index<rows.size();++index){
+                uint32_t i=candidates[batch_begin+index];auto &row=rows[index];
+                t.quality[i]=float(std::clamp(row.missing,0.,1.));
+                t.stats.refinement_rays+=row.rays;t.stats.refinement_unmapped+=row.unmapped;
+                for(auto [j,w]:row.weights){
+                    // Both refined directions represent the same reciprocal pair.
+                    if(selected[j])w*=.5;
+                    exchange(i,j,w);
+                }
+                ++t.stats.integrated_seeds;
             }
-            ++t.stats.integrated_seeds;
         }
         for(uint32_t i=0;i<t.patches.size();++i)
             t.quality[i]=std::max(t.quality[i],float(std::clamp(dropped_mass[i]/t.patches[i].area,0.,1.)));
@@ -1234,7 +1244,7 @@ class Gpu {
     lcompute::Device &gpu_;lcompute::Stream &stream_;
     uint32_t n_,native_,mask_,cells_,materials_,shadow_size_,max_probe_,solar_tiles_,solar_subdivision_;
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
-    float shadow_bias_,epsilon_,trace_distance_;
+    float epsilon_,trace_distance_;
     uint32_t node_count_=0;
     bool exact_visibility_=false,solar_cache_available_=false;
     size_t bytes_=0;
@@ -1242,8 +1252,8 @@ class Gpu {
     lcompute::Buffer<uint32_t> row_,col_,block_row_,block_nodes_,incident_row_,incident_side_;
     lcompute::Buffer<float> block_weights_,incident_weights_;
     lcompute::Buffer<float4> block_means_;
-    lcompute::Buffer<float> value_,shadow_,shadow_fine_;
-    lcompute::Buffer<uint32_t> shadow_pages_,solar_indices_;
+    lcompute::Buffer<float> value_;
+    lcompute::Buffer<uint32_t> solar_indices_;
     lcompute::Buffer<uint4> solar_beams_;
     lcompute::Buffer<float4> solar_params_;
     lcompute::Buffer<float4> visibility_nodes_,visibility_vertices_;
@@ -1279,7 +1289,6 @@ public:
          shadow_v_(vec4(t.shadow_projection.v)),shadow_d_(vec4(t.shadow_projection.d)),
          shadow_rect_(make_float4(float(t.shadow_projection.x0),float(t.shadow_projection.y0),
             float(1./t.shadow_projection.dx),float(1./t.shadow_projection.dy))),
-         shadow_bias_(float(std::max(t.shadow_projection.dx,t.shadow_projection.dy)*.12)),
          epsilon_(float(std::max(t.cell*1.e-5,1.e-7))),
          trace_distance_(float(std::sqrt(dot(t.hi-t.lo,t.hi-t.lo))+t.cell*2.)),
          node_count_(uint32_t(t.visibility.nodes.size()/2)),
@@ -1292,8 +1301,7 @@ public:
         const uint32_t sides=uint32_t(t.block_row.size()-1u);
         block_means_=alloc<float4>(std::max(1u,sides));
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
-        source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
-        shadow_fine_=upload(t.shadow_fine);shadow_pages_=upload(t.shadow_pages);
+        source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);
         solar_beams_=upload(t.solar_beams);solar_indices_=upload(t.solar_indices);
         std::vector<float4> solar_params;
         for(const auto &p:t.solar_projections){
@@ -1680,9 +1688,10 @@ public:
         using namespace lcompute;
         Float4 origin=lo_;
         Float3 d=normalize(direction);
-        auto h=trace(eye-origin.xyz(),d,1.e30f,0u,lcompute::make_float3(0.f),false);
+        Float3 local=eye-origin.xyz();
+        auto h=trace(local,d,1.e30f,0u,lcompute::make_float3(0.f),false);
         Float3 point=eye;
-        if_(h.hit,[&]{point=eye+d*h.t;});
+        if_(h.hit,[&]{point=(local+d*h.t)+origin.xyz();});
         return {point,h.normal,h.t,h.material,h.hit};
     }
     ReferenceSample reference_components(lcompute::Float3 eye,lcompute::Float3 direction,lcompute::Float3 sun,
@@ -1712,7 +1721,7 @@ public:
                 if_((light&2u)!=0u,[&]{sy=1.f;});
                 Float3 wi=solar_params_->read(light*4u+2u).xyz();
                 Float cosine=dot(n,wi);
-                if_(cosine>0.f,[&]{
+                if_(cosine>1.e-4f,[&]{
                     auto blocker=trace(p+n*(epsilon_*3.f),wi,trace_distance_,
                         0u,lcompute::make_float3(0.f),false,true);
                     if_(!blocker.hit,[&]{contribution+=throughput*rho*sun*(cosine*float(1./pi));});
@@ -1759,7 +1768,7 @@ public:
             Float x=(dot(q,u)-rect.x)*rect.z*float(solar_tiles_)/float(shadow_size_);
             Float y=(dot(q,v)-rect.y)*rect.w*float(solar_tiles_)/float(shadow_size_);
             Float z=dot(q,d);
-            Float guard=max(epsilon_*4.f,trace_distance_*1.e-6f);
+            Float guard=std::max(epsilon_*4.f,trace_distance_*1.e-6f);
             if_((x>=0.f)&(y>=0.f)&(x<float(solar_tiles_))&(y<float(solar_tiles_)),[&]{
                 UInt index=k*solar_tiles_*solar_tiles_+cast<uint32_t>(y)*solar_tiles_+cast<uint32_t>(x);
                 UInt4 e=solar_beams_->read(index);
