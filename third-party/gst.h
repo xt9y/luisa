@@ -30,6 +30,7 @@ using luisa::make_float4;
 using luisa::make_float2;
 using luisa::make_uint4;
 constexpr uint32_t invalid = UINT32_MAX;
+constexpr uint32_t beam_branch=UINT32_MAX-1u;
 constexpr double pi = 3.14159265358979323846;
 
 struct V {
@@ -59,7 +60,8 @@ struct Config {
     uint32_t angular_order=4;
     uint32_t shadow_page_budget_mib=16;
     uint32_t solar_cache_mib=32;
-    uint32_t solar_tiles=256,solar_max_candidates=64;
+    uint32_t solar_tiles=256,solar_max_candidates=24;
+    uint32_t solar_subdivision=3;
     uint32_t max_iterations=32;
     uint32_t refinement_ray_budget=3000000;
     double residual_tolerance=1.e-4;
@@ -78,7 +80,7 @@ struct Stats {
     bool visibility_available=false;
     double max_row=0.;
     uint32_t shadow_pages=0,shadow_candidates=0;
-    uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0;
+    uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0,solar_branches=0;
     std::array<uint32_t,2> iterations{};
     std::array<double,2> residual{};
 };
@@ -273,7 +275,7 @@ struct Transport {
             std::bit_cast<uint32_t>(empty),0u,invalid));
         const size_t table_bytes=all*sizeof(uint4),budget=size_t(cfg.solar_cache_mib)*1048576u;
         if(!stats.visibility_available||table_bytes>=budget)return;
-        size_t max_indices=(budget-table_bytes)/sizeof(uint32_t);
+        // All child entries and triangle lists share one explicit memory budget.
         for(uint32_t k=0;k<4u;++k){
             const auto &p=solar_projections[k];
             const double dx=p.dx*p.size/tiles,dy=p.dy*p.size/tiles;
@@ -318,7 +320,7 @@ struct Transport {
                 if(covers)lower[tile]=std::max(lower[tile],float(zmin-pad));
             });
             enumerate([&](size_t tile,uint32_t,int,int,V,V,V,double,double zmax){
-                if(zmax>=lower[tile]&&lengths[tile]<=cap)++lengths[tile];
+                if(zmax>=lower[tile]&&lengths[tile]<=1024u)++lengths[tile];
             });
             // Complete small lists first. Overflow is never silently truncated.
             std::vector<uint32_t> order(count);
@@ -326,29 +328,103 @@ struct Transport {
             std::sort(order.begin(),order.end(),[&](uint32_t a,uint32_t b){
                 return lengths[a]==lengths[b]?a<b:lengths[a]<lengths[b];
             });
-            // Divide the remaining budget fairly across solar directions.
-            const size_t limit=solar_indices.size()+(max_indices-solar_indices.size())/(4u-k);
+            size_t used=solar_beams.size()*sizeof(uint4)+solar_indices.size()*sizeof(uint32_t);
+            size_t limit=used+(budget-used)/(4u-k);
+            auto room=[&](size_t bytes){
+                return solar_beams.size()*sizeof(uint4)+solar_indices.size()*sizeof(uint32_t)+bytes<=limit;
+            };
+            std::vector<uint32_t> gather_offset(count,invalid),gather_ids;
+            constexpr size_t scratch_limit=2u*1024u*1024u;
             for(uint32_t i:order){
                 auto &entry=solar_beams[k*count+i];
                 entry=make_uint4(std::bit_cast<uint32_t>(lower[i]),std::bit_cast<uint32_t>(upper[i]),0u,invalid);
-                if(lengths[i]>cap||solar_indices.size()+lengths[i]>limit){
-                    ++stats.solar_overflow_tiles;continue;
+                if(lengths[i]<=cap&&room(size_t(lengths[i])*sizeof(uint32_t))){
+                    entry.z=uint32_t(solar_indices.size());entry.w=lengths[i];
+                    solar_indices.resize(solar_indices.size()+lengths[i]);
+                    ++stats.solar_complete_tiles;
+                }else if(lengths[i]<=1024u&&gather_ids.size()+lengths[i]<=scratch_limit){
+                    gather_offset[i]=uint32_t(gather_ids.size());
+                    gather_ids.resize(gather_ids.size()+lengths[i]);
                 }
-                entry.z=uint32_t(solar_indices.size());entry.w=lengths[i];
-                solar_indices.resize(solar_indices.size()+lengths[i]);
-                ++stats.solar_complete_tiles;
             }
             enumerate([&](size_t tile,uint32_t id,int,int,V,V,V,double,double zmax){
                 auto entry=solar_beams[k*count+tile];
-                if(entry.w!=invalid&&zmax>=lower[tile]){
+                if(zmax<lower[tile])return;
+                if(entry.w!=invalid){
                     uint32_t at=cursor[tile]++;
                     if(at>=entry.w)throw std::runtime_error("GST solar beam count mismatch");
                     solar_indices[entry.z+at]=id;
+                }else if(gather_offset[tile]!=invalid){
+                    uint32_t at=cursor[tile]++;
+                    if(at>=lengths[tile])throw std::runtime_error("GST solar beam refinement count mismatch");
+                    gather_ids[gather_offset[tile]+at]=id;
                 }
             });
             for(size_t i=0;i<count;++i){
                 auto entry=solar_beams[k*count+i];
                 if(entry.w!=invalid&&cursor[i]!=entry.w)throw std::runtime_error("GST incomplete solar beam");
+                if(gather_offset[i]!=invalid&&cursor[i]!=lengths[i])throw std::runtime_error("GST incomplete refinement source");
+            }
+            struct Caster{uint32_t id;V a,b,c;double lx,hx,ly,hy,zmax,det;};
+            auto subdivide=[&](auto &&self,uint32_t index,const std::vector<Caster> &parent,
+                               double x,double y,double w,double h,float inherited,uint32_t level)->void{
+                std::vector<Caster> list;list.reserve(parent.size());
+                float low=inherited,high=empty;
+                for(const auto &c:parent){
+                    if(c.hx<x-pad||c.lx>x+w+pad||c.hy<y-pad||c.ly>y+h+pad||c.zmax<low)continue;
+                    high=std::max(high,float(c.zmax));list.push_back(c);
+                    bool covers=true;double zmin=1.e300;
+                    for(uint32_t j=0;j<4u;++j){
+                        double px=x+((j&1u)?w+pad:-pad),py=y+((j&2u)?h+pad:-pad);
+                        double u=((px-c.a.x)*(c.c.y-c.a.y)-(py-c.a.y)*(c.c.x-c.a.x))/c.det;
+                        double v=((c.b.x-c.a.x)*(py-c.a.y)-(c.b.y-c.a.y)*(px-c.a.x))/c.det;
+                        if(u<1.e-7||v<1.e-7||u+v>1.-1.e-7){covers=false;break;}
+                        zmin=std::min(zmin,c.a.z+u*(c.b.z-c.a.z)+v*(c.c.z-c.a.z));
+                    }
+                    if(covers)low=std::max(low,float(zmin-pad));
+                }
+                list.erase(std::remove_if(list.begin(),list.end(),[&](const Caster &c){return c.zmax<low;}),list.end());
+                // Inherited front-depth bounds may exceed the depth of every
+                // surviving candidate. Retain the parent front bound in high.
+                high=std::max(high,low);
+                solar_beams[index]=make_uint4(std::bit_cast<uint32_t>(low),std::bit_cast<uint32_t>(high),0u,invalid);
+                if(list.size()<=cap&&room(list.size()*sizeof(uint32_t))){
+                    solar_beams[index].z=uint32_t(solar_indices.size());
+                    solar_beams[index].w=uint32_t(list.size());
+                    for(auto &c:list)solar_indices.push_back(c.id);
+                    ++stats.solar_complete_tiles;return;
+                }
+                if(level>=cfg.solar_subdivision||!room(4u*sizeof(uint4))){
+                    ++stats.solar_overflow_tiles;return;
+                }
+                uint32_t child=uint32_t(solar_beams.size());
+                solar_beams.resize(solar_beams.size()+4u);
+                solar_beams[index].z=child;solar_beams[index].w=beam_branch;++stats.solar_branches;
+                for(uint32_t j=0;j<4u;++j)
+                    self(self,child+j,list,x+((j&1u)?w*.5:0.),y+((j&2u)?h*.5:0.),w*.5,h*.5,low,level+1u);
+            };
+            for(uint32_t i:order){
+                uint32_t index=uint32_t(k*count+i);
+                if(solar_beams[index].w!=invalid)continue;
+                if(gather_offset[i]==invalid||!room(4u*sizeof(uint4))){++stats.solar_overflow_tiles;continue;}
+                std::vector<Caster> casters;casters.reserve(lengths[i]);
+                for(uint32_t j=0;j<lengths[i];++j){
+                    uint32_t id=gather_ids[gather_offset[i]+j];auto &t=visibility.triangles[id];
+                    V a=p.project(Visibility::point(visibility.vertices[t.x])+lo);
+                    V b=p.project(Visibility::point(visibility.vertices[t.y])+lo);
+                    V c=p.project(Visibility::point(visibility.vertices[t.z])+lo);
+                    double det=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+                    if(std::abs(det)<1.e-20)continue;
+                    casters.push_back({id,a,b,c,std::min({a.x,b.x,c.x}),std::max({a.x,b.x,c.x}),
+                        std::min({a.y,b.y,c.y}),std::max({a.y,b.y,c.y}),std::max({a.z,b.z,c.z})+pad,det});
+                }
+                // Root already has conservative bounds computed from all
+                // triangles. Refine its unresolved region into four children.
+                uint32_t child=uint32_t(solar_beams.size());solar_beams.resize(solar_beams.size()+4u);
+                solar_beams[index].z=child;solar_beams[index].w=beam_branch;++stats.solar_branches;
+                double x=p.x0+(i%tiles)*dx,y=p.y0+(i/tiles)*dy;
+                for(uint32_t j=0;j<4u;++j)
+                    subdivide(subdivide,child+j,casters,x+((j&1u)?dx*.5:0.),y+((j&2u)?dy*.5:0.),dx*.5,dy*.5,lower[i],1u);
             }
         }
         stats.solar_candidate_indices=solar_indices.size();
@@ -998,7 +1074,7 @@ struct Transport {
 
 class Gpu {
     lcompute::Device &gpu_;lcompute::Stream &stream_;
-    uint32_t n_,native_,mask_,cells_,materials_,shadow_size_,max_probe_,solar_tiles_;
+    uint32_t n_,native_,mask_,cells_,materials_,shadow_size_,max_probe_,solar_tiles_,solar_subdivision_;
     float4 lo_,shadow_center_,shadow_u_,shadow_v_,shadow_d_,shadow_rect_;
     float shadow_bias_,epsilon_,trace_distance_;
     uint32_t node_count_=0;
@@ -1037,7 +1113,7 @@ public:
     Stats stats;
     Gpu(lcompute::Device &gpu,lcompute::Stream &stream,const Transport &t)
         :gpu_(gpu),stream_(stream),n_(t.stats.patches),native_(t.stats.native_patches),mask_(uint32_t(t.table.size()-1)),
-         cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),max_probe_(t.stats.max_probe),solar_tiles_(t.cfg.solar_tiles),
+         cells_(t.cfg.cells),materials_(uint32_t(t.source_rho.size())),shadow_size_(t.cfg.shadow),max_probe_(t.stats.max_probe),solar_tiles_(t.cfg.solar_tiles),solar_subdivision_(t.cfg.solar_subdivision),
          lo_(vec4(t.lo,float(1./t.cell))),
          shadow_center_(vec4(t.shadow_projection.center)),shadow_u_(vec4(t.shadow_projection.u)),
          shadow_v_(vec4(t.shadow_projection.v)),shadow_d_(vec4(t.shadow_projection.d)),
@@ -1499,11 +1575,22 @@ public:
             if_((x>=0.f)&(y>=0.f)&(x<float(solar_tiles_))&(y<float(solar_tiles_)),[&]{
                 UInt index=k*solar_tiles_*solar_tiles_+cast<uint32_t>(y)*solar_tiles_+cast<uint32_t>(x);
                 UInt4 e=solar_beams_->read(index);
+                Float fx=x-floor(x),fy=y-floor(y);
+                for(auto depth:lcompute::dynamic_range(solar_subdivision_)){
+                    if_(e.w!=beam_branch,[&]{break_();});
+                    // Descend only when neither conservative bound resolves
+                    // the ray. The complete leaf remains strictly bounded.
+                    if_((z>as<float>(e.y)+epsilon_)|(z+epsilon_<as<float>(e.x)),[&]{break_();});
+                    fx*=2.f;fy*=2.f;
+                    UInt cx=cast<uint32_t>(fx),cy=cast<uint32_t>(fy);
+                    e=solar_beams_->read(e.z+cx+cy*2u);
+                    fx-=cast<float>(cx);fy-=cast<float>(cy);
+                }
                 if_(z>as<float>(e.y)+epsilon_,[&]{resolved=true;visible=true;})
                 .else_([&]{
                     if_(z+epsilon_<as<float>(e.x),[&]{resolved=true;visible=false;})
                     .else_([&]{
-                        if_(e.w!=invalid,[&]{
+                        if_((e.w!=invalid)&(e.w!=beam_branch),[&]{
                             resolved=true;visible=true;
                             for(auto j:lcompute::dynamic_range(e.w)){
                                 UInt4 tri=visibility_triangles_->read(solar_indices_->read(e.z+j));
