@@ -14559,7 +14559,7 @@ static bool rasterize_voxel_grid(const std::vector<float> &positions,
 }
 static VoxelSurface mesh_voxel_grid(VoxelGrid grid,size_t target) {
     const int fine=grid.resolution;
-    if ((fine!=4 && fine!=8 && fine!=16) || grid.cells.size()!=size_t(fine*fine*fine) ||
+    if ((fine!=4 && fine!=8 && fine!=16 && fine!=32) || grid.cells.size()!=size_t(fine*fine*fine) ||
         !(grid.cell>0.) || !std::isfinite(grid.cell)) return {};
     const auto &lo=grid.lo;
     const double cell=grid.cell;
@@ -14985,7 +14985,9 @@ public:
         VoxelGrid grid;
         const auto &a=scene.assets[id];
         if(a.root_indices.size()/3u<=65536u)
-            rasterize_voxel_grid(a.root_positions,a.root_indices,4,grid);
+            // Four cells per axis turn even a single tree into a solid
+            // block when stamped repeatedly. Keep more prototype silhouette.
+            rasterize_voxel_grid(a.root_positions,a.root_indices,8,grid);
         auto &stored=grids.emplace(id,std::move(grid)).first->second;
         return stored.resolution ? &stored : nullptr;
     }
@@ -14999,8 +15001,8 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
                                       ChunkProxyBuild &result,VoxelPrototypeCache &cache) {
     if(env_enabled("NANITE_DISABLE_VOXEL_LOD"))return false;
     const auto &chunk=scene.chunks[chunk_id];
-    constexpr int n=16;
-    constexpr size_t max_work = 2000000u;
+    constexpr int n=32;
+    constexpr size_t max_work = 4000000u;
     if(chunk.world_children.empty() &&
        chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
     const double extent=std::max({double(chunk.hi.x)-chunk.lo.x,
@@ -15107,7 +15109,9 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
         if (x && y && z) value += difference[offset(x-1,y-1,z-1)];
         grid.cells[size_t((z*n+y)*n+x)] = uint8_t(value > 0);
     }
-    auto surface=mesh_voxel_grid(std::move(grid),1024u);
+    // Retain finer exposed surfaces when the proxy still saves root work.
+    // The existing proxy budget and reduction checks bound retained memory.
+    auto surface=mesh_voxel_grid(std::move(grid),4096u);
     if(surface.indices.empty())return false;
     const auto material=std::max_element(material_weights.begin(),material_weights.end(),
         [](const auto &a,const auto &b){return a.second<b.second;})->first;
@@ -15115,6 +15119,9 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     mesh.positions=surface.positions.data();mesh.vertex_count=surface.positions.size()/3u;
     mesh.indices=surface.indices.data();mesh.index_count=surface.indices.size();
     mesh.material_id=material;
+    // Aggregate shells are coverage geometry, not authored one-sided
+    // surfaces. In particular a camera inside the shell must not lose it.
+    mesh.double_sided=1u;
     for(int i=0;i<4;++i)mesh.base_color[i]=float(color[i]/weight);
     Asset asset=cluster(mesh,result.output,false);
     asset.voxel_proxy=true;
@@ -16672,7 +16679,8 @@ static auto setup(
                             UInt2 roots = shared_mesh_root_group_ranges->read(
                                 mesh_id * shared_max_levels + depth);
                             for (auto root : dynamic_range(roots.y)) {
-                                UInt group_id = shared_mesh_root_groups->read(roots.x + root);
+                                UInt group_id = shared_mesh_info->read(mesh_id).x +
+                                    shared_mesh_root_groups->read(roots.x + root);
                                 UInt page = shared_groups->read(group_id).x;
                                 ready = ready & (pages.table->read(page) != INVALID);
                             }
