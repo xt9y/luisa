@@ -13272,34 +13272,56 @@ struct Residency {
         }
     }
 
-    void set_world_requests(std::vector<uint> requested) {
-        std::sort(requested.begin(), requested.end());
-        requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
-        if (requested == last_world_requests) {
-            // A missing root can become admissible after another page was
-            // evicted; a stationary parent cut still needs to retry it.
-            for (uint page : requested)
+    void set_world_requests(std::vector<std::pair<uint, uint>> requested) {
+        // Deduplicate shared pages and retain the strongest visible request.
+        std::sort(requested.begin(), requested.end(), [](const auto &a, const auto &b) {
+            return a.first == b.first ? a.second > b.second : a.first < b.first;
+        });
+        requested.erase(std::unique(requested.begin(), requested.end(),
+            [](const auto &a, const auto &b) { return a.first == b.first; }), requested.end());
+        bool unchanged = requested.size() == last_world_requests.size();
+        if (unchanged) {
+            for (size_t i = 0; i < requested.size(); ++i)
+                if (requested[i].first != last_world_requests[i] ||
+                    requested[i].second != world_priority[requested[i].first]) {
+                    unchanged = false;
+                    break;
+                }
+        }
+        if (unchanged) {
+            for (const auto &[page, rank] : requested) {
+                (void)rank;
                 if (offsets[page] == INVALID && request_state[page] == 0u)
                     refresh_priority(page);
+            }
             return;
         }
         auto old = std::move(last_world_requests);
-        last_world_requests = std::move(requested);
+        last_world_requests.clear();
+        last_world_requests.reserve(requested.size());
         for (uint page : old) world_priority[page] = 0u;
-        for (uint page : last_world_requests) world_priority[page] = 0x7f000000u;
+        for (const auto &[page, rank] : requested) {
+            last_world_requests.push_back(page);
+            world_priority[page] = rank;
+        }
         for (uint page : old) refresh_priority(page);
         for (uint page : last_world_requests) refresh_priority(page);
     }
-    bool request_world_mesh(uint mesh, std::vector<uint> &requested) const {
+    bool world_mesh_ready(uint mesh) const {
         const auto &a = scene.assets[mesh];
-        bool ready = true;
+        for (const auto &level : a.root_group_levels)
+            for (uint group : level)
+                if (offsets[a.page_base + group] == INVALID) return false;
+        return true;
+    }
+    void append_world_mesh_requests(uint mesh, uint rank,
+                                    std::vector<std::pair<uint, uint>> &requested) const {
+        const auto &a = scene.assets[mesh];
         for (const auto &level : a.root_group_levels)
             for (uint group : level) {
                 const uint page = a.page_base + group;
-                if (!pinned(page)) requested.push_back(page);
-                ready = ready && offsets[page] != INVALID;
+                if (!pinned(page)) requested.emplace_back(page, rank);
             }
-        return ready;
     }
 
     void prefetch_near(double x, double y, double z, float size)
@@ -17996,7 +18018,8 @@ static auto setup(
             const double center_x = limit_square ? (std::floor(double(camera.position[0])/world_chunk_size)+.5)*world_chunk_size : 0.;
             const double center_z = limit_square ? (std::floor(double(camera.position[2])/world_chunk_size)+.5)*world_chunk_size : 0.;
             auto consider_chunk = [&](uint chunk_id, bool force_proxy = false,
-                                      bool force_source = false) {
+                                      bool force_source = false,
+                                      bool allow_outside = false) {
                 if (!scene.chunks[chunk_id].has_bounds)
                     return;
                 const auto &bounds = shared_chunk_bounds_cpu[chunk_id];
@@ -18007,7 +18030,7 @@ static auto setup(
                 if (!sphere_in_frustum_cpu(camera_frustum, bounds))
                     return;
                 const auto &chunk = scene.chunks[chunk_id];
-                if (!force_proxy && !force_source && limit_square &&
+                if (!force_proxy && !allow_outside && limit_square &&
                     (chunk.hi.x < center_x-half || chunk.lo.x > center_x+half ||
                      chunk.hi.z < center_z-half || chunk.lo.z > center_z+half)) return;
                 float ring = 2.f;
@@ -18054,19 +18077,27 @@ static auto setup(
                 streaming_radius > 0.f && shared_spatial_chunk_size > 0.f &&
                 !shared_spatial_chunk_index.empty() &&
                 std::isfinite(query_radius) && query_radius < 1.e12;
-            std::vector<uint> wanted_roots;
-            std::map<uint, bool> root_ready;
-            auto request_mesh = [&](uint mesh) {
-                auto [it, inserted] = root_ready.try_emplace(mesh, false);
-                if (inserted) it->second = pages.request_world_mesh(mesh, wanted_roots);
-                return it->second;
+            struct WorldRootRequest { bool ready{}; uint rank{}; };
+            std::map<uint, WorldRootRequest> root_requests;
+            auto root_rank = [&](uint id) {
+                const auto &bounds = shared_chunk_bounds_cpu[id];
+                const float pixels = projected_error_cpu(bounds, bounds.w, camera, height);
+                // Root coverage outranks optional refinements, but roots
+                // compete by projected size instead of arbitrary page ID.
+                return 0x7e000000u | uint(std::clamp(pixels, 0.f, 65535.f));
             };
-            auto request_proxy = [&](const Chunk &node) {
+            auto request_mesh = [&](uint mesh, uint rank) {
+                auto [it, inserted] = root_requests.try_emplace(mesh);
+                if (inserted) it->second.ready = pages.world_mesh_ready(mesh);
+                it->second.rank = std::max(it->second.rank, rank);
+                return it->second.ready;
+            };
+            auto request_proxy = [&](const Chunk &node, uint rank) {
                 if (node.aggregate_assembly == INVALID) return false;
                 const auto &parts = scene.assemblies[node.aggregate_assembly].proxy_parts;
                 bool ready = !parts.empty();
                 for (const auto &part : parts)
-                    if (!request_mesh(part.mesh)) ready = false;
+                    if (!request_mesh(part.mesh, rank)) ready = false;
                 return ready;
             };
             if (!scene.world_roots.empty()) {
@@ -18083,21 +18114,19 @@ static auto setup(
                         // aggregate pages may still be in flight. In either
                         // case request and submit its source roots instead of
                         // reporting a successful but empty hierarchy cut.
-                        if (outside_detail && request_proxy(node)) {
-                            consider_chunk(id, true);
-                            return true;
-                        }
+                        // A radius alone cannot justify a high-error proxy.
+                        // Use the ordinary screen-space cut even outside it.
                         const size_t before = visible_chunks.size();
-                        consider_chunk(id, false, outside_detail);
+                        consider_chunk(id, false, false, outside_detail);
                         if (visible_chunks.size() == before) return true;
                         if (visible_chunks.back().aggregate) {
-                            if (request_proxy(node)) return true;
+                            if (request_proxy(node, root_rank(id))) return true;
                             visible_chunks.resize(before);
-                            consider_chunk(id, false, true);
+                            consider_chunk(id, false, true, outside_detail);
                         }
                         bool ready = true;
                         for (uint mesh : node.root_meshes_view())
-                            if (!request_mesh(mesh)) ready = false;
+                            if (!request_mesh(mesh, root_rank(id))) ready = false;
                         return ready;
                     }
                     const float x = camera.position[0], y = camera.position[1], z = camera.position[2];
@@ -18106,11 +18135,11 @@ static auto setup(
                     const float dz = std::max({node.lo.z-z, z-node.hi.z, 0.f});
                     const float distance = std::sqrt(dx*dx+dy*dy+dz*dz);
                     const bool has_proxy = node.aggregate_assembly != INVALID;
-                    const bool eligible = has_proxy && (outside_detail ||
-                        (distance >= std::max(8.f, scene.spatial_chunk_size * .5f) &&
-                         projected_error_cpu(bounds, node.aggregate_error, camera, height) <=
-                            lod_pixels * world_lod_scale));
-                    if (eligible && request_proxy(node)) {
+                    const bool eligible = has_proxy &&
+                        distance >= std::max(8.f, scene.spatial_chunk_size * .5f) &&
+                        projected_error_cpu(bounds, node.aggregate_error, camera, height) <=
+                            lod_pixels * world_lod_scale;
+                    if (eligible && request_proxy(node, root_rank(id))) {
                         consider_chunk(id, true);
                         return true;
                     }
@@ -18120,7 +18149,7 @@ static auto setup(
                         if (!self(self, child)) children_ready = false;
                     // Keep a complete coarse cut while the replacement roots
                     // arrive. Never submit the parent and descendants together.
-                    if (!children_ready && has_proxy && request_proxy(node)) {
+                    if (!children_ready && has_proxy && request_proxy(node, root_rank(id))) {
                         visible_chunks.resize(begin);
                         consider_chunk(id, true);
                         return true;
@@ -18334,7 +18363,7 @@ static auto setup(
                         estimated_assembly_candidates >= assembly_candidate_limit) continue;
                     // Capacity cannot make an unresident proxy drawable.
                     // Keep the source cut until every replacement root exists.
-                    if (scene.archive_backing && !request_proxy(chunk)) continue;
+                    if (scene.archive_backing && !request_proxy(chunk, root_rank(visible_chunk.id))) continue;
                     estimated_output_parts -= old.parts - next.parts;
                     estimated_group_states -= old.states - next.states;
                     estimated_root_work -= old.roots - next.roots;
@@ -18347,8 +18376,12 @@ static auto setup(
                         visible_chunk.aggregate_error_pixels);
                 }
             }
-            if (!scene.world_roots.empty())
+            if (!scene.world_roots.empty()) {
+                std::vector<std::pair<uint, uint>> wanted_roots;
+                for (const auto &[mesh, request] : root_requests)
+                    pages.append_world_mesh_requests(mesh, request.rank, wanted_roots);
                 pages.set_world_requests(std::move(wanted_roots));
+            }
             capacity_overflow_predicted = over_capacity();
             visible_root_work_bound = estimated_root_work;
             if (capacity_overflow_predicted)
