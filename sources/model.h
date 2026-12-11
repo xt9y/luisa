@@ -21,6 +21,7 @@
 #undef NANITE_IMPLEMENTATION
 #include "sources/world_archive.h"
 #include "sources/world_spool.h"
+#include "sources/world_mesh_cache.h"
 
 #define OPENUSD_IMPLEMENTATION
 #include <openusd.h>
@@ -105,9 +106,11 @@ namespace model
             built->data->load_progress = _load_progress;
             built->data->archive_cook = _archive_cook;
             std::unique_ptr<world_spool::Cook> spool;
+            std::unique_ptr<world_mesh_cache::Cache> asset_cache;
             if (_archive_cook) {
                 spool = std::make_unique<world_spool::Cook>(_cook_destination);
                 spool->bind(*built->data);
+                asset_cache = std::make_unique<world_mesh_cache::Cache>(_cook_destination);
             }
             material_id(scene::Material{});
             const bool reuse_compiled = _previous && _reader &&
@@ -221,7 +224,8 @@ namespace model
                     mesh.material_id = material_id(material);
                     mesh.double_sided = source.double_sided ? 1u : 0u;
                     std::copy(material.base_color.begin(), material.base_color.end(), mesh.base_color);
-                    id = nanite_add_mesh(built.get(), &mesh);
+                    id = asset_cache ? asset_cache->compile(built.get(), mesh) :
+                        nanite_add_mesh(built.get(), &mesh);
                     check(id != NANITE_INVALID_ID);
                     if (spool) spool->drain_pages(*built->data);
                     _mesh_records.emplace(id, MeshRecord{key,
