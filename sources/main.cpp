@@ -6,6 +6,7 @@
 #include <atomic>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
+#include "sources/loading_progress.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -104,6 +105,21 @@ namespace init
     std::future<PreparedRegion> REGION_JOB;
     std::shared_ptr<std::atomic_bool> REGION_CANCEL;
     std::string REGION_STATUS;
+    std::shared_ptr<loading::Progress> LOAD_PROGRESS;
+    static void draw_loading_progress(double x, double z) {
+        if (!LOAD_PROGRESS) return;
+        // Refresh the potentially large occupancy map at 5 Hz, not every frame.
+        static loading::Snapshot snapshot;
+        static std::weak_ptr<loading::Progress> previous;
+        static auto last = loading::Clock::time_point{};
+        const auto now = loading::Clock::now();
+        if (previous.lock() != LOAD_PROGRESS || now - last >= std::chrono::milliseconds(200)) {
+            snapshot = LOAD_PROGRESS->snapshot();
+            previous = LOAD_PROGRESS;
+            last = now;
+        }
+        loading::draw(snapshot, LOAD_PROGRESS->elapsed(), CHUNK_SIZE, x, z);
+    }
     bool EXPLICIT_SPAWN = false;
     bool FRAME_RENDERED = true;
     bool PREVIEW_READY = false;
@@ -162,15 +178,30 @@ namespace init
         const char *background_gpu = std::getenv("NANITE_BACKGROUND_GPU");
         const bool async_gpu = !background_gpu || std::strcmp(background_gpu, "0") != 0;
         REGION_CANCEL = std::make_shared<std::atomic_bool>(false);
+        auto old_progress = LOAD_PROGRESS ? LOAD_PROGRESS->snapshot() : loading::Snapshot{};
+        LOAD_PROGRESS = std::make_shared<loading::Progress>(size, &old_progress);
+        LOAD_PROGRESS->report(full_world ? "Starting full-world import" : "Starting regional import");
         REGION_JOB = std::async(std::launch::async,
             [window, spawn, path, infer_spawn, chunk_mode, size, full_world, config, async_gpu,
              reader = REGION_READER, previous = ACTIVE_SOURCE,
-             world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL]() mutable {
+             world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL, progress = LOAD_PROGRESS]() mutable {
                 auto checkpoint = [cancelled] {
                     if (cancelled->load(std::memory_order_relaxed))
                         throw world_chunks::Cancelled{};
                 };
                 const auto begin = std::chrono::steady_clock::now();
+                auto attach_progress = [&](const std::shared_ptr<model::Scene> &scene) {
+                    openusd::ImportObserver observer;
+                    observer.progress = [progress](const char *phase, uint64_t done, uint64_t total, uint64_t detail, uint64_t detail_total) {
+                        progress->report(phase, done, total, detail, detail_total);
+                    };
+                    observer.placement = [progress](double x, double z, unsigned event) {
+                        progress->placement(x, z, event);
+                    };
+                    scene->set_loading_observer(std::move(observer), [progress](const char *phase, uint64_t done, uint64_t total) {
+                        progress->report(phase, done, total);
+                    });
+                };
                 std::shared_ptr<model::Scene> scene;
                 if (chunk_mode) {
                     if (!reader)
@@ -181,12 +212,14 @@ namespace init
                 } else {
                     scene = std::make_shared<model::Scene>(path);
                 }
+                attach_progress(scene);
                 scene->prepare();
                 if (infer_spawn && scene->empty()) {
                     spawn = reader->suggest_start();
                     window.cell = world_chunks::cell_at(spawn[0], spawn[2], size);
                     scene = std::make_shared<model::Scene>(reader, region_for(window, size),
                         nullptr, checkpoint, size);
+                    attach_progress(scene);
                     scene->prepare();
                 }
                 checkpoint();
@@ -203,10 +236,11 @@ namespace init
                 // The bootstrap renderer remains active on STREAM. The final
                 // world has its own initialization stream and is not published
                 // until all resource uploads have completed.
-                if (full_world && previous && async_gpu && !result.scene->empty() &&
+                if (chunk_mode && (full_world || !previous) && async_gpu && !result.scene->empty() &&
                     result.scene->added() != 0u) {
-                    std::fprintf(stderr, "[world] full CPU import %.1f ms; %zu placements; preparing GPU resources\n",
-                        cpu_ms, result.scene->retained() + result.scene->added());
+                    std::fprintf(stderr, "[world] %s CPU import %.1f ms; %zu placements; preparing GPU resources\n",
+                        full_world ? "full" : "bootstrap", cpu_ms, result.scene->retained() + result.scene->added());
+                    progress->report("Initializing GPU resources");
                     const auto gpu_begin = std::chrono::steady_clock::now();
                     try {
                         auto upload_stream = GPU.create_stream(luisa::compute::StreamTag::GRAPHICS);
@@ -222,6 +256,8 @@ namespace init
                     result.gpu_milliseconds = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - gpu_begin).count();
                 }
+                if (full_world) result.scene->release_import_reader();
+                progress->report("Waiting to publish scene", 1u, 1u);
                 return result;
             });
     }
@@ -440,7 +476,7 @@ namespace renderer
                 ImGui::TextWrapped("Gold c0 | green c1 | blue c2 | gray farther | red pending (8 rings shown)");
             if (init::ACTIVE_SOURCE)
                 ImGui::Text("Placements: %zu", init::ACTIVE_SOURCE->retained() + init::ACTIVE_SOURCE->added());
-            ImGui::TextUnformatted(init::REGION_STATUS.c_str());
+            init::draw_loading_progress(CAMERA->pos.x, CAMERA->pos.z);
             if (init::WORLD_LOADED) {
                 ImGui::Text("Source triangles: %zu | pages: %zu", init::NANITE->info.source_triangles, init::NANITE->info.pages);
                 ImGui::TextUnformatted("Chunks control LOD; model import is finished");
@@ -600,20 +636,19 @@ namespace init
                 debug_streaming_radius = value;
         }
 #endif
-        const auto start = std::chrono::steady_clock::now();
         // Load exactly the player cell first. The surrounding ring is
         // requested after first presentation, not before.
         request_region({world_chunks::cell_at(spawn[0], spawn[2], CHUNK_SIZE), 0u}, spawn, FULL_WORLD_STARTUP);
         while (REGION_JOB.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
             if (WINDOW->should_close()) {
                 REGION_CANCEL->store(true, std::memory_order_relaxed);
+                try { auto abandoned = REGION_JOB.get(); } catch (...) {}
                 return false;
             }
             WINDOW->prepare_frame();
+            ImGui::SetNextWindowSize(ImVec2(480.f, 540.f), ImGuiCond_FirstUseEver);
             ImGui::Begin("Loading scene");
-            ImGui::TextUnformatted(REGION_STATUS.c_str());
-            ImGui::Text("CPU preparation: %.1f s", std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - start).count());
+            draw_loading_progress(spawn[0], spawn[2]);
             ImGui::End();
             WINDOW->render_frame();
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -637,7 +672,8 @@ namespace init
         std::fprintf(stderr, "[nanite] initial region CPU preparation %.1f ms\n", prepared.milliseconds);
         const auto gpu_begin = std::chrono::steady_clock::now();
         if (!prepared.scene->empty()) {
-            init::NANITE->renderer = nanite_create(
+            if (prepared.renderer) init::NANITE->renderer = prepared.renderer.release();
+            else init::NANITE->renderer = nanite_create(
                 prepared.scene->get(), &init::GPU, &init::STREAM, &init::NANITE->config);
             model::check(bool(init::NANITE->renderer));
             nanite_set_capacity_radius_fallback(init::NANITE->renderer, !CHUNK_MODE);
@@ -654,7 +690,7 @@ namespace init
         }
 #endif
         std::fprintf(stderr, "[nanite] initial GPU setup %.1f ms\n",
-            std::chrono::duration<double, std::milli>(
+            prepared.gpu_milliseconds + std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - gpu_begin).count());
         renderer::CAMERA = new Camera(renderer::SCENE_INFO);
         if (CHUNK_MODE && !WORLD_LOADED) {
@@ -672,6 +708,8 @@ namespace init
             renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
         }
         REGION_STATUS = WORLD_LOADED ? "Complete model in memory" : "Ready";
+        if (LOAD_PROGRESS) LOAD_PROGRESS->publish();
+        if (WORLD_LOADED) REGION_READER.reset();
         if (WORLD_LOADED)
             std::fprintf(stderr, "[world] full model ready: %zu placements\n", ACTIVE_SOURCE->retained() + ACTIVE_SOURCE->added());
         return true;
@@ -855,6 +893,8 @@ static void service_world_region()
                 ACTIVE_SOURCE = std::move(prepared.scene);
                 WORLD_LOADED = prepared.full_world;
                 REGION_STATUS = WORLD_LOADED ? "Complete model in memory" : "Ready";
+                if (LOAD_PROGRESS) LOAD_PROGRESS->publish();
+                if (WORLD_LOADED) REGION_READER.reset();
             } else {
                 REGION_STATUS = "Superseded chunk request discarded";
             }
@@ -863,6 +903,7 @@ static void service_world_region()
         } catch (const std::exception &error) {
             FAILED_WINDOW = REQUEST_WINDOW;
             REGION_STATUS = std::string("Chunk load failed: ") + error.what();
+            if (LOAD_PROGRESS) LOAD_PROGRESS->fail(REGION_STATUS);
             std::fprintf(stderr, "[chunks] %s\n", REGION_STATUS.c_str());
         }
     }
