@@ -13304,12 +13304,17 @@ struct Residency {
             const uint rank=box_rank(center,extent);
             if(rank)request_mesh(mesh,rank);
         };
-        for (const auto &chunk : scene.chunks) {
-            if (!chunk.has_bounds) continue;
+        auto visit = [&](auto &self, uint id) -> void {
+            const auto &chunk = scene.chunks[id];
+            if (!chunk.has_bounds) return;
             const double dx = std::max({double(chunk.lo.x)-x, x-double(chunk.hi.x), 0.0});
             const double dy = std::max({double(chunk.lo.y)-y, y-double(chunk.hi.y), 0.0});
             const double dz = std::max({double(chunk.lo.z)-z, z-double(chunk.hi.z), 0.0});
-            if (dx*dx+dy*dy+dz*dz > 4.*size*size) continue;
+            if (dx*dx+dy*dy+dz*dz > 4.*size*size) return;
+            if (!chunk.world_children.empty()) {
+                for (uint child : chunk.world_children) self(self, child);
+                return;
+            }
             for (const auto &instance : chunk.instances_view())
                 prefetch_part(instance.mesh,instance.transform);
             for (const auto &instance : chunk.assemblies_view()) {
@@ -13323,6 +13328,11 @@ struct Residency {
                     prefetch_part(part.mesh,transform);
                 }
             }
+        };
+        if (scene.world_roots.empty()) {
+            for (uint id = 0u; id < scene.chunks.size(); ++id) visit(visit, id);
+        } else {
+            for (uint root : scene.world_roots) visit(visit, root);
         }
         auto old = std::move(last_near_requests);
         last_near_requests.clear();
@@ -18006,10 +18016,16 @@ static auto setup(
                 std::isfinite(query_radius) && query_radius < 1.e12;
             if (!scene.world_roots.empty()) {
                 std::vector<uint> wanted_roots;
+                std::map<uint, bool> root_ready;
+                auto request_mesh = [&](uint mesh) {
+                    auto [it, inserted] = root_ready.try_emplace(mesh, false);
+                    if (inserted) it->second = pages.request_world_mesh(mesh, wanted_roots);
+                    return it->second;
+                };
                 auto request_proxy = [&](const Chunk &node) {
                     bool ready = true;
                     for (const auto &part : scene.assemblies[node.aggregate_assembly].proxy_parts)
-                        if (!pages.request_world_mesh(part.mesh, wanted_roots)) ready = false;
+                        if (!request_mesh(part.mesh)) ready = false;
                     return ready;
                 };
                 auto traverse_world = [&](auto &self, uint id, bool need_ready) -> bool {
@@ -18034,7 +18050,7 @@ static auto setup(
                         if (visible_chunks.back().aggregate) return request_proxy(node);
                         bool ready = true;
                         for (uint mesh : node.archive_root_meshes)
-                            if (!pages.request_world_mesh(mesh, wanted_roots)) ready = false;
+                            if (!request_mesh(mesh)) ready = false;
                         return ready;
                     }
                     const float x = camera.position[0], y = camera.position[1], z = camera.position[2];
