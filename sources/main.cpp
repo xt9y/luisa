@@ -1105,9 +1105,8 @@ namespace renderer
             ImGui::Text("%.1f FPS",ImGui::GetIO().Framerate);
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
-            ImGui::Text("GST: %u projected directions (unused) / receiver-space transport",GI->stats.directions);
-            ImGui::Text("Frame shading: %s",exact_frame?"exact solar (slow)":"P1 nodal / bounded solar beams");
-            ImGui::Text("Solar pages: %u / %u",GI->stats.shadow_pages,GI->stats.shadow_candidates);
+            ImGui::TextUnformatted("GST: receiver-space quadrature / two-sided static transport");
+            ImGui::Text("Frame shading: %s",exact_frame?"original primary + exact solar (slow)":"Nanite / P1-P0 / exact solar fallback");
             ImGui::Text("Solar beams: %llu complete / %llu overflow",
                 (unsigned long long)GI->stats.solar_complete_tiles,(unsigned long long)GI->stats.solar_overflow_tiles);
             ImGui::Text("Surface charts: %llu | mass error %.3g",
@@ -1117,20 +1116,22 @@ namespace renderer
             ImGui::Text("Coarsened P1: %llu | constant charts: %llu",
                 (unsigned long long)GI->stats.coarsened_charts,(unsigned long long)GI->stats.constant_charts);
             ImGui::Text("Solar injection rays: %llu",(unsigned long long)GI->stats.solar_quadrature_rays);
-            ImGui::Text("Integrated missed supports: %llu | deferred: %llu",
+            ImGui::Text("Integrated receiver rows: %llu | deferred: %llu",
                 (unsigned long long)GI->stats.integrated_seeds,(unsigned long long)GI->stats.refinement_skipped);
-            ImGui::Text("Refinement rays: %llu | unmapped: %llu | scaled rows: %llu",
+            ImGui::Text("Transport rays: %llu | unmapped: %llu | scaled rows: %llu",
                 (unsigned long long)GI->stats.refinement_rays,(unsigned long long)GI->stats.refinement_unmapped,
                 (unsigned long long)GI->stats.scaled_rows);
+            ImGui::Text("Area-weighted escape %.4f | missing %.6f",GI->stats.mean_escape,GI->stats.mean_missing);
+            ImGui::Text("Compressed rows %llu | mean coefficient L1 %.4f",(unsigned long long)GI->stats.compressed_rows,GI->stats.mean_compression_l1);
             ImGui::Text("Solar iterations: %u; residual %.3g",GI->stats.iterations[0],GI->stats.residual[0]);
             ImGui::Text("Emission iterations: %u; residual %.3g",GI->stats.iterations[1],GI->stats.residual[1]);
             ImGui::Text("Model visibility: %s",GI->exact_visibility()?"original triangles":"UNAVAILABLE (budget)");
             ImGui::Text("Visibility geometry: %llu tris / %.2f MiB",
                 (unsigned long long)GI->stats.visibility_triangles,double(GI->stats.visibility_bytes)/1048576.);
-            ImGui::Text("Recovery: green native, cyan repaired, orange partial, pink missing");
+            ImGui::Text("Recovery: green low warning, cyan partial basis, orange sampling/compression warning, pink missing");
             ImGui::Text("Native supports: %u; coverage seeds: %llu",GI->stats.native_patches,
                 (unsigned long long)GI->stats.coverage_seeds);
-            ImGui::Text("Unresolved seeds: %llu / budget misses: %llu / depth limits: %llu",
+            ImGui::Text("Warning nodes: %llu / budget misses: %llu / depth limits: %llu",
                 (unsigned long long)GI->stats.unresolved_seeds,
                 (unsigned long long)GI->stats.seed_budget_misses,
                 (unsigned long long)GI->stats.seed_subdivision_limits);
