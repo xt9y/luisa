@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <thread>
+#include <mutex>
 #include <atomic>
 #include <array>
 #include <cmath>
@@ -68,7 +69,7 @@ struct Config {
     uint32_t max_iterations=96;
     uint32_t refinement_ray_budget=48000000;
     double residual_tolerance=1.e-4;
-    bool physical_correction=true,gradient_reconstruction=true,local_details=true,adaptive_rays=true,far_groups=true;
+    bool physical_correction=true,gradient_reconstruction=false,local_details=false,adaptive_rays=true,far_groups=true,statistical_fit=true;
     uint32_t correction_iterations=12u;
     uint32_t runtime_budget_mib=256u;
     uint32_t visibility_budget_mib=512;
@@ -95,6 +96,8 @@ struct Stats {
     bool gradients_active=false;
     uint64_t detail_rays=0,detail_shadow_rays=0,detail_cells=0,detail_candidates=0;
     double detail_rms=0.;
+    std::array<double,2> source_fit_rms{},field_fit_rms{},source_noise_rms{};
+    std::array<uint64_t,2> source_fit_nodes{},field_fit_nodes{};
     uint32_t shadow_pages=0,shadow_candidates=0;
     uint64_t solar_complete_tiles=0,solar_overflow_tiles=0,solar_candidate_indices=0,solar_branches=0;
     std::array<uint32_t,2> iterations{};
@@ -302,6 +305,7 @@ struct Transport {
     std::vector<float> quality;
     std::vector<uint32_t> integration_count;
     std::vector<float4> first_solar,first_emission;
+    std::array<std::vector<float>,2> source_variance;
     std::vector<float4> basis_meta;
     std::vector<uint32_t> solar_indices;
     std::vector<uint4> solar_beams;
@@ -585,6 +589,151 @@ struct Transport {
         return materials[id<materials.size()-1?id:materials.size()-1];
     }
     static double component(V p,uint32_t i){return i==0?p.x:i==1?p.y:p.z;}
+    // Construction-time statistical reconstruction in surface space.
+    // The local affine model is a prior for uncertain estimates, not a
+    // filter on the rendered image. Same-chart, same-side connected planar
+    // support only; never bridge missing nodes or a geometric crease.
+    struct FitReport {double rms=0.,noise=0.;uint64_t nodes=0;};
+    FitReport fit_field(std::vector<float4> &field,const std::vector<float> &variance,
+                        bool propagated) const {
+        FitReport report{};
+        const uint32_t n=uint32_t(patches.size());
+        if(!cfg.statistical_fit||n==0)return report;
+        std::vector<float4> out=field;
+        auto lookup=[&](uint32_t key,uint32_t domain){
+            uint32_t mask=uint32_t(table.size()-1u),h=hash(key,domain);
+            for(uint32_t k=0;k<stats.max_probe;++k){
+                auto e=table[(h+k)&mask];if(!e.z)break;
+                if(e.x==key&&e.y==domain)return e.z-1u;
+            }
+            return invalid;
+        };
+        auto sq=[](const float4 &v){
+            return (double(v.x)*v.x+double(v.y)*v.y+double(v.z)*v.z)/3.;
+        };
+        auto noise=[&](uint32_t id){
+            double v=std::max(0.,double(variance[id]));
+            // The first-bounce variance alone misses uncertainty introduced
+            // by later transport links. Use a conservative sample-count
+            // proxy for the propagated field; it is not an exact variance.
+            if(propagated)v+=sq(field[id])/std::max(1u,integration_count[id]);
+            return v;
+        };
+        std::atomic<uint32_t> next{0};
+        std::mutex total_mutex;
+        double total_change=0.,total_noise=0.,total_area=0.;
+        auto work=[&]{
+            double change=0.,noise_mass=0.,area_mass=0.;uint64_t affected=0;
+            for(;;){
+                uint32_t start=next.fetch_add(64u);if(start>=n)break;
+                for(uint32_t i=start;i<std::min(n,start+64u);++i){
+                    const auto &p=patches[i];const auto &m=material(p.material);
+                    double own_var=noise(i);
+                    area_mass+=p.area;noise_mass+=p.area*own_var;
+                    if(m.grid.w<=0.f)continue;
+                    V center=p.position_sum*(1./p.area),normal=unit(p.normal_sum);
+                    if(dot(normal,normal)<.5)continue;
+                    uint32_t axis=uint32_t(m.orientation.w);
+                    struct Site{uint32_t id;int x,y;double u,v,w,var;};
+                    std::array<Site,25> sites{};
+                    std::array<bool,25> visited{};
+                    sites[0]={i,0,0,0.,0.,1.,own_var};visited[12]=true;
+                    uint32_t count=1;
+                    // Flood the 5x5 chart neighborhood along valid grid
+                    // edges; no interpolation across missing surface support.
+                    constexpr int dx[]={-1,1,0,0},dy[]={0,0,-1,1};
+                    int ix=int(p.key&16383u),iy=int((p.key>>14u)&16383u);
+                    uint32_t side=p.key&(1u<<28u);
+                    for(uint32_t k=0;k<count;++k)for(uint32_t dir=0;dir<4u;++dir){
+                        int x=sites[k].x+dx[dir],y=sites[k].y+dy[dir];
+                        if(std::abs(x)+std::abs(y)>2)continue;
+                        int slot=(y+2)*5+x+2;
+                        if(visited[slot])continue;
+                        visited[slot]=true;
+                        if(ix+x<0||ix+x>16383||iy+y<0||iy+y>16383)continue;
+                        uint32_t j=lookup(uint32_t(ix+x)|(uint32_t(iy+y)<<14u)|side,p.material);
+                        if(j==invalid)continue;
+                        const auto &q=patches[j];
+                        V pos=q.position_sum*(1./q.area),nn=unit(q.normal_sum),d=pos-center;
+                        if(dot(normal,nn)<.985||std::abs(dot(d,normal))*m.grid.w>.12||
+                           dot(d,d)*m.grid.w*m.grid.w>12.)continue;
+                        // Also require continuity between the current site
+                        // and its immediate neighbor.
+                        const auto &a=patches[sites[k].id];
+                        V edge=pos-a.position_sum*(1./a.area);
+                        if(dot(edge,edge)*m.grid.w*m.grid.w>4.)continue;
+                        sites[count++]={j,x,y,component(d,(axis+1u)%3u)*m.grid.w,
+                            component(d,(axis+2u)%3u)*m.grid.w,0.,noise(j)};
+                    }
+                    if(count<4u)continue;
+                    double average_var=0.;
+                    for(uint32_t k=0;k<count;++k)average_var+=sites[k].var;
+                    average_var/=count;
+                    // A zero-hit estimate is not necessarily a zero-noise
+                    // estimate. Borrow a conservative variance floor only.
+                    double floor=std::max(1.e-20,.25*average_var);
+                    double sw=0.,su=0.,sv=0.;std::array<double,3> mean{};
+                    for(uint32_t k=0;k<count;++k){
+                        auto &a=sites[k];
+                        a.w=1./((1.+.5*(a.u*a.u+a.v*a.v))*std::max(a.var,floor));
+                        // Bound the weight ratio to avoid a single dark node
+                        // dominating the fit.
+                        a.w=std::min(a.w,4./std::max(average_var,1.e-20));
+                        sw+=a.w;su+=a.w*a.u;sv+=a.w*a.v;
+                        for(uint32_t c=0;c<3u;++c)mean[c]+=a.w*field[a.id][c];
+                    }
+                    su/=sw;sv/=sw;for(auto &v:mean)v/=sw;
+                    double uu=0.,uv=0.,vv=0.;std::array<double,3> uy{},vy{};
+                    for(uint32_t k=0;k<count;++k){
+                        const auto &a=sites[k];double u=a.u-su,v=a.v-sv,w=a.w/sw;
+                        uu+=w*u*u;uv+=w*u*v;vv+=w*v*v;
+                        for(uint32_t c=0;c<3u;++c){
+                            double f=field[a.id][c]-mean[c];uy[c]+=w*u*f;vy[c]+=w*v*f;
+                        }
+                    }
+                    // If the local support is nearly one-dimensional,
+                    // avoid inventing a transverse slope.
+                    double ridge=1.e-8*std::max(1.,uu+vv);
+                    uu+=ridge;vv+=ridge;
+                    double det=uu*vv-uv*uv;
+                    if(det<=0.)continue;
+                    std::array<double,3> gx{},gy{},prediction{};
+                    for(uint32_t c=0;c<3u;++c){
+                        gx[c]=(vv*uy[c]-uv*vy[c])/det;gy[c]=(uu*vy[c]-uv*uy[c])/det;
+                        prediction[c]=mean[c]-gx[c]*su-gy[c]*sv;
+                    }
+                    double residual=0.,expected=0.;
+                    for(uint32_t k=0;k<count;++k){
+                        const auto &a=sites[k];double w=a.w/sw;
+                        for(uint32_t c=0;c<3u;++c){
+                            double d=double(field[a.id][c])-prediction[c]-gx[c]*a.u-gy[c]*a.v;
+                            residual+=w*d*d/3.;
+                        }
+                        expected+=w*std::max(a.var,floor);
+                    }
+                    // Empirical-Bayes shrinkage: only suppress variation
+                    // consistent with the estimated sampling uncertainty.
+                    // Strong unexplained spatial variation retains its data.
+                    double signal=std::max(0.,residual-expected*.65);
+                    double sigma=std::max(own_var,floor);
+                    double blend=.9*sigma/std::max(sigma+2.*signal,1.e-20);
+                    if(blend<.02)continue;
+                    float4 value=field[i];
+                    for(uint32_t c=0;c<3u;++c)value[c]=float(std::max(0.,double(value[c])+blend*(prediction[c]-value[c])));
+                    out[i]=value;change+=p.area*sq(value-field[i]);++affected;
+                }
+            }
+            std::lock_guard<std::mutex> lock(total_mutex);
+            total_change+=change;total_noise+=noise_mass;total_area+=area_mass;report.nodes+=affected;
+        };
+        std::vector<std::thread> threads;
+        for(uint32_t i=1;i<std::clamp(std::thread::hardware_concurrency(),1u,8u);++i)threads.emplace_back(work);
+        work();for(auto &thread:threads)thread.join();
+        field.swap(out);
+        report.rms=std::sqrt(total_change/std::max(total_area,1.e-30));
+        report.noise=std::sqrt(total_noise/std::max(total_area,1.e-30));
+        return report;
+    }
     struct Basis {std::array<uint32_t,3> key;std::array<double,3> weight;};
     static uint32_t node_key(uint32_t x,uint32_t y,uint32_t side){
         return x|(y<<14u)|(side<<28u);
@@ -977,6 +1126,7 @@ struct Transport {
         // surfaces that occupy the image rather than tiny ornamental charts.
         std::vector<double>().swap(importance);
         t.first_solar.resize(n);t.first_emission.resize(n);t.integration_count.resize(n);
+        for(auto &v:t.source_variance)v.resize(n);
         t.col.resize(offsets.back());t.value.resize(offsets.back());
         std::vector<float> escape(n),missing(n),compression(n),compression_radiance(n);
         std::atomic<uint64_t> rays{0},unmapped{0},solar_rays{0};
@@ -1085,6 +1235,7 @@ struct Transport {
                     entries.clear();compact.clear();
                     double escaped=0.,lost=0.,half_sun[2]{},half_count[2]{};
                     float4 first_solar=make_float4(0.f),first_emission=make_float4(0.f);
+                    double square_s=0.,square_e=0.;
                     const auto &receiver=t.material(p.material);
                     // Common random numbers on the same chart side reduce
                     // artificial node-to-node variation on planar surfaces.
@@ -1124,8 +1275,14 @@ struct Transport {
                             if(!t.visibility.trace_cpu(shadow_origin,direction,limit,eps*.1,true).hit)
                                 sunlight+=cosine/(4.*pi);
                         }
-                        first_solar+=source.rho*float(w*sunlight);
-                        first_emission+=source.emission*float(w);
+                        auto sample_s=receiver.rho*source.rho*float(sunlight);
+                        auto sample_e=receiver.rho*source.emission;
+                        first_solar+=sample_s*float(w);
+                        first_emission+=sample_e*float(w);
+                        for(uint32_t c=0;c<3u;++c){
+                            square_s+=double(sample_s[c])*sample_s[c];
+                            square_e+=double(sample_e[c])*sample_e[c];
+                        }
                         half_sun[half]+=sunlight*pi*(double(source.rho.x)+source.rho.y+source.rho.z)/3.;
                         auto b=t.basis(point+t.lo,hit.normal,hit.material);
                         for(uint32_t k=0;k<3u;++k){
@@ -1137,8 +1294,15 @@ struct Transport {
                             entries.push_back({target,w*f,w*f*energy,w*f/(1.+hit.distance/std::max(t.cell*.02,std::sqrt(p.area)))});
                         }
                     }
-                    t.first_solar[i]=receiver.rho*first_solar;
-                    t.first_emission[i]=receiver.rho*first_emission;
+                    t.first_solar[i]=first_solar;
+                    t.first_emission[i]=first_emission;
+                    double norm_s=0.,norm_e=0.;
+                    for(uint32_t c=0;c<3u;++c){
+                        norm_s+=double(first_solar[c])*first_solar[c];
+                        norm_e+=double(first_emission[c])*first_emission[c];
+                    }
+                    t.source_variance[0][i]=float(std::max(0.,square_s/count-norm_s)/(3.*std::max(1u,count-1u)));
+                    t.source_variance[1][i]=float(std::max(0.,square_e/count-norm_e)/(3.*std::max(1u,count-1u)));
                     std::sort(entries.begin(),entries.end(),[](auto a,auto b){return a.first<b.first;});
                     for(auto e:entries){
                         if(!compact.empty()&&compact.back().first==e.first){compact.back().second+=e.second;compact.back().energy+=e.energy;compact.back().proximity+=e.proximity;}
@@ -1276,6 +1440,14 @@ struct Transport {
             t.table[j]=make_uint4(p.key,p.material,i+1u,1u);
         }
         t.stats.patches=n;t.stats.coefficients=t.row.back();
+        if(config.statistical_fit){
+            for(uint32_t mode=0;mode<2u;++mode){
+                auto fit=t.fit_field(mode?t.first_emission:t.first_solar,t.source_variance[mode],false);
+                t.stats.source_fit_rms[mode]=fit.rms;t.stats.source_noise_rms[mode]=fit.noise;t.stats.source_fit_nodes[mode]=fit.nodes;
+                std::fprintf(stderr,"GST: source %u estimated sample SE %.6g, affine-fit change RMS %.6g, %llu fitted nodes\n",
+                    mode,fit.noise,fit.rms,(unsigned long long)fit.nodes);
+            }
+        }
         // Keep the visibility accelerator within a separately reported budget.
         // If a scene exceeds it, the old projected visibility remains explicit;
         // never advertise exact visibility when the original model is absent.
@@ -1644,6 +1816,17 @@ public:
                 std::fprintf(stderr,"GST: independent correction %u nodes / %llu hemisphere rays / %llu shadow rays; pre-correction RMS %.6g, SE %.6g, applied defect RMS %.6g\n",
                     selected,(unsigned long long)stats.correction_rays,(unsigned long long)stats.correction_solar_rays,
                     stats.physical_residual_rms,stats.physical_residual_se,stats.correction_rms);
+            }
+        }
+        if(t.cfg.statistical_fit){
+            for(uint32_t mode=0;mode<2u;++mode){
+                std::vector<float4> field(n_);
+                stream_<<response_[mode].copy_to(field.data())<<lcompute::synchronize();
+                auto fit=t.fit_field(field,t.source_variance[mode],true);
+                stats.field_fit_rms[mode]=fit.rms;stats.field_fit_nodes[mode]=fit.nodes;
+                stream_<<response_[mode].copy_from(field.data())<<lcompute::synchronize();
+                std::fprintf(stderr,"GST: response %u affine-fit change RMS %.6g, %llu fitted nodes\n",
+                    mode,fit.rms,(unsigned long long)fit.nodes);
             }
         }
         for(uint32_t i=native_;i<n_;++i)local_residual[i]=1.f;
