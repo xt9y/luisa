@@ -300,8 +300,9 @@ namespace renderer
             return fallback;
         };
         transport_config.physical_correction=enabled("GST_PHYSICAL_CORRECTION",true);
-        transport_config.gradient_reconstruction=enabled("GST_GRADIENTS",true);
-        transport_config.local_details=enabled("GST_LOCAL_DETAILS",true);
+        transport_config.gradient_reconstruction=enabled("GST_GRADIENTS",false);
+        transport_config.local_details=enabled("GST_LOCAL_DETAILS",false);
+        transport_config.statistical_fit=enabled("GST_STATISTICAL_FIT",true);
         transport_config.adaptive_rays=enabled("GST_ADAPTIVE_RAYS",true);
         transport_config.far_groups=enabled("GST_FAR_GROUPS",true);
         if(const char *v=std::getenv("GST_FIRST_BOUNCE_ONLY");v&&v[0]=='1'){
@@ -1262,7 +1263,7 @@ namespace renderer
             ImGui::Text("%.1f FPS",ImGui::GetIO().Framerate);
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
-            ImGui::TextUnformatted("GST: adaptive residual-corrected diffuse transport");
+            ImGui::TextUnformatted("GST: variance-aware surface transport");
             ImGui::Text("Frame shading: %s",exact_frame?"original primary + exact solar (slow)":"Nanite / P1-P0 / exact solar fallback");
             ImGui::Text("Solar beams: %llu complete / %llu overflow",
                 (unsigned long long)GI->stats.solar_complete_tiles,(unsigned long long)GI->stats.solar_overflow_tiles);
@@ -1290,6 +1291,10 @@ namespace renderer
             ImGui::Text("Corrected nodes %llu | measured defect RMS %.5g | estimated SE %.5g",
                 (unsigned long long)GI->stats.correction_nodes,GI->stats.physical_residual_rms,GI->stats.physical_residual_se);
             ImGui::Text("Applied defect RMS %.5g | gradients %s",GI->stats.correction_rms,GI->stats.gradients_active?"on":"off");
+            ImGui::Text("Solar source fit: %llu nodes | SE %.5g | change RMS %.5g",
+                (unsigned long long)GI->stats.source_fit_nodes[0],GI->stats.source_noise_rms[0],GI->stats.source_fit_rms[0]);
+            ImGui::Text("Solar field fit: %llu nodes | change RMS %.5g",
+                (unsigned long long)GI->stats.field_fit_nodes[0],GI->stats.field_fit_rms[0]);
             ImGui::Text("Local detail cells %llu / %llu candidates | coefficient RMS %.5g",
                 (unsigned long long)GI->stats.detail_cells,(unsigned long long)GI->stats.detail_candidates,GI->stats.detail_rms);
             ImGui::Text("Base solar iterations: %u; algebraic residual %.3g",GI->stats.iterations[0],GI->stats.residual[0]);
