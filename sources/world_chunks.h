@@ -71,6 +71,22 @@ namespace world_chunks {
     inline bool can_publish(Window resident, Window candidate, Cell, uint32_t) {
         return candidate != resident && candidate.covers(resident);
     }
+    // Fixed-size player-centered working set with a large prefetch margin.
+    // Do not recenter on every cell boundary or accumulate all visited cells.
+    inline Window next_bounded_window(Window resident, Cell player, uint32_t radius) {
+        const uint32_t guard = std::min(radius, std::max(2u, radius / 2u));
+        if (resident.radius == radius && resident.covers({player, guard}))
+            return resident;
+        return {player, radius};
+    }
+    inline bool can_publish_bounded(Window resident, Window candidate, Cell player) {
+        if (candidate == resident) return false;
+        const uint32_t guard = std::min(2u, candidate.radius);
+        // Keep the active snapshot until the replacement covers the player.
+        // On rapid movement discard stale work, not the current geometry.
+        return candidate.covers({player, guard}) ||
+            (!resident.contains(player) && candidate.contains(player));
+    }
     inline Cell cell_at(double x, double z, double size) {
         auto axis = [size](double value) -> int64_t {
             const double n = std::floor(value / size);
