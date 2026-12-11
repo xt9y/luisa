@@ -74,6 +74,8 @@ struct Stats {
     uint64_t geometry_supports=0,integrated_seeds=0,refinement_rays=0,refinement_unmapped=0,refinement_skipped=0;
     uint64_t scaled_rows=0,charts=0,mass_pieces=0,solar_quadrature_rays=0;
     double mass_error=0.;
+    uint64_t compressed_pairs=0,far_blocks=0;
+    double max_block_error=0.;
     double geometry_area=0.,projected_area=0.;
     uint64_t unmapped_sun_samples=0,coincident_layers=0;
     uint64_t visibility_triangles=0,visibility_bytes=0;
@@ -250,7 +252,8 @@ struct Transport {
     std::vector<Material> materials;
     std::vector<Patch> patches;
     std::vector<uint4> table;
-    std::vector<uint32_t> row,col;
+    std::vector<uint32_t> row,col,block_row,block_nodes,incident_row,incident_side;
+    std::vector<float> block_weights,incident_weights;
     std::vector<float> value;
     std::vector<float4> rho,emission,source_rho,source_emission;
     Visibility visibility;
@@ -262,6 +265,108 @@ struct Transport {
     std::array<Projection,4> solar_projections;
     Projection shadow_projection;
 
+    // Matrix-free hierarchical far-field compression. Each accepted block
+    // uses W_ij = row_i * col_j / total. This preserves all endpoint row
+    // masses and reciprocity. The Frobenius test includes implicit zeros,
+    // so sparsely visible blocks are not falsely classified as low rank.
+    void compress_far(std::vector<std::pair<uint64_t,double>> &edges){
+        struct Incident {uint32_t node,side;float weight;};
+        std::vector<Incident> incident;
+        block_row.push_back(0u);
+        for(uint32_t level:{3u,2u,1u}){
+            const uint32_t width=1u<<level,mask=width-1u,slots=width*width;
+            struct Group{
+                V lo{1.e300,1.e300,1.e300},hi{-1.e300,-1.e300,-1.e300};
+                V center{};double radius=0.;uint32_t count=0;
+            };
+            std::vector<Group> groups;
+            std::vector<uint32_t> group(patches.size()),slot(patches.size());
+            std::unordered_map<uint64_t,uint32_t> map;
+            for(uint32_t i=0;i<patches.size();++i){
+                const auto &p=patches[i];
+                uint32_t x=p.key&16383u,y=(p.key>>14u)&16383u,side=(p.key>>28u)&1u;
+                uint64_t k=(uint64_t(p.material)<<32)|node_key(x>>level,y>>level,side);
+                auto [it,new_group]=map.emplace(k,uint32_t(groups.size()));
+                if(new_group)groups.emplace_back();
+                uint32_t id=it->second;group[i]=id;slot[i]=(y&mask)*width+(x&mask);
+                auto &g=groups[id];++g.count;
+                double pad=2./std::max(1.e-20,double(material(p.material).grid.w));
+                V q=p.anchor;
+                g.lo=Visibility::low(g.lo,q-V{pad,pad,pad});
+                g.hi=Visibility::high(g.hi,q+V{pad,pad,pad});
+            }
+            std::unordered_map<uint64_t,uint32_t>().swap(map);
+            for(auto &g:groups){g.center=(g.lo+g.hi)*.5;V h=g.hi-g.center;g.radius=std::sqrt(dot(h,h));}
+            struct Candidate {uint64_t pair;uint32_t edge;};
+            std::vector<Candidate> candidates;
+            for(uint32_t e=0;e<edges.size();++e){
+                auto [k,w]=edges[e];if(w<=0.)continue;
+                uint32_t a=group[uint32_t(k>>32)],b=group[uint32_t(k)];
+                if(a==b||groups[a].count<2u||groups[b].count<2u)continue;
+                V delta=groups[a].center-groups[b].center;
+                double reach=3.*(groups[a].radius+groups[b].radius);
+                if(dot(delta,delta)<reach*reach)continue;
+                if(a>b)std::swap(a,b);
+                candidates.push_back({(uint64_t(a)<<32)|b,e});
+            }
+            std::sort(candidates.begin(),candidates.end(),[](auto a,auto b){
+                return a.pair==b.pair?a.edge<b.edge:a.pair<b.pair;
+            });
+            for(size_t begin=0;begin<candidates.size();){
+                size_t end=begin+1;
+                while(end<candidates.size()&&candidates[end].pair==candidates[begin].pair)++end;
+                if(end-begin<8u){begin=end;continue;}
+                uint32_t a_group=uint32_t(candidates[begin].pair>>32);
+                std::array<double,64> ra{},rb{};
+                std::array<uint32_t,64> na{},nb{};
+                double total=0.,norm2=0.;
+                for(size_t k=begin;k<end;++k){
+                    auto [key,w]=edges[candidates[k].edge];
+                    uint32_t a=uint32_t(key>>32),b=uint32_t(key);
+                    if(group[a]!=a_group)std::swap(a,b);
+                    uint32_t x=slot[a],y=slot[b];
+                    na[x]=a;nb[y]=b;ra[x]+=w;rb[y]+=w;total+=w;norm2+=w*w;
+                }
+                uint32_t ac=0,bc=0;double aa=0.,bb=0.,cross_term=0.;
+                for(uint32_t i=0;i<slots;++i){
+                    if(ra[i]>0.)++ac;if(rb[i]>0.)++bc;
+                    aa+=ra[i]*ra[i];bb+=rb[i]*rb[i];
+                }
+                if(total<=1.e-30||ac<2u||bc<2u||2u*(end-begin)<=3u*(ac+bc)+4u){begin=end;continue;}
+                for(size_t k=begin;k<end;++k){
+                    auto [key,w]=edges[candidates[k].edge];
+                    uint32_t a=uint32_t(key>>32),b=uint32_t(key);
+                    if(group[a]!=a_group)std::swap(a,b);
+                    cross_term+=w*ra[slot[a]]*rb[slot[b]]/total;
+                }
+                double error=std::sqrt(std::max(0.,norm2+aa*bb/(total*total)-2.*cross_term)/std::max(norm2,1.e-30));
+                if(error>.015){begin=end;continue;}
+                uint32_t sa=uint32_t(block_row.size()-1u),sb=sa+1u;
+                auto append=[&](const auto &r,const auto &nodes,uint32_t opposite){
+                    for(uint32_t i=0;i<slots;++i)if(r[i]>0.){
+                        uint32_t n=nodes[i];
+                        block_nodes.push_back(n);block_weights.push_back(float(r[i]/total));
+                        incident.push_back({n,opposite,float(r[i]/patches[n].area)});
+                    }
+                    block_row.push_back(uint32_t(block_nodes.size()));
+                };
+                append(ra,na,sb);append(rb,nb,sa);
+                for(size_t k=begin;k<end;++k)edges[candidates[k].edge].second=0.;
+                stats.compressed_pairs+=end-begin;++stats.far_blocks;
+                stats.max_block_error=std::max(stats.max_block_error,error);
+                begin=end;
+            }
+        }
+        edges.erase(std::remove_if(edges.begin(),edges.end(),[](auto e){return e.second<=0.;}),edges.end());
+        std::sort(incident.begin(),incident.end(),[](auto a,auto b){
+            return a.node==b.node?a.side<b.side:a.node<b.node;
+        });
+        incident_row.assign(patches.size()+1u,0u);
+        for(auto i:incident){++incident_row[i.node+1u];incident_side.push_back(i.side);incident_weights.push_back(i.weight);}
+        for(uint32_t i=0;i<patches.size();++i)incident_row[i+1u]+=incident_row[i];
+        std::fprintf(stderr,"GST: %llu hierarchical far blocks compress %llu reciprocal pairs, max block L2 %.5g\n",
+            (unsigned long long)stats.far_blocks,(unsigned long long)stats.compressed_pairs,stats.max_block_error);
+    }
     // Conservative light-space beam cache. A beam stores all potentially
     // frontmost triangles, not a sampled depth. Uniformly covered beams have
     // a guaranteed lower bound on the front depth; triangles below that bound
@@ -1017,15 +1122,18 @@ struct Transport {
         for(uint32_t i=0;i<row_mass.size();++i){
             if(row_mass[i]>t.patches[i].area&&row_mass[i]>0.){
                 row_mass[i]=t.patches[i].area/row_mass[i];++t.stats.scaled_rows;
+                t.quality[i]=std::max(t.quality[i],float(1.-row_mass[i]));
             }else row_mass[i]=1.;
         }
         for(auto &[k,w]:edges)w*=std::min(row_mass[uint32_t(k>>32)],row_mass[uint32_t(k)]);
         std::vector<double>().swap(row_mass);
+        t.stats.unresolved_seeds=0;for(float q:t.quality)if(q>.01f)++t.stats.unresolved_seeds;
         const uint32_t n=uint32_t(t.patches.size());
         t.row.assign(size_t(n)+1,0);
         std::vector<std::pair<uint64_t,double>> sorted(edges.begin(),edges.end());
         std::unordered_map<uint64_t,double>().swap(edges);
         std::unordered_map<uint64_t,uint32_t>().swap(ids);
+        t.compress_far(sorted);
         std::sort(sorted.begin(),sorted.end(),[](auto &a,auto &b){return a.first<b.first;});
         for(auto [k,w]:sorted){uint32_t a=uint32_t(k>>32),b=uint32_t(k);++t.row[a+1];if(a!=b)++t.row[b+1];}
         for(uint32_t i=0;i<n;++i)t.row[i+1]+=t.row[i];
@@ -1039,6 +1147,7 @@ struct Transport {
             t.rho.push_back(m.rho);t.emission.push_back(m.emission);
             double sun=std::clamp(p.sun/std::max(p.area,1.e-30),0.,1./pi);
             double sum=0.;for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=t.value[j];
+            for(uint32_t j=t.incident_row[i];j<t.incident_row[i+1];++j)sum+=t.incident_weights[j];
             t.stats.max_row=std::max(t.stats.max_row,sum);
             if(sum>1.00001)throw std::runtime_error("GST nonconservative footprint row");
             t.injection.push_back(float(sun));
@@ -1081,7 +1190,9 @@ class Gpu {
     bool exact_visibility_=false;
     size_t bytes_=0;
     lcompute::Buffer<uint4> table_;
-    lcompute::Buffer<uint32_t> row_,col_;
+    lcompute::Buffer<uint32_t> row_,col_,block_row_,block_nodes_,incident_row_,incident_side_;
+    lcompute::Buffer<float> block_weights_,incident_weights_;
+    lcompute::Buffer<float4> block_means_;
     lcompute::Buffer<float> value_,shadow_,shadow_fine_;
     lcompute::Buffer<uint32_t> shadow_pages_,solar_indices_;
     lcompute::Buffer<uint4> solar_beams_;
@@ -1127,6 +1238,10 @@ public:
         using namespace lcompute;
         table_=upload(t.table);row_=upload(t.row);col_=upload(t.col);value_=upload(t.value);
         basis_meta_=upload(t.basis_meta);node_quality_=upload(t.quality);
+        block_row_=upload(t.block_row);block_nodes_=upload(t.block_nodes);block_weights_=upload(t.block_weights);
+        incident_row_=upload(t.incident_row);incident_side_=upload(t.incident_side);incident_weights_=upload(t.incident_weights);
+        const uint32_t sides=uint32_t(t.block_row.size()-1u);
+        block_means_=alloc<float4>(std::max(1u,sides));
         injection_=upload(t.injection);rho_=upload(t.rho);emission_=upload(t.emission);
         source_rho_=upload(t.source_rho);source_emission_=upload(t.source_emission);shadow_=upload(t.shadow_depth);
         shadow_fine_=upload(t.shadow_fine);shadow_pages_=upload(t.shadow_pages);
@@ -1152,12 +1267,21 @@ public:
             UInt i=dispatch_id().x;b_[0]->write(i,source(i,mode));
         });
         std::array<Shader1D<uint32_t>,2> step;
+        std::array<Shader1D<>,2> reduce;
         for(uint32_t a=0;a<2;++a){
             uint32_t c=1-a;
+            if(sides)reduce[a]=gpu_.compile<1>([&,a](){
+                UInt i=dispatch_id().x;Float4 sum=lcompute::make_float4(0.f);
+                for(auto j:lcompute::dynamic_range(block_row_->read(i),block_row_->read(i+1u)))
+                    sum+=b_[a]->read(block_nodes_->read(j))*block_weights_->read(j);
+                block_means_->write(i,sum);
+            });
             step[a]=gpu_.compile<1>([&,a,c](UInt mode){
                 UInt i=dispatch_id().x;Float4 sum=lcompute::make_float4(0.f);
                 for(auto j:lcompute::dynamic_range(row_->read(i),row_->read(i+1u)))
                     sum+=b_[a]->read(col_->read(j))*value_->read(j);
+                if(sides)for(auto j:lcompute::dynamic_range(incident_row_->read(i),incident_row_->read(i+1u)))
+                    sum+=block_means_->read(incident_side_->read(j))*incident_weights_->read(j);
                 b_[c]->write(i,source(i,mode)+rho_->read(i)*sum);
             });
         }
@@ -1173,7 +1297,7 @@ public:
         // actual discrete operator; then execute and verify that GPU solve.
         std::vector<float> local_residual(n_,0.f);
         for(uint32_t mode=0;mode<2;++mode){
-            std::vector<float4> d(n_),b(n_),next(n_),actual(n_);
+            std::vector<float4> d(n_),b(n_),next(n_),actual(n_),means(sides);
             for(uint32_t i=0;i<n_;++i){
                 d[i]=mode==1?t.emission[i]:t.rho[i]*t.injection[i];
                 b[i]=d[i];
@@ -1182,9 +1306,17 @@ public:
             double residual=0.;
             for(uint32_t k=0;k<=t.cfg.max_iterations;++k){
                 double diff=0.,scale=0.;
+                for(uint32_t i=0;i<sides;++i){
+                    auto sum=luisa::make_float4(0.f);
+                    for(uint32_t j=t.block_row[i];j<t.block_row[i+1u];++j)
+                        sum+=b[t.block_nodes[j]]*t.block_weights[j];
+                    means[i]=sum;
+                }
                 for(uint32_t i=0;i<n_;++i){
                     auto sum=luisa::make_float4(0.f);
                     for(uint32_t j=t.row[i];j<t.row[i+1];++j)sum+=b[t.col[j]]*t.value[j];
+                    for(uint32_t j=t.incident_row[i];j<t.incident_row[i+1u];++j)
+                        sum+=means[t.incident_side[j]]*t.incident_weights[j];
                     next[i]=d[i]+t.rho[i]*sum;
                     for(uint32_t c=0;c<3u;++c){
                         double delta=double(next[i][c])-b[i][c];
@@ -1207,7 +1339,10 @@ public:
             std::fprintf(stderr,"GST: response %u, %u iterations, residual %.8g%s\n",
                 mode,iterations,residual,residual>t.cfg.residual_tolerance?" (cap reached)":"");
             stream_<<prepare(mode).dispatch(n_);
-            for(uint32_t j=0;j<iterations;++j)stream_<<step[j%2](mode).dispatch(n_);
+            for(uint32_t j=0;j<iterations;++j){
+                if(sides)stream_<<reduce[j%2]().dispatch(sides);
+                stream_<<step[j%2](mode).dispatch(n_);
+            }
             stream_<<finish(mode,iterations%2).dispatch(n_)<<lcompute::synchronize();
             stream_<<response_[mode].copy_to(actual.data())<<lcompute::synchronize();
             double e=0.,r=0.;
@@ -1227,7 +1362,10 @@ public:
         prepare=Shader1D<uint32_t>{};
         finish=Shader1D<uint32_t,uint32_t>{};
         for(auto &s:step)s=Shader1D<uint32_t>{};
+        for(auto &s:reduce)s=Shader1D<>{};
         release(row_);release(col_);release(value_);release(rho_);release(emission_);
+        release(block_row_);release(block_nodes_);release(block_weights_);release(incident_row_);
+        release(incident_side_);release(incident_weights_);release(block_means_);
         for(auto &b:b_)release(b);
         // Every basis node participated in the same transport solve. No
         // post-solve neighbor gather or repaired radiance buffer is used.
