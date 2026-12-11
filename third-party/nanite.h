@@ -12101,6 +12101,7 @@ struct DebugMeshInstance {
 #endif
 
 struct Scene {
+    std::function<void(const char *, uint64_t, uint64_t)> load_progress;
     std::vector<Asset> assets;
     std::vector<Assembly> assemblies;
     size_t shared_assembly_part_count{};
@@ -13036,6 +13037,7 @@ struct Residency {
             mark_resident(i, slot);
             roots.push_back(i);
         }
+        if (s.load_progress) s.load_progress("Uploading root geometry", 0u, roots.size());
         constexpr size_t batch_words = (32u * 1024u * 1024u) / sizeof(uint4);
         for (size_t first = 0; first < roots.size();) {
             size_t end = first, count = 0u;
@@ -13086,6 +13088,7 @@ struct Residency {
                                     staging.size()).copy_from(staging.data())
                        << lcompute::synchronize();
             first = end;
+            if (s.load_progress) s.load_progress("Uploading root geometry", first, roots.size());
         }
         std::vector<uint> zero_requests(
             std::max<size_t>(1u, s.pages.size()), 0u);
@@ -14685,7 +14688,7 @@ static void publish_chunk_proxy(Scene &scene, uint chunk_id, ChunkProxyBuild &re
 static void build_spatial_chunk_proxies(Scene &scene) {
     // Limit temporary memory and CPU contention with the active renderer.
     // The source scene is immutable until every worker in a batch has joined.
-    unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+    unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 2u);
     if (const char *value = std::getenv("NANITE_PROXY_WORKERS")) {
         char *end = nullptr;
         const unsigned long n = std::strtoul(value, &end, 10);
@@ -14701,7 +14704,8 @@ static void build_spatial_chunk_proxies(Scene &scene) {
             candidates.push_back(id);
     }
     workers = std::min(workers, std::max(1u, narrow(candidates.size())));
-    const size_t batch_size = size_t(workers) * 4u;
+    const size_t batch_size = size_t(workers);
+    if (scene.load_progress) scene.load_progress("Compiling spatial proxies", 0u, candidates.size());
     for (size_t first = 0; first < candidates.size(); first += batch_size) {
         const size_t count = std::min(batch_size, candidates.size() - first);
         std::vector<ChunkProxyBuild> results(count);
@@ -14732,6 +14736,7 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         }
         for (size_t i = 0; i < count; ++i)
             publish_chunk_proxy(scene, candidates[first + i], results[i]);
+        if (scene.load_progress) scene.load_progress("Compiling spatial proxies", first + count, candidates.size());
     }
     if (!candidates.empty())
         std::fprintf(stderr, "[nanite] prepared %zu spatial proxy candidates with %u CPU workers\n",
@@ -15161,6 +15166,7 @@ static auto setup(
 {
     using namespace lcompute;
 
+    if (scene.load_progress) scene.load_progress("Preparing GPU metadata and pipelines", 0u, 0u);
     const uint width = config.width, height = config.height;
     const uint pixels = width * height;
     const bool raster_unbucketed = env_enabled("NANITE_RASTER_UNBUCKETED");
@@ -18473,6 +18479,7 @@ nanite_renderer *nanite_create_with_upload_stream(nanite_scene *scene, void *dev
             *static_cast<lcompute::Stream *>(stream),
             *static_cast<lcompute::Stream *>(upload_stream), c, shared);
         *static_cast<lcompute::Stream *>(upload_stream) << lcompute::synchronize();
+        if (scene->data->load_progress) scene->data->load_progress("GPU resources ready", 1u, 1u);
         // Retain cell identities so a following resident window can reuse
         // unchanged chunk aggregates without regenerating them.
         scene->sealed = true;
