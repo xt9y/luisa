@@ -24,6 +24,8 @@ namespace scene
         std::vector<float> colors;
         std::vector<uint32_t> indices;
         uint32_t material_id{UINT32_MAX};
+        std::vector<uint32_t> surface_charts;
+        uint32_t chart_count{};
     };
 
     struct Instance
@@ -31,6 +33,7 @@ namespace scene
         uint32_t mesh_id{};
         std::array<float, 16> transform{};
         float chunk_size{64.0f};
+        uint32_t domain_base{};
     };
 
     struct Data
