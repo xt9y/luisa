@@ -846,7 +846,7 @@ class Gpu {
     lcompute::Buffer<float4> solar_params_;
     lcompute::Buffer<float4> visibility_nodes_,visibility_vertices_,anchors_,anchor_normals_;
     lcompute::Buffer<uint4> visibility_triangles_;
-    lcompute::Buffer<float> injection_,seed_quality_;
+    lcompute::Buffer<float> injection_,seed_quality_,residual_;
     lcompute::Buffer<float4> rho_,emission_,source_rho_,source_emission_,centroids_,normals_,b_[2],response_[2];
     template<class T> lcompute::Buffer<T> upload(const std::vector<T> &src){
         auto b=gpu_.create_buffer<T>(std::max<size_t>(1,src.size()));
@@ -927,6 +927,7 @@ public:
         });
         // Determine the required bounce count using the residual of the
         // actual discrete operator; then execute and verify that GPU solve.
+        std::vector<float> local_residual(n_,0.f);
         for(uint32_t mode=0;mode<2;++mode){
             std::vector<float4> d(n_),b(n_),next(n_),actual(n_);
             for(uint32_t i=0;i<n_;++i){
@@ -950,6 +951,14 @@ public:
                 if(residual<=t.cfg.residual_tolerance||k==t.cfg.max_iterations)break;
                 b.swap(next);++iterations;
             }
+            for(uint32_t i=0;i<n_;++i){
+                double e=0.,scale=0.;
+                for(uint32_t c=0;c<3u;++c){
+                    double x=double(next[i][c])-b[i][c];e+=x*x;
+                    scale+=double(next[i][c])*next[i][c];
+                }
+                local_residual[i]=std::max(local_residual[i],float(std::sqrt(e/std::max(scale,1.e-12))));
+            }
             stats.iterations[mode]=iterations;stats.residual[mode]=residual;
             std::fprintf(stderr,"GST: response %u, %u iterations, residual %.8g%s\n",
                 mode,iterations,residual,residual>t.cfg.residual_tolerance?" (cap reached)":"");
@@ -967,6 +976,8 @@ public:
             std::fprintf(stderr,"GST: GPU response %u relative L2 %.8g\n",mode,rel);
             if(rel>1.e-3&&e>1.e-12)throw std::runtime_error("GST GPU response validation failed");
         }
+        for(uint32_t i=native_;i<n_;++i)local_residual[i]=1.f;
+        residual_=upload(local_residual);
         // Fixed geometry and material reflectance: two independent fields.
         // Destroy construction-only shaders and buffers after synchronization.
         prepare=Shader1D<uint32_t>{};
@@ -1211,7 +1222,7 @@ public:
     }
     struct Sample {
         lcompute::Float3 indirect,solar,emissive;
-        lcompute::Float weight,unresolved;
+        lcompute::Float weight,unresolved,residual;
         lcompute::Bool gathered,repaired;
     };
     struct Responses { lcompute::Float3 solar,emissive; };
@@ -1227,13 +1238,13 @@ public:
     // Compact C1 radial kernel in tangent space. Nonnegative normalized
     // reconstruction cannot overshoot the accepted radiance values.
     Sample sample_field(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,lcompute::Float3 sun,
-                        bool outgoing=false,bool native_only=false,bool wide=false,bool realtime=false) const {
+                        bool outgoing=false,bool native_only=false,bool wide=false,bool realtime=false,bool read_residual=false) const {
         using namespace lcompute;
         Float4 origin=lo_;
         Float3 local=p-origin.xyz(),g=local*origin.w;
         Float3 base=floor(clamp(g,lcompute::make_float3(0.f),lcompute::make_float3(float(cells_-1))));
         Float3 solar=lcompute::make_float3(0.f),emissive=lcompute::make_float3(0.f);
-        Float total=0.f,missing=0.f,seed_weight=0.f;
+        Float total=0.f,missing=0.f,seed_weight=0.f,local_residual=0.f;
         // Local affine moving least squares on the tangent plane. Unlike
         // a higher-order Galerkin transport basis, this is a reconstruction
         // upgrade only; keep it monotone and fall back on degenerate fits.
@@ -1300,6 +1311,7 @@ public:
                                         elo=min(elo,r.emissive);ehi=max(ehi,r.emissive);
                                     }
                                     total+=w;missing+=quality*w;
+                                    if(read_residual)local_residual+=residual_->read(patch)*w;
                                     if_(patch>=native_,[&]{seed_weight+=w;});
                                 });
                             });
@@ -1309,7 +1321,7 @@ public:
             });
         }
         if_(total>1.e-7f,[&]{
-            solar/=total;emissive/=total;missing/=total;
+            solar/=total;emissive/=total;missing/=total;local_residual/=total;
             if(realtime){
                 Float mx=sx/total,my=sy/total;
                 Float a=max(0.f,sxx/total-mx*mx),b=sxy/total-mx*my,c=max(0.f,syy/total-my*my);
@@ -1330,7 +1342,7 @@ public:
                 });
             }
         });
-        return {solar*sun+emissive,solar,emissive,total,missing,lcompute::Bool(false),seed_weight>0.f};
+        return {solar*sun+emissive,solar,emissive,total,missing,local_residual,lcompute::Bool(false),seed_weight>0.f};
     }
     // All ray misses are black. At a hit with missing source support, evaluate
     // its actual emission and sun visibility; the unknown higher-order part
@@ -1383,7 +1395,7 @@ public:
                 solar=rho*solar/total;emissive=rho*emissive/total;missing/=total;
             });
         }
-        return {solar*sun+emissive,solar,emissive,total,missing,lcompute::Bool(true),lcompute::Bool(false)};
+        return {solar*sun+emissive,solar,emissive,total,missing,lcompute::Float(1.f),lcompute::Bool(true),lcompute::Bool(false)};
     }
     Sample sample(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,lcompute::Float3 sun) const {
         using namespace lcompute;
@@ -1412,16 +1424,17 @@ public:
     // gathering. Coverage seeds already contain precomputed repair radiance.
     // Keep missing/partial support visible in the diagnostic views.
     Sample sample_realtime(lcompute::Float3 p,lcompute::Float3 n,lcompute::UInt material,
-                           lcompute::Float3 sun) const {
+                           lcompute::Float3 sun,bool read_residual=false) const {
         using namespace lcompute;
-        auto out=sample_field(p,n,material,sun,false,false,false,true);
+        auto out=sample_field(p,n,material,sun,false,false,false,true,read_residual);
         if_(out.weight<.2f,[&]{
-            auto wide=sample_field(p,n,material,sun,false,false,true,true);
+            auto wide=sample_field(p,n,material,sun,false,false,true,true,read_residual);
             if_(wide.weight>1.e-7f,[&]{
                 Float t=clamp(out.weight/.2f,0.f,1.f);
                 t=t*t*(3.f-2.f*t);
                 out.indirect=out.indirect*t+wide.indirect*(1.f-t);
                 out.unresolved=out.unresolved*t+wide.unresolved*(1.f-t);
+                out.residual=out.residual*t+wide.residual*(1.f-t);
                 out.weight=max(out.weight,wide.weight);
                 out.repaired=true;
             });
