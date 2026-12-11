@@ -16420,7 +16420,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         if(culling) {
             commands << reset_draws().dispatch(draw_count);
             commands << reset_blocks().dispatch(1u);
-            commands << cull_blocks(eye,fwd,right,up).dispatch(block_count);
+            for(auto it=hierarchy_levels.rbegin();it!=hierarchy_levels.rend();++it)
+                commands << cull_blocks(it->x,it->y,eye,fwd,right,up).dispatch(it->y);
             commands << prepare_visible_blocks(visible_dispatch).dispatch(1u);
             commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
                 prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);

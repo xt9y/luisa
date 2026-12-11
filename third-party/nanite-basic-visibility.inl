@@ -4,7 +4,69 @@
     const uint block_count=narrow(block_bounds.size());
     auto instance_metadata=upload(gpu,upload_stream,instance_meta);
     auto instance_bounds=upload(gpu,upload_stream,scene.basic_instance_bounds);
-    auto coarse_bounds=upload(gpu,upload_stream,block_bounds);
+    // Bottom-up eight-way spatial BVH. Leaves retain the exact instance
+    // ranges; every parent encloses all its children, including affine shear.
+    // Morton ordering groups nearby leaves across prototype boundaries.
+    std::vector<uint> spatial_order(block_count);
+    std::iota(spatial_order.begin(),spatial_order.end(),0u);
+    std::array<double,3> spatial_lo,spatial_hi;
+    spatial_lo.fill(std::numeric_limits<double>::infinity());
+    spatial_hi.fill(-std::numeric_limits<double>::infinity());
+    for(const auto &b:block_bounds) {
+        const double c[3]={b.x,b.y,b.z};
+        for(unsigned k=0;k<3;++k){spatial_lo[k]=std::min(spatial_lo[k],c[k]);spatial_hi[k]=std::max(spatial_hi[k],c[k]);}
+    }
+    auto morton=[&](uint id) {
+        const auto &b=block_bounds[id];const double c[3]={b.x,b.y,b.z};
+        uint q[3]{};
+        for(unsigned k=0;k<3;++k) {
+            double extent=spatial_hi[k]-spatial_lo[k];
+            q[k]=extent>0.?uint(std::clamp((c[k]-spatial_lo[k])/extent,0.,1.)*1023.):0u;
+        }
+        uint code=0u;
+        for(uint bit=0u;bit<10u;++bit)for(uint axis=0u;axis<3u;++axis)
+            code|=((q[axis]>>bit)&1u)<<(bit*3u+axis);
+        return code;
+    };
+    std::vector<uint> spatial_keys(block_count);
+    for(uint i=0u;i<block_count;++i)spatial_keys[i]=morton(i);
+    std::sort(spatial_order.begin(),spatial_order.end(),[&](uint a,uint b){
+        return spatial_keys[a]==spatial_keys[b]?a<b:spatial_keys[a]<spatial_keys[b];
+    });
+    std::vector<float4> node_bounds_cpu;
+    std::vector<uint2> node_meta_cpu;
+    std::vector<uint2> hierarchy_levels;
+    for(uint block:spatial_order) {
+        node_bounds_cpu.push_back(block_bounds[block]);
+        node_meta_cpu.push_back(u2(INVALID,block));
+    }
+    hierarchy_levels.push_back(u2(0u,block_count));
+    while(hierarchy_levels.back().y>1u) {
+        const auto level=hierarchy_levels.back();
+        const uint first_parent=narrow(node_bounds_cpu.size());
+        for(uint begin=0u;begin<level.y;begin+=8u) {
+            const uint parent=narrow(node_bounds_cpu.size());
+            std::array<double,3> lo,hi;
+            lo.fill(std::numeric_limits<double>::infinity());hi.fill(-std::numeric_limits<double>::infinity());
+            for(uint j=begin;j<std::min(level.y,begin+8u);++j) {
+                const uint child=level.x+j;
+                const auto b=node_bounds_cpu[child];const double c[3]={b.x,b.y,b.z};
+                node_meta_cpu[child].x=parent;
+                for(unsigned k=0;k<3;++k) {
+                    lo[k]=std::min(lo[k],c[k]-b.w);hi[k]=std::max(hi[k],c[k]+b.w);
+                }
+            }
+            const double x=(lo[0]+hi[0])*.5,y=(lo[1]+hi[1])*.5,z=(lo[2]+hi[2])*.5;
+            const double dx=hi[0]-x,dy=hi[1]-y,dz=hi[2]-z;
+            const double padding=1.e-4+1.e-6*std::max({std::abs(x),std::abs(y),std::abs(z)});
+            node_bounds_cpu.push_back(f4(float(x),float(y),float(z),float(std::sqrt(dx*dx+dy*dy+dz*dz)+padding)));
+            node_meta_cpu.push_back(u2(INVALID,INVALID));
+        }
+        hierarchy_levels.push_back(u2(first_parent,narrow(node_bounds_cpu.size())-first_parent));
+    }
+    auto coarse_bounds=upload(gpu,upload_stream,node_bounds_cpu);
+    auto node_meta=upload(gpu,upload_stream,node_meta_cpu);
+    auto node_visible=gpu.create_buffer<uint>(node_bounds_cpu.size());
     auto draw_base=upload(gpu,upload_stream,draw_base_cpu);
     auto cut_counts=upload(gpu,upload_stream,cut_count_cpu);
     auto cut_errors=upload(gpu,upload_stream,cut_error_cpu);
@@ -141,12 +203,19 @@
         if_(i>=draw_count,[&]{return_();});
         draw_args->write(i*4u+1u,0u);
     });
-    auto cull_blocks=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+    auto cull_blocks=gpu.compile<1>([&](UInt first,UInt count,Float4 eye,Float4 fwd,Float4 right,Float4 up) {
         UInt i=dispatch_id().x;
-        if_(i>=block_count,[&]{return_();});
+        if_(i>=count,[&]{return_();});
+        i+=first;
+        UInt2 meta=node_meta->read(i);
+        node_visible->write(i,0u);
+        if_(meta.x!=INVALID,[&]{if_(node_visible->read(meta.x)==0u,[&]{return_();});});
         if_(in_frustum(coarse_bounds->read(i),eye,fwd,right,up),[&]{
-            UInt slot=active_block_count->atomic(0u).fetch_add(1u);
-            active_blocks->write(slot,i);
+            node_visible->write(i,1u);
+            if_(meta.y!=INVALID,[&]{
+                UInt slot=active_block_count->atomic(0u).fetch_add(1u);
+                active_blocks->write(slot,meta.y);
+            });
         });
     });
     auto emit_instance=[&](UInt draw,UInt id) {
@@ -233,7 +302,7 @@
     std::vector<uint64_t> triangle_cost;
     for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
-        coarse_bounds,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,
+        coarse_bounds,node_meta,node_visible,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
