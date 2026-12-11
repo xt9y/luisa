@@ -214,7 +214,8 @@ namespace init
                     observer.placement = [progress](double x, double z, unsigned event) {
                         progress->placement(x, z, event);
                     };
-                    scene->set_loading_observer(std::move(observer), [progress](const char *phase, uint64_t done, uint64_t total) {
+                    scene->set_loading_observer(std::move(observer), [progress, checkpoint](const char *phase, uint64_t done, uint64_t total) {
+                        if (std::strcmp(phase,"Compiling bounded spatial proxies")==0) checkpoint();
                         progress->report(phase, done, total);
                     });
                 };
@@ -849,7 +850,8 @@ static void service_world_region()
     // Cancel only work that has become entirely irrelevant, not normal
     // one-cell motion. Retain the old renderer until a useful job publishes.
     if (!FULL_WORLD_MODE && REGION_JOB.valid() && REGION_CANCEL &&
-        !REQUEST_WINDOW.contains(player) && !ACTIVE_WINDOW.contains(player))
+        (REQUEST_WINDOW.radius > CHUNK_RADIUS + 1u ||
+         (!REQUEST_WINDOW.contains(player) && !ACTIVE_WINDOW.contains(player))))
         REGION_CANCEL->store(true, std::memory_order_relaxed);
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -859,7 +861,8 @@ static void service_world_region()
             WORLD_BOUNDS = prepared.world_bounds;
             // A useful in-flight ring remains useful after a small movement.
             // The old coverage is kept until the candidate can cover c0/c1.
-            if (prepared.full_world || world_chunks::can_publish_bounded(ACTIVE_WINDOW, prepared.window, player)) {
+            if (prepared.full_world || (prepared.window.radius <= CHUNK_RADIUS + 1u &&
+                world_chunks::can_publish_bounded(ACTIVE_WINDOW, prepared.window, player))) {
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
