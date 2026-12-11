@@ -307,6 +307,48 @@ namespace renderer
         auto &transforms = *static_cast<Buffer<luisa::float4> *>(vis.transforms);
         auto &gi = *GI;
         const bool realtime=!exact_frame;
+        // Exact primary diagnostic bypasses the Nanite visibility buffer.
+        if(exact_frame&&(mode==0u||mode==1u||mode==2u||mode==13u||mode==14u||mode==15u||mode==16u)){
+            return init::GPU.compile<2>([&,vis,mode](ImageFloat image,
+                Float4 eye,Float4 fwd,Float4 right,Float4 up,Float4 sun,UInt2 extent){
+                UInt2 xy=dispatch_id().xy();
+                Float2 output=lcompute::make_float2(cast<float>(extent.x),cast<float>(extent.y));
+                Float2 source=lcompute::make_float2(float(vis.width),float(vis.height));
+                Float scale=min(output.x/source.x,output.y/source.y);
+                Float2 pixel=(lcompute::make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f-(output-source*scale)*.5f)/scale;
+                Float3 color=lcompute::make_float3(0.f);
+                Float alpha=mode==16u?0.f:1.f;
+                if_((pixel.x>=0.f)&(pixel.y>=0.f)&(pixel.x<source.x)&(pixel.y<source.y),[&]{
+                    Float sx=2.f*(floor(pixel.x)+.5f)/source.x-1.f;
+                    Float sy=1.f-2.f*(floor(pixel.y)+.5f)/source.y;
+                    auto h=gi.primary(eye.xyz(),fwd.xyz()+right.xyz()*(sx*right.w)+up.xyz()*(sy*up.w));
+                    if_(h.hit,[&]{
+                        if(mode==0u||mode==1u||mode==13u||mode==14u)
+                            color+=gi.direct(h.position,h.normal,h.normal,h.domain,sun.xyz(),false);
+                        if(mode==0u||mode==13u||mode==14u)color+=gi.material_emission(h.domain);
+                        if(mode==0u||mode==2u||mode==13u||mode==15u||mode==16u){
+                            auto sample=gi.sample_realtime(h.position,h.normal,h.domain,sun.xyz());
+                            color+=sample.indirect;
+                            if(mode==16u){
+                                UInt flags=1u;
+                                if_(sample.weight>1.e-8f,[&]{
+                                    flags|=2u;
+                                    if_(sample.unresolved>.01f,[&]{flags|=4u;});
+                                    if_(sample.repaired,[&]{flags|=8u;});
+                                    if_(dot(sample.indirect,lcompute::make_float3(1.f))>1.e-6f,[&]{flags|=16u;});
+                                });
+                                alpha=cast<float>(flags);
+                            }
+                        }
+                    });
+                });
+                if(mode==0u||mode==1u||mode==2u){
+                    color=max(color,lcompute::make_float3(0.f));
+                    color=pow(color/(1.f+color),lcompute::make_float3(1.f/2.2f));
+                }
+                image.write(xy,lcompute::make_float4(color,alpha));
+            });
+        }
 
         // mode is a host constant: each debug pipeline contains only its own
         // shading path. Nothing here is compiled for a collapsed debug window.
@@ -450,7 +492,7 @@ namespace renderer
                                 // original surface by choosing its largest barycentric.
                                 // Resolve the original camera hit instead.
                                 if(mode!=19u&&mode!=8u){
-                                    if_(!chart_consistent,[&]{
+                                    if_((!chart_consistent)|(abs(hit_z-z)>max(abs(z)*.001f,1.e-5f)),[&]{
                                         auto h=gi.primary(eye.xyz(),ray);
                                         if_(h.hit,[&]{
                                             p=h.position;geometric=h.normal;shading=h.normal;domain=h.domain;
@@ -488,7 +530,7 @@ namespace renderer
                                     else {
                                     // Direct-only view never invokes indirect reconstruction.
                                     if (mode == 1u||mode==14u) {
-                                        color=gi.direct(receiver.position,receiver.normal,receiver.normal,domain,sun.xyz(),realtime);
+                                        color=gi.direct(receiver.position,receiver.normal,shading,domain,sun.xyz(),realtime);
                                         if(mode==14u)color+=gi.material_emission(domain);
                                         color=max(color,lcompute::make_float3(0.f));
                                         if(mode==1u)color=pow(color/(1.f+color),lcompute::make_float3(1.f/2.2f));
@@ -505,7 +547,7 @@ namespace renderer
                                             auto h=gi.primary(eye.xyz(),ray);
                                             if_(h.hit,[&]{
                                                 auto corrected=gi.sample_realtime(h.position,h.normal,h.domain,sun.xyz(),mode==17u);
-                                                receiver.position=h.position;receiver.normal=h.normal;domain=h.domain;
+                                                receiver.position=h.position;receiver.normal=h.normal;shading=h.normal;domain=h.domain;
                                                 sample.indirect=corrected.indirect;sample.solar=corrected.solar;
                                                 sample.emissive=corrected.emissive;sample.weight=corrected.weight;
                                                 sample.unresolved=corrected.unresolved;sample.residual=corrected.residual;
@@ -564,7 +606,7 @@ namespace renderer
                                     else {
                                         color=lcompute::make_float3(0.f);
                                         if (mode==0u||mode==1u||mode==13u)
-                                            color+=gi.direct(receiver.position,receiver.normal,receiver.normal,domain,sun.xyz(),realtime);
+                                            color+=gi.direct(receiver.position,receiver.normal,shading,domain,sun.xyz(),realtime);
                                         if (mode==0u||mode==2u||mode==13u||mode==15u) color+=sample.indirect;
                                         if (mode==0u||mode==13u) color+=gi.material_emission(domain);
                                         color=max(color,lcompute::make_float3(0.f));
