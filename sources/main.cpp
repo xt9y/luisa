@@ -83,7 +83,7 @@ namespace init
         {"Nanite", 4u}, {"GST surface coverage", 5u}, {"Diffuse albedo", 6u},
         {"Sun visibility", 7u}, {"Depth consistency", 8u},
         {"GST energy", 10u},
-        {"GST recovery", 11u}, {"Source correspondence", 12u}
+        {"GST recovery", 11u}, {"Source correspondence", 12u}, {"GST residual",17u}
     };
     Nanite *NANITE;
 
@@ -433,10 +433,18 @@ namespace renderer
                                         color=max(color,lcompute::make_float3(0.f));
                                         if(mode==1u)color=pow(color/(1.f+color),lcompute::make_float3(1.f/2.2f));
                                     } else {
-                                    auto sample=realtime
-                                        ?gi.sample_realtime(receiver.position,receiver.normal,meta.w,sun.xyz())
+                                    auto sample=(realtime||mode==17u)
+                                        ?gi.sample_realtime(receiver.position,receiver.normal,meta.w,sun.xyz(),mode==17u)
                                         :gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz());
-                                    if(mode==16u){
+                                    if(mode==17u){
+                                        color=lcompute::make_float3(.8f,.04f,.6f);
+                                        if_(sample.weight>1.e-8f,[&]{
+                                            Float e=clamp(sample.residual*10.f,0.f,1.f);
+                                            color=lcompute::make_float3(e,1.f-e,0.f);
+                                            if_(sample.repaired,[&]{color=lcompute::make_float3(1.f,.55f,.04f);});
+                                        });
+                                    }
+                                    else if(mode==16u){
                                         // Shared HDR indirect + lossless small integer diagnostic
                                         // mask in alpha. All four debug consumers use this field.
                                         UInt flags=1u;
@@ -528,7 +536,7 @@ namespace renderer
         using GeometryShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
         GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
-        int max_bounces=12,spp_step=1,display_mode=0,error_component=0,error_kind=0;
+        int max_bounces=8,spp_step=1,display_mode=0,error_component=0,error_kind=0;
         float gain=4.f,cached_lod=-1.f;
         luisa::uint2 extent{};
         std::array<float,20> key{};
