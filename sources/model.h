@@ -64,6 +64,8 @@ namespace model
         std::vector<uint32_t> _previous_mesh_remap;
         std::shared_ptr<const Scene> _previous;
         std::function<void()> _checkpoint;
+        openusd::ImportObserver _observer;
+        std::function<void(const char *, uint64_t, uint64_t)> _load_progress;
         size_t _retained{}, _added{}, _reused_meshes{}, _reused_chunks{};
 
         uint32_t material_id(const scene::Material &material)
@@ -91,6 +93,7 @@ namespace model
             }
             NaniteScene built(nanite_scene_create(), nanite_scene_destroy);
             check(bool(built));
+            built->data->load_progress = _load_progress;
             material_id(scene::Material{});
             const bool reuse_compiled = _previous && _reader &&
                 _reader == _previous->_reader && _previous->_nanite;
@@ -254,7 +257,7 @@ namespace model
                 _reader->stream(_region, receive_mesh, receive_instance,
                     receive_assembly, receive_assembly_instance,
                     [&](const openusd::PlacementBounds &b) { current_bounds = b; },
-                    incremental ? &_previous->_region : nullptr, _checkpoint);
+                    incremental ? &_previous->_region : nullptr, _checkpoint, &_observer);
             } else {
                 openusd::stream_scene_hierarchical(_path.c_str(), receive_mesh,
                     receive_instance, receive_assembly, receive_assembly_instance);
@@ -359,19 +362,32 @@ namespace model
               std::function<void()> checkpoint = {}, float spatial_chunk_size = 2.f)
             : _reader(std::move(reader)), _region(region), _spatial_chunk_size(spatial_chunk_size), _previous(std::move(previous)),
               _checkpoint(std::move(checkpoint)) {}
+        void set_loading_observer(openusd::ImportObserver observer,
+            std::function<void(const char *, uint64_t, uint64_t)> progress) {
+            _observer = std::move(observer);
+            _load_progress = std::move(progress);
+        }
         void prepare() {
             const auto begin = std::chrono::steady_clock::now();
             _build_nanite();
             const auto imported = std::chrono::steady_clock::now();
             if (_checkpoint) _checkpoint();
+            if (_load_progress) _load_progress("Preparing spatial hierarchy", 0u, 0u);
             check(nanite_prepare_scene(_nanite.get()));
             if (_checkpoint) _checkpoint();
+            if (_load_progress) _load_progress("CPU scene ready", 1u, 1u);
             _checkpoint = {};
+            _observer = {};
+            _load_progress = {};
             if (_reader && !(_region.radius > 0.0))
                 std::fprintf(stderr, "[world] import + mesh hierarchies %.1f ms; chunk proxy preparation %.1f ms; %zu reused meshes\n",
                     std::chrono::duration<double, std::milli>(imported - begin).count(),
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - imported).count(),
                     _reused_meshes);
+        }
+        void release_import_reader() {
+            // A complete immutable world needs no live USD stage/index.
+            _reader.reset();
         }
         bool empty() const noexcept { return _retained + _added == 0; }
         size_t retained() const noexcept { return _retained; }
