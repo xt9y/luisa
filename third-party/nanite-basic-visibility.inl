@@ -33,11 +33,56 @@
     std::sort(spatial_order.begin(),spatial_order.end(),[&](uint a,uint b){
         return spatial_keys[a]==spatial_keys[b]?a<b:spatial_keys[a]<spatial_keys[b];
     });
+    // Fit against the actual child spheres rather than the corners of
+    // their enclosing box. Re-boxing spheres at every level compounds
+    // the radius (even for a single child), making deep BVHs ineffective.
+    // Evaluate the radius at the stored float center, not a double center
+    // that the GPU never uses.
+    auto enclose_spheres=[&](uint count,auto read) {
+        require(count>0u,"Empty spatial BVH node");
+        if(count==1u)return read(0u);
+        std::array<double,3> lo,hi;
+        lo.fill(std::numeric_limits<double>::infinity());
+        hi.fill(-std::numeric_limits<double>::infinity());
+        auto largest=read(0u);
+        for(uint i=0u;i<count;++i) {
+            const auto b=read(i);
+            if(b.w>largest.w)largest=b;
+            const double c[3]={b.x,b.y,b.z};
+            for(unsigned k=0;k<3;++k) {
+                lo[k]=std::min(lo[k],c[k]-double(b.w));
+                hi[k]=std::max(hi[k],c[k]+double(b.w));
+            }
+        }
+        auto center=f4(float((lo[0]+hi[0])*.5),float((lo[1]+hi[1])*.5),
+                       float((lo[2]+hi[2])*.5),0.f);
+        auto radius_at=[&](const float4 &c) {
+            double radius=0.;
+            for(uint i=0u;i<count;++i) {
+                const auto b=read(i);
+                const double dx=double(b.x)-c.x,dy=double(b.y)-c.y,dz=double(b.z)-c.z;
+                radius=std::max(radius,std::sqrt(dx*dx+dy*dy+dz*dz)+double(b.w));
+            }
+            return radius;
+        };
+        double radius=radius_at(center);
+        const double alternative=radius_at(largest);
+        if(alternative<radius) {
+            center=largest;
+            radius=alternative;
+        }
+        const double padding=1.e-4+1.e-6*std::max({radius,std::abs(double(center.x)),
+            std::abs(double(center.y)),std::abs(double(center.z))});
+        return f4(center.x,center.y,center.z,float(radius+padding));
+    };
     std::vector<float4> node_bounds_cpu;
     std::vector<uint2> node_meta_cpu;
     std::vector<uint2> hierarchy_levels;
     for(uint block:spatial_order) {
-        node_bounds_cpu.push_back(block_bounds[block]);
+        const auto range=block_ranges_cpu[block];
+        node_bounds_cpu.push_back(enclose_spheres(range.y,[&](uint i) {
+            return scene.basic_instance_bounds[source_cpu[range.x+i]];
+        }));
         node_meta_cpu.push_back(u2(INVALID,block));
     }
     hierarchy_levels.push_back(u2(0u,block_count));
@@ -46,20 +91,12 @@
         const uint first_parent=narrow(node_bounds_cpu.size());
         for(uint begin=0u;begin<level.y;begin+=8u) {
             const uint parent=narrow(node_bounds_cpu.size());
-            std::array<double,3> lo,hi;
-            lo.fill(std::numeric_limits<double>::infinity());hi.fill(-std::numeric_limits<double>::infinity());
-            for(uint j=begin;j<std::min(level.y,begin+8u);++j) {
-                const uint child=level.x+j;
-                const auto b=node_bounds_cpu[child];const double c[3]={b.x,b.y,b.z};
-                node_meta_cpu[child].x=parent;
-                for(unsigned k=0;k<3;++k) {
-                    lo[k]=std::min(lo[k],c[k]-b.w);hi[k]=std::max(hi[k],c[k]+b.w);
-                }
-            }
-            const double x=(lo[0]+hi[0])*.5,y=(lo[1]+hi[1])*.5,z=(lo[2]+hi[2])*.5;
-            const double dx=hi[0]-x,dy=hi[1]-y,dz=hi[2]-z;
-            const double padding=1.e-4+1.e-6*std::max({std::abs(x),std::abs(y),std::abs(z)});
-            node_bounds_cpu.push_back(f4(float(x),float(y),float(z),float(std::sqrt(dx*dx+dy*dy+dz*dz)+padding)));
+            const uint children=std::min(8u,level.y-begin);
+            for(uint j=0u;j<children;++j)
+                node_meta_cpu[level.x+begin+j].x=parent;
+            node_bounds_cpu.push_back(enclose_spheres(children,[&](uint j) {
+                return node_bounds_cpu[level.x+begin+j];
+            }));
             node_meta_cpu.push_back(u2(INVALID,INVALID));
         }
         hierarchy_levels.push_back(u2(first_parent,narrow(node_bounds_cpu.size())-first_parent));
