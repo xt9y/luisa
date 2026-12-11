@@ -12995,6 +12995,13 @@ struct Residency {
     std::array<uint, 38> group_debug_count_readback{};
     std::vector<Run> free;
 
+    // Raw imports keep all roots pinned as before. Archived worlds start
+    // with an empty bounded pool; roots stream and evict just like detail,
+    // with higher priority so children never starve their parent cut.
+    bool pinned(uint page) const noexcept {
+        return !scene.archive_backing && scene.pages[page].pinned;
+    }
+
     Residency(const Scene &s, lcompute::Device &gpu, lcompute::Stream &runtime_stream,
               lcompute::Stream &stream, uint pool_mib) :
         scene(s),
@@ -13038,9 +13045,10 @@ struct Residency {
         pending_page_requests.reserve(request_queue_capacity);
         size_t root_slots = 0;
 
-        for (const auto &p : s.pages)
-            if (p.pinned)
-                root_slots += p.count;
+        if (!s.archive_backing)
+            for (const auto &p : s.pages)
+                if (p.pinned)
+                    root_slots += p.count;
 
         if (root_slots > capacity)
             throw std::runtime_error("Root geometry exceeds GPU pool");
@@ -13051,7 +13059,7 @@ struct Residency {
         const auto root_begin = std::chrono::steady_clock::now();
         std::vector<uint> roots;
         for (uint i = 0; i < s.pages.size(); ++i) {
-            if (!s.pages[i].pinned) continue;
+            if (!pinned(i)) continue;
             const uint slot = allocate(s.pages[i].count);
             require(slot != INVALID, "Root allocation failed");
             mark_resident(i, slot);
@@ -13145,7 +13153,7 @@ struct Residency {
 
     void release(uint page)
     {
-        if (!scene.pages[page].pinned) {
+        if (!pinned(page)) {
             const size_t erased = evictable_pages.erase(EvictionKey{
                 priority[page], scene.pages[page].depth, page});
             require(erased == 1u,
@@ -13188,8 +13196,10 @@ struct Residency {
 
     void refresh_priority(uint page)
     {
-        const uint next = std::max(view_priority[page], near_priority[page]);
-        const bool evictable = offsets[page] != INVALID && !scene.pages[page].pinned;
+        uint next = std::max(view_priority[page], near_priority[page]);
+        if (next && scene.archive_backing && scene.pages[page].pinned)
+            next |= 0x80000000u;
+        const bool evictable = offsets[page] != INVALID && !pinned(page);
         if (evictable && priority[page] != next) {
             require(evictable_pages.erase({priority[page], scene.pages[page].depth, page}) == 1u,
                     "Resident page priority is inconsistent");
@@ -13256,7 +13266,7 @@ struct Residency {
             for (size_t i = 0; i < asset.groups.size(); ++i) {
                 const uint page = asset.page_base + uint(i);
                 const auto &p = scene.pages[page];
-                if (p.pinned || (rank < 3u && p.depth == 0u)) continue;
+                if (pinned(page) || (!p.pinned && rank < 3u && p.depth == 0u)) continue;
                 near_priority[page] = rank == 3u ? 0x40000000u :
                     rank == 2u ? 0x3f800000u : 0x3f000000u;
                 last_near_requests.push_back(page);
@@ -13277,7 +13287,7 @@ struct Residency {
         offsets[page] = slot;
         resident_positions[page] = narrow(resident_pages.size());
         resident_pages.push_back(page);
-        if (!scene.pages[page].pinned) {
+        if (!pinned(page)) {
             const bool inserted = evictable_pages.emplace(EvictionKey{
                 priority[page], scene.pages[page].depth, page}).second;
             require(inserted,
@@ -15247,6 +15257,7 @@ static uint shared_instance_count(const Scene &scene)
 
 static size_t required_root_pool_mib(const Scene &scene)
 {
+    if (scene.archive_backing) return 0u;
     size_t root_clusters = 0u;
     for (const auto &page : scene.pages) {
         if (!page.pinned) continue;
@@ -16851,8 +16862,14 @@ static auto setup(
         });
         if_(request, [&] {
             UInt priority = as<uint>(max(error, 1.f));
-            // Real screen error orders visible requests; no infinite
-            // priority for a horizontal chunk.
+            // Roots have an artificial terminal error. In archive mode
+            // use their actual projected size to prioritize nearby roots.
+            if (scene.archive_backing) {
+                if_(group.z == 0u, [&] {
+                    Float size_error = projected_error(bounds, bounds.w, eye, up, height);
+                    priority = as<uint>(max(size_error, 1.f));
+                });
+            }
             enqueue_page_request(group.x, priority, request_epoch);
         });
 
