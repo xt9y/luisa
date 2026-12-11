@@ -83,10 +83,13 @@ namespace init
         std::shared_ptr<openusd::RegionalReader> reader;
         std::shared_ptr<model::Scene> scene;
         double milliseconds{};
+        std::optional<openusd::PlacementBounds> world_bounds;
     };
     bool CHUNK_MODE = true;
     float CHUNK_SIZE = 8.f;
-    uint32_t CHUNK_RADIUS = 2u;
+    uint32_t CHUNK_RADIUS = 128u;
+    bool SHOW_CHUNK_BORDERS = false;
+    std::optional<openusd::PlacementBounds> WORLD_BOUNDS;
     ChunkWindow ACTIVE_WINDOW{}, REQUEST_WINDOW{};
     std::optional<ChunkWindow> FAILED_WINDOW;
     std::shared_ptr<openusd::RegionalReader> REGION_READER;
@@ -106,6 +109,17 @@ namespace init
             world_chunks::half_width(window, size), true};
     }
 
+    static uint32_t ring_limit(world_chunks::Cell center)
+    {
+        if (!WORLD_BOUNDS || !WORLD_BOUNDS->valid) return CHUNK_RADIUS;
+        const auto &b = *WORLD_BOUNDS;
+        const auto lo = world_chunks::cell_at(b.min_x, b.min_z, CHUNK_SIZE);
+        const auto hi = world_chunks::cell_at(b.max_x, b.max_z, CHUNK_SIZE);
+        const auto needed = std::max({uint64_t(2), world_chunks::ring(center, lo),
+                                     world_chunks::ring(center, hi)});
+        return uint32_t(std::min<uint64_t>(CHUNK_RADIUS, needed));
+    }
+
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {})
     {
         if (REGION_JOB.valid()) return;
@@ -119,7 +133,7 @@ namespace init
         REGION_JOB = std::async(std::launch::async,
             [window, spawn, path, infer_spawn, chunk_mode, size,
              reader = REGION_READER, previous = ACTIVE_SOURCE,
-             cancelled = REGION_CANCEL]() mutable {
+             world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL]() mutable {
                 auto checkpoint = [cancelled] {
                     if (cancelled->load(std::memory_order_relaxed))
                         throw world_chunks::Cancelled{};
@@ -143,9 +157,15 @@ namespace init
                     scene->prepare();
                 }
                 checkpoint();
+                // Do not block first presentation on a full-scene bound query.
+                if (chunk_mode && previous && !world_bounds) {
+                    try { world_bounds = reader->world_bounds(); }
+                    catch (...) { world_bounds = openusd::PlacementBounds{}; }
+                }
+                checkpoint();
                 return PreparedRegion{window, spawn, std::move(reader), std::move(scene),
                     std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - begin).count()};
+                        std::chrono::steady_clock::now() - begin).count(), world_bounds};
             });
     }
 
@@ -259,6 +279,63 @@ namespace renderer
         renderer::CAMERA = new Camera(renderer::SCENE_INFO);
     }
 
+    // World-space grid projected over the Nanite viewport.
+    static void draw_chunk_borders(ImVec2 origin, ImVec2 extent)
+    {
+        if (!init::CHUNK_MODE || !init::SHOW_CHUNK_BORDERS || !CAMERA ||
+            extent.x <= 0.f || extent.y <= 0.f) return;
+        const auto view = CAMERA->view();
+        const auto eye = CAMERA->pos, f = CAMERA->forward(), r = CAMERA->right();
+        const auto u = cross3(r, f);
+        const auto player = world_chunks::cell_at(eye.x, eye.z, init::CHUNK_SIZE);
+        const float sy = view.tan_half_fov_y;
+        const float sx = sy * float(init::NANITE->config.width) / float(init::NANITE->config.height);
+        const float near_z = std::max(.05f, view.near_plane);
+        const float size = init::CHUNK_SIZE;
+        const float low = std::floor(eye.y / size) * size - size;
+        const float high = low + 3.f * size;
+        auto *draw = ImGui::GetWindowDrawList();
+        draw->PushClipRect(origin, ImVec2(origin.x + extent.x, origin.y + extent.y), true);
+        auto line = [&](luisa::float3 a, luisa::float3 b, ImU32 color, float thickness) {
+            a = a - eye; b = b - eye;
+            float za = dot3(a, f), zb = dot3(b, f);
+            if (za < near_z && zb < near_z) return;
+            if (za < near_z) { a = a + (b - a) * ((near_z - za) / (zb - za)); za = near_z; }
+            if (zb < near_z) { b = b + (a - b) * ((near_z - zb) / (za - zb)); zb = near_z; }
+            auto project = [&](luisa::float3 v, float z) {
+                const float x = dot3(v, r) / (z * sx);
+                const float y = dot3(v, u) / (z * sy);
+                return ImVec2(origin.x + extent.x * (.5f + .5f * x),
+                              origin.y + extent.y * (.5f - .5f * y));
+            };
+            draw->AddLine(project(a, za), project(b, zb), color, thickness);
+        };
+        const int radius = int(std::min(8u, std::max(2u, init::CHUNK_RADIUS)));
+        for (int dz = -radius; dz <= radius; ++dz) for (int dx = -radius; dx <= radius; ++dx) {
+            const world_chunks::Cell cell{player.x + dx, player.z + dz};
+            const auto ring = world_chunks::ring(cell, player);
+            const bool resident = init::ACTIVE_WINDOW.contains(cell);
+            const ImU32 color = !resident ? IM_COL32(240,70,65,155) :
+                ring == 0 ? IM_COL32(255,215,35,255) :
+                ring == 1 ? IM_COL32(65,235,110,220) :
+                ring == 2 ? IM_COL32(75,170,255,190) : IM_COL32(125,155,185,90);
+            const float x = float(cell.x) * size, z = float(cell.z) * size;
+            const float thickness = ring == 0 ? 2.f : 1.f;
+            const std::array<luisa::float3,4> p = {
+                luisa::make_float3(x, low, z), luisa::make_float3(x + size, low, z),
+                luisa::make_float3(x + size, low, z + size), luisa::make_float3(x, low, z + size)};
+            for (unsigned i = 0; i < 4; ++i) {
+                auto a = p[i], b = p[(i+1u)%4u];
+                line(a,b,color,thickness);
+                auto top = a; top.y = high;
+                line(a,top,color,thickness);
+                b.y = high;
+                line(top,b,color,thickness);
+            }
+        }
+        draw->PopClipRect();
+    }
+
     static void imgui()
     {
         for (Shader shader : init::SHADERS) {
@@ -273,10 +350,11 @@ namespace renderer
                         init::STREAM << init::SHADERS[0].viewport_shader(shader.viewport_image)
                             .dispatch(shader.viewport_image.size());
                     }
-                    ImGui::Image(
-                        static_cast<ImTextureID>(shader.viewport_texture),
-                        ImGui::GetContentRegionAvail()
-                    );
+                    const auto origin = ImGui::GetCursorScreenPos();
+                    const auto extent = ImGui::GetContentRegionAvail();
+                    ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture), extent);
+                    if (shader.viewport_texture == init::SHADERS[2].viewport_texture)
+                        draw_chunk_borders(origin, extent);
                 } ImGui::End();
             }
         }
@@ -288,14 +366,19 @@ namespace renderer
             ImGui::Text("Player chunk: %lld, %lld", (long long)cell.x, (long long)cell.z);
             ImGui::Text("Resident center: %lld, %lld",
                 (long long)init::ACTIVE_WINDOW.cell.x, (long long)init::ACTIVE_WINDOW.cell.z);
-            ImGui::Text("Window cells: %llu / %llu",
-                (unsigned long long)init::ACTIVE_WINDOW.count(),
-                (unsigned long long)world_chunks::Window{cell, init::CHUNK_RADIUS}.count());
+            ImGui::Text("Loaded ring: c%u | target c%u", init::ACTIVE_WINDOW.radius,
+                init::ring_limit(init::ACTIVE_WINDOW.cell));
+            ImGui::Text("Window cells: %llu", (unsigned long long)init::ACTIVE_WINDOW.count());
+            ImGui::Text("c0: %s | c1: %s", init::ACTIVE_WINDOW.contains(cell) ? "loaded" : "pending",
+                init::ACTIVE_WINDOW.covers({cell, 1u}) ? "loaded" : "pending");
+            ImGui::Checkbox("Chunk borders", &init::SHOW_CHUNK_BORDERS);
+            if (init::SHOW_CHUNK_BORDERS)
+                ImGui::TextWrapped("Gold c0 | green c1 | blue c2 | gray farther | red pending (8 rings shown)");
             if (init::ACTIVE_SOURCE)
                 ImGui::Text("Placements: %zu", init::ACTIVE_SOURCE->retained() + init::ACTIVE_SOURCE->added());
             ImGui::TextUnformatted(init::REGION_STATUS.c_str());
             int distance = int(init::CHUNK_RADIUS);
-            if (ImGui::SliderInt("Render distance (chunks)", &distance, 0, 16))
+            if (ImGui::SliderInt("Maximum world rings", &distance, 2, 128))
                 init::CHUNK_RADIUS = uint32_t(distance);
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
@@ -334,7 +417,7 @@ namespace init
             char *end = nullptr;
             const float radius = std::strtof(value, &end);
             if (end == value || *end != '\0' || !std::isfinite(radius) ||
-                radius < 0.f || radius / CHUNK_SIZE > 16.f)
+                radius < 0.f || radius / CHUNK_SIZE > 128.f)
                 throw std::runtime_error("Invalid legacy NANITE_REGION_RADIUS");
             CHUNK_MODE = radius > 0.f;
             CHUNK_RADIUS = uint32_t(std::floor(radius / CHUNK_SIZE));
@@ -342,8 +425,8 @@ namespace init
         if (const char *value = std::getenv("NANITE_CHUNK_RADIUS"); value && *value) {
             char *end = nullptr;
             const auto radius = std::strtoul(value, &end, 10);
-            if (end == value || *end != '\0' || radius > 16u)
-                throw std::runtime_error("NANITE_CHUNK_RADIUS must be 0..16 chunks");
+            if (end == value || *end != '\0' || radius > 128u)
+                throw std::runtime_error("NANITE_CHUNK_RADIUS must be 0..128 chunks");
             CHUNK_RADIUS = uint32_t(radius);
             CHUNK_MODE = true;
         }
@@ -362,6 +445,7 @@ namespace init
         }
 
         init::NANITE->config = nanite_default_config();
+        init::NANITE->config.world_chunk_size = CHUNK_MODE ? CHUNK_SIZE : 0.f;
         // Full-world mode retains the old safe default; the regional
         // importer already bounds geometry and needs no spherical cutoff.
         init::NANITE->config.streaming_radius = CHUNK_MODE ? 0.f : 100.f;
@@ -441,6 +525,7 @@ namespace init
         REGION_READER = std::move(prepared.reader);
         ACTIVE_SOURCE = prepared.scene;
         ACTIVE_WINDOW = REQUEST_WINDOW = prepared.window;
+        WORLD_BOUNDS = prepared.world_bounds;
         spawn = prepared.spawn;
         if (prepared.scene->empty()) {
             for (int i = 0; i < 3; ++i) {
@@ -592,24 +677,24 @@ static void service_world_region()
     using namespace init;
     if (!CHUNK_MODE) return;
     const auto pos = ::renderer::CAMERA->pos;
-    const ChunkWindow desired{world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE), CHUNK_RADIUS};
-    // Teleports or fast movement outside the resident window prioritize
-    // the current cell, then expand the requested ring after publication.
-    const ChunkWindow target = ACTIVE_WINDOW.contains(desired.cell)
-        ? desired : ChunkWindow{desired.cell, 0u};
+    const auto player = world_chunks::cell_at(pos.x, pos.z, CHUNK_SIZE);
+    const auto limit = ring_limit(ACTIVE_WINDOW.cell);
+    const ChunkWindow target = world_chunks::next_window(ACTIVE_WINDOW, player, limit);
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
     if (FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
-    if (REGION_JOB.valid() && REQUEST_WINDOW != target && REGION_CANCEL)
+    if (REGION_JOB.valid() && REGION_CANCEL &&
+        !world_chunks::can_publish(ACTIVE_WINDOW, REQUEST_WINDOW, player, limit))
         REGION_CANCEL->store(true, std::memory_order_relaxed);
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
         try {
             auto prepared = REGION_JOB.get();
             REGION_READER = prepared.reader;
-            // Publish only the latest requested cell. A worker can finish
-            // after the player moved through several boundaries.
-            if (prepared.window == target && prepared.window != ACTIVE_WINDOW) {
+            WORLD_BOUNDS = prepared.world_bounds;
+            // A useful in-flight ring remains useful after a small movement.
+            // The old coverage is kept until the candidate can cover c0/c1.
+            if (world_chunks::can_publish(ACTIVE_WINDOW, prepared.window, player, limit)) {
                 nanite_scene_info info{};
                 std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)> next(nullptr, nanite_destroy);
                 const auto begin = std::chrono::steady_clock::now();
@@ -673,12 +758,12 @@ static void service_world_region()
     // This is the only normal load trigger: desired integer cell/window
     // differs from the committed one. No camera-distance threshold.
     // Recompute after publication: a one-cell catch-up can now expand.
-    const ChunkWindow next_target = ACTIVE_WINDOW.contains(desired.cell)
-        ? desired : ChunkWindow{desired.cell, 0u};
+    const ChunkWindow next_target = world_chunks::next_window(
+        ACTIVE_WINDOW, player, ring_limit(ACTIVE_WINDOW.cell));
     if (!REGION_JOB.valid() && next_target != ACTIVE_WINDOW &&
         (!FAILED_WINDOW || *FAILED_WINDOW != next_target))
         request_region(next_target, {pos.x, pos.y, pos.z});
-    else if (!REGION_JOB.valid() && desired == ACTIVE_WINDOW)
+    else if (!REGION_JOB.valid() && next_target == ACTIVE_WINDOW)
         REGION_STATUS = "Ready";
 }
 
