@@ -346,18 +346,68 @@
             emit_instance(select_cut(instance_metadata->read(i).x,id,instance_bounds->read(id),eye,fwd,up,threshold),id);
         });
     });
+    // Compact the selected instances separately for each spatial batch.
+    // A cut is already complete and resident before reaching this stage;
+    // rejecting a batch can only remove out-of-frustum geometry.
+    auto prepare_raster_batches=gpu.compile<1>([&] {
+        UInt batch=dispatch_id().x;
+        if_(batch>=raster_batch_count,[&]{return_();});
+        UInt4 meta=raster_batch_meta->read(batch);
+        UInt count=draw_args->read(meta.x*4u+1u);
+        raster_args->write(batch*4u+1u,ite(meta.w==0u,count,0u));
+    });
+    auto cull_raster_batches=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+        set_block_size(64u,1u,1u);
+        UInt work=dispatch_id().x/64u;
+        if_(work>=split_batch_count,[&]{return_();});
+        UInt batch=split_batches->read(work);
+        UInt4 meta=raster_batch_meta->read(batch);
+        UInt n=draw_args->read(meta.x*4u+1u);
+        UInt lane=dispatch_id().x%64u;
+        Float4 local=raster_batch_bounds->read(batch);
+        for(auto block:dynamic_range(n/64u+cast<uint>((n%64u)!=0u))) {
+            UInt j=block*64u+lane;
+            if_(j<n,[&]{
+                UInt id=instance_ids->read(meta.z+j);
+                Float scale=instance_scales->read(id);
+                Bool keep=true;
+                if_((scale>=0.f)&(scale<FLT_MAX),[&]{
+                    Float4 r0=vis.transforms->read(id*3u);
+                    Float4 r1=vis.transforms->read(id*3u+1u);
+                    Float4 r2=vis.transforms->read(id*3u+2u);
+                    Float4 bound=transformed_sphere(local,r0,r1,r2,scale);
+                    Float3 c=abs(local.xyz());
+                    Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
+                        dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
+                    bound.w+=1.e-4f+1.e-5f*max(m,bound.w);
+                    if_((m<FLT_MAX)&(bound.w<FLT_MAX),[&]{
+                        keep=in_frustum(bound,eye,fwd,right,up);
+                    });
+                });
+                if_(keep,[&]{
+                    UInt slot=raster_args->atomic(batch*4u+1u).fetch_add(1u);
+                    instance_ids->write(meta.y+slot,id);
+                });
+            });
+        }
+    });
     auto profile_counts=gpu.create_buffer<uint>(draw_count);
+    auto raster_profile_counts=gpu.create_buffer<uint>(raster_batch_count);
     auto snapshot_counts=gpu.compile<1>([&](Bool add) {
         UInt i=dispatch_id().x;
-        if_(i>=draw_count,[&]{return_();});
-        UInt n=draw_args->read(i*4u+1u);
-        if_(add,[&]{n+=profile_counts->read(i);});
-        profile_counts->write(i,n);
+        if_(i<draw_count,[&]{
+            UInt n=draw_args->read(i*4u+1u);
+            if_(add,[&]{n+=profile_counts->read(i);});
+            profile_counts->write(i,n);
+        });
+        if_(i<raster_batch_count,[&]{
+            UInt n=raster_args->read(i*4u+1u);
+            if_(add,[&]{n+=raster_profile_counts->read(i);});
+            raster_profile_counts->write(i,n);
+        });
     });
-    std::vector<uint64_t> triangle_cost;
-    for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
-        coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,
+        coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
