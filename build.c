@@ -67,6 +67,10 @@ void build(C_Build *b)
         snprintf(path, sizeof(path), "build/openusd-sdk/lib/%s.lib", usd_libs[i]);
         c_link_flag(app, path);
     }
+    // oneTBB headers can emit /DEFAULTLIB:tbb12.lib. Explicit paths to
+    // other import libraries do not add their directory to lld-link search.
+    c_link_flag(app, "-Lbuild/openusd-deps/lib");
+    c_link_flag(app, "-Lbuild/openusd-sdk/lib");
     c_link_flag(app, "build/openusd-deps/lib/tbb.lib");
     c_link_flag(app, "build/openusd-deps/lib/tbbmalloc.lib");
 #else
