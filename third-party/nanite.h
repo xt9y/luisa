@@ -18175,12 +18175,30 @@ static auto setup(
                 assembly_candidate_cache.touch(block_key(v), v.count);
             auto reserve_candidate_layout = [&]() {
                 frame_candidate_uploads.clear();
+                uint previous_upload_chunk = INVALID;
+                uint previous_upload_block = INVALID;
                 for (auto &v : plan) {
                     const auto [offset, upload] = assembly_candidate_cache.reserve(block_key(v), v.count);
                     if (offset == INVALID) return false;
                     v.offset = offset;
-                    if (upload)
-                        frame_candidate_uploads.push_back({offset, v.count, v.source});
+                    if (!upload) continue;
+                    // Keep block-granular cache identities but merge adjacent
+                    // transfers within the same source array and GPU range.
+                    if (!frame_candidate_uploads.empty() &&
+                        previous_upload_chunk == v.chunk &&
+                        previous_upload_block != INVALID && v.block != INVALID &&
+                        previous_upload_block + 1u == v.block) {
+                        auto &last = frame_candidate_uploads.back();
+                        if (last.record_offset + last.record_count == offset &&
+                            last.source + last.record_count == v.source) {
+                            last.record_count += v.count;
+                            previous_upload_block = v.block;
+                            continue;
+                        }
+                    }
+                    frame_candidate_uploads.push_back({offset, v.count, v.source});
+                    previous_upload_chunk = v.chunk;
+                    previous_upload_block = v.block;
                 }
                 return true;
             };
