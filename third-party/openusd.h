@@ -791,6 +791,8 @@ namespace openusd
             std::vector<UsdPrim> meshes;
             std::vector<UsdGeomPointInstancer> instancers;
             std::unordered_set<std::string> validated;
+            // Conservative static world bounds per point-instancer group.
+            std::unordered_map<std::string, PlacementBounds> point_group_bounds;
             std::unordered_map<std::string, std::unique_ptr<world_chunks::PointIndex>> points;
             size_t indexed_points{};
             static constexpr size_t point_budget = 4u * 1024u * 1024u;
@@ -942,6 +944,11 @@ namespace openusd
             {
                 check_cancel();
                 const auto instancer_key = instancer.GetPath().GetString();
+                if (bounded_region && !std::getenv("NANITE_REGION_EXACT_SCAN")) {
+                    const auto cached = index.point_group_bounds.find(instancer_key);
+                    if (cached != index.point_group_bounds.end() &&
+                        !intersects(*region, cached->second)) { ++groups_done; continue; }
+                }
                 report("Reading point instancer");
                 VtIntArray protoIndices;
                 if (!instancer.GetProtoIndicesAttr().Get(
@@ -1084,9 +1091,27 @@ namespace openusd
                     const double reach = prototypeRadii[std::as_const(protoIndices)[i]] * scale * worldNorm;
                     return world_chunks::PointBound{center[0], center[2], reach * 1.001 + 1.e-4};
                 };
+                const bool capture_group_bounds = bounded_region && broadPhase && stage_index &&
+                    !index.point_group_bounds.count(instancer_key);
+                bool group_bounds_known = true;
+                PlacementBounds group_bounds{};
+                auto record_group_bound = [&](const world_chunks::PointBound &p) {
+                    if (!capture_group_bounds) return;
+                    if (!std::isfinite(p.x) || !std::isfinite(p.z) || !std::isfinite(p.reach) || p.reach < 0.) {
+                        group_bounds_known = false; return;
+                    }
+                    if (!group_bounds.valid) group_bounds = {p.x-p.reach,p.z-p.reach,p.x+p.reach,p.z+p.reach,true};
+                    else {
+                        group_bounds.min_x = std::min(group_bounds.min_x,p.x-p.reach);
+                        group_bounds.min_z = std::min(group_bounds.min_z,p.z-p.reach);
+                        group_bounds.max_x = std::max(group_bounds.max_x,p.x+p.reach);
+                        group_bounds.max_z = std::max(group_bounds.max_z,p.z+p.reach);
+                    }
+                };
                 auto may_intersect = [&](size_t i) {
                     if (!broadPhase) return true;
                     const auto p = point_bound(i);
+                    record_group_bound(p);
                     if (!std::isfinite(p.reach) || !std::isfinite(p.x) || !std::isfinite(p.z))
                         return true;
                     if (bounded_region) {
@@ -1105,7 +1130,7 @@ namespace openusd
                     return true;
                 };
                 const world_chunks::PointIndex *point_index = nullptr;
-                if (bounded_region && broadPhase && stage_index && exclude) {
+                if (bounded_region && broadPhase && stage_index && exclude && !capture_group_bounds) {
                     auto found = index.points.find(instancer_key);
                     if (found != index.points.end()) point_index = found->second.get();
                     else if (protoIndices.size() <= StageIndex::point_budget - index.indexed_points) {
@@ -1226,6 +1251,8 @@ namespace openusd
                 else
                     for (size_t i = 0; i < protoIndices.size(); ++i) feed(i);
                 process_candidates();
+                if (capture_group_bounds && group_bounds_known && group_bounds.valid && !point_index)
+                    index.point_group_bounds.emplace(instancer_key, group_bounds);
                 ++groups_done;
                 report("Importing source groups");
                 if (FILE *stats = debug_usd_stats_file()) {
