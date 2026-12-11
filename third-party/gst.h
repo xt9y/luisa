@@ -159,6 +159,29 @@ struct Visibility {
     }
     bool finish(double cell){
         if(triangles.empty())return false;
+        // Exact position welding. Visibility uses geometric triangles, so
+        // sharing identical world-space positions changes no surface or material.
+        // Sort an index array, then rewrite the triangle indices. No quantization.
+        std::vector<uint32_t> order(vertices.size()),remap(vertices.size());
+        for(uint32_t i=0;i<order.size();++i)order[i]=i;
+        auto less=[&](uint32_t a,uint32_t b){
+            const auto &x=vertices[a],&y=vertices[b];
+            if(x.x!=y.x)return x.x<y.x;if(x.y!=y.y)return x.y<y.y;
+            if(x.z!=y.z)return x.z<y.z;return a<b;
+        };
+        std::sort(order.begin(),order.end(),less);
+        std::vector<float4> unique;
+        for(uint32_t i:order){
+            const auto &p=vertices[i];
+            if(unique.empty()||p.x!=unique.back().x||p.y!=unique.back().y||p.z!=unique.back().z)
+                unique.push_back(p);
+            remap[i]=uint32_t(unique.size()-1u);
+        }
+        for(auto &t:triangles){t.x=remap[t.x];t.y=remap[t.y];t.z=remap[t.z];}
+        std::fprintf(stderr,"GST: exact visibility vertex welding %zu -> %zu\n",vertices.size(),unique.size());
+        vertices.swap(unique);
+        std::vector<float4>().swap(unique);
+        std::vector<uint32_t>().swap(order);std::vector<uint32_t>().swap(remap);
         build_node(0u,uint32_t(triangles.size()),std::max(cell*2.e-6,1.e-8));
         return true;
     }
@@ -1212,10 +1235,21 @@ public:
         state=state*747796405u+2891336453u;
         return cast<float>(random_bits(state)>>8u)*(1.f/16777216.f);
     }
-    lcompute::Float3 reference_path(lcompute::Float3 eye,lcompute::Float3 direction,lcompute::Float3 sun,
+    struct ReferenceSample { lcompute::Float3 direct,indirect; };
+    struct Primary { lcompute::Float3 position,normal; lcompute::Float distance; lcompute::UInt domain; lcompute::Bool hit; };
+    Primary primary(lcompute::Float3 eye,lcompute::Float3 direction) const {
+        using namespace lcompute;
+        Float4 origin=lo_;
+        Float3 d=normalize(direction);
+        auto h=trace(eye-origin.xyz(),d,1.e30f,0u,lcompute::make_float3(0.f),false);
+        Float3 point=eye;
+        if_(h.hit,[&]{point=eye+d*h.t;});
+        return {point,h.normal,h.t,h.material,h.hit};
+    }
+    ReferenceSample reference_components(lcompute::Float3 eye,lcompute::Float3 direction,lcompute::Float3 sun,
                               lcompute::UInt seed,lcompute::UInt max_bounces) const {
         using namespace lcompute;
-        Float3 radiance=lcompute::make_float3(0.f);
+        Float3 direct_radiance=lcompute::make_float3(0.f),indirect_radiance=lcompute::make_float3(0.f);
         if(exact_visibility_){
             Float4 origin=lo_,sd=shadow_d_,su=shadow_u_,sv=shadow_v_;
             Float3 o=eye-origin.xyz(),d=normalize(direction);
@@ -1225,7 +1259,7 @@ public:
                 if_(!hit.hit,[&]{break_();});
                 Float3 n=hit.normal,p=o+d*hit.t;
                 Float3 rho=material_rho(hit.material);
-                radiance+=throughput*material_emission(hit.material);
+                Float3 contribution=throughput*material_emission(hit.material);
                 // One uniformly chosen sample from the same four solar
                 // directions as GST; unbiased for that discrete light model.
                 UInt light=cast<uint32_t>(random(seed)*4.f);
@@ -1237,8 +1271,10 @@ public:
                 if_(cosine>0.f,[&]{
                     auto blocker=trace(p+n*(epsilon_*3.f),wi,trace_distance_,
                         0u,lcompute::make_float3(0.f),false,true);
-                    if_(!blocker.hit,[&]{radiance+=throughput*rho*sun*(cosine*float(1./pi));});
+                    if_(!blocker.hit,[&]{contribution+=throughput*rho*sun*(cosine*float(1./pi));});
                 });
+                if_(bounce==0u,[&]{direct_radiance+=contribution;})
+                .else_([&]{indirect_radiance+=contribution;});
                 throughput*=rho;
                 if_(max(throughput.x,max(throughput.y,throughput.z))<=0.f,[&]{break_();});
                 if_(bounce>=3u,[&]{
@@ -1256,7 +1292,12 @@ public:
                 o=p+n*(epsilon_*3.f);
             }
         }
-        return radiance;
+        return {direct_radiance,indirect_radiance};
+    }
+    lcompute::Float3 reference_path(lcompute::Float3 eye,lcompute::Float3 direction,lcompute::Float3 sun,
+                                    lcompute::UInt seed,lcompute::UInt max_bounces) const {
+        auto r=reference_components(eye,direction,sun,seed,max_bounces);
+        return r.direct+r.indirect;
     }
     lcompute::Float3 material_rho(lcompute::UInt m) const{return source_rho_->read(lcompute::min(m,materials_-1u)).xyz();}
     lcompute::Float3 material_emission(lcompute::UInt m) const{return source_emission_->read(lcompute::min(m,materials_-1u)).xyz();}
