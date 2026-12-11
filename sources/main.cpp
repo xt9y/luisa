@@ -174,7 +174,9 @@ namespace init
     static ChunkWindow next_chunk_window(world_chunks::Cell player)
     {
         if (world_fully_covered(ACTIVE_WINDOW)) return ACTIVE_WINDOW;
-        return world_chunks::next_bounded_window(ACTIVE_WINDOW, player, CHUNK_RADIUS);
+        // One invisible halo ring absorbs ordinary cell crossings while
+        // the next entering strip is being prepared.
+        return world_chunks::next_bounded_window(ACTIVE_WINDOW, player, CHUNK_RADIUS + 1u);
     }
 
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {},
@@ -482,9 +484,9 @@ namespace renderer
             } else {
             ImGui::Text("Resident center: %lld, %lld",
                 (long long)init::ACTIVE_WINDOW.cell.x, (long long)init::ACTIVE_WINDOW.cell.z);
-            ImGui::Text("Loaded ring: c%u | target c%u", init::ACTIVE_WINDOW.radius,
+            ImGui::Text("CPU loaded ring: c%u | visible target c%u", init::ACTIVE_WINDOW.radius,
                 init::ring_limit(init::ACTIVE_WINDOW.cell));
-            ImGui::Text("Window cells: %llu", (unsigned long long)init::ACTIVE_WINDOW.count());
+            ImGui::Text("Window cells: %llu (1-ring prefetch halo)", (unsigned long long)init::ACTIVE_WINDOW.count());
             ImGui::Text("Target center: %lld, %lld", (long long)cell.x, (long long)cell.z);
             if (init::REGION_JOB.valid()) ImGui::Text("In flight: (%lld, %lld), r=%u", (long long)init::REQUEST_WINDOW.cell.x, (long long)init::REQUEST_WINDOW.cell.z, init::REQUEST_WINDOW.radius);
             if (init::world_fully_covered(init::ACTIVE_WINDOW)) ImGui::TextUnformatted("Authored world covered");
@@ -514,6 +516,9 @@ namespace renderer
         const float actual_radius = nanite_get_effective_streaming_radius(init::NANITE->renderer);
         if (init::NANITE->renderer && actual_radius != init::NANITE->config.streaming_radius)
             ImGui::Text("Capacity-limited render radius: %.1f m", actual_radius);
+        ImGui::Text("Voxel LOD: %zu proxy meshes | %zu stored triangles",
+            init::NANITE->info.voxel_proxy_meshes, init::NANITE->info.voxel_proxy_triangles);
+        ImGui::TextDisabled("LOD uses 3D distance and screen error");
         if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
         {
             nanite_set_lod_pixels(
@@ -584,6 +589,7 @@ namespace init
 
         init::NANITE->config = nanite_default_config();
         init::NANITE->config.world_chunk_size = CHUNK_MODE ? CHUNK_SIZE : 0.f;
+        init::NANITE->config.world_chunk_radius = CHUNK_MODE && !FULL_WORLD_MODE ? CHUNK_RADIUS : 0u;
         if (FULL_WORLD_MODE) init::NANITE->config.page_pool_mib = 128u;
         if (const char *pool = std::getenv("NANITE_PAGE_POOL_MIB"); pool && *pool) {
             char *end = nullptr;
@@ -872,6 +878,7 @@ static void service_world_region()
                         else next.reset(nanite_create(prepared.scene->get(), &GPU, &STREAM, &NANITE->config));
                         model::check(bool(next));
                         nanite_set_lod_pixels(next.get(), NANITE->config.lod_pixels);
+                        nanite_set_world_chunk_radius(next.get(), FULL_WORLD_MODE ? 0u : CHUNK_RADIUS);
                         nanite_set_capacity_radius_fallback(next.get(), false);
                         const auto &remap = prepared.scene->previous_mesh_remap();
                         if (NANITE->renderer && !remap.empty())
@@ -1242,6 +1249,8 @@ int main(int, char **argv)
             }
 #endif
             init::FRAME_RENDERED = true;
+            if (init::CHUNK_MODE && !init::FULL_WORLD_MODE)
+                nanite_set_world_chunk_radius(init::NANITE->renderer, init::CHUNK_RADIUS);
             if (init::NANITE->renderer && !nanite_render(init::NANITE->renderer, &view)) {
                 const std::string error = nanite_error();
                 // Only recover from the known pre-submission capacity check.
