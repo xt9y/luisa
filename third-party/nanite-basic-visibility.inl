@@ -9,6 +9,62 @@
     auto cut_counts=upload(gpu,upload_stream,cut_count_cpu);
     auto cut_errors=upload(gpu,upload_stream,cut_error_cpu);
     auto instance_scales=upload(gpu,upload_stream,scene.basic_instance_scales);
+    const bool virtual_pages=scene.basic_virtual_pages;
+    const uint page_count=narrow(scene.pages.size());
+    std::vector<uint> cut_pages_cpu;
+    std::vector<uint2> cut_ranges_cpu;
+    for(const auto &d:scene.basic_draws) {
+        std::vector<uint> list;
+        for(uint i=d.first_cluster;i<d.first_cluster+d.cluster_count;++i)list.push_back(scene.clusters[i].x);
+        std::sort(list.begin(),list.end());list.erase(std::unique(list.begin(),list.end()),list.end());
+        cut_ranges_cpu.push_back(u2(narrow(cut_pages_cpu.size()),narrow(list.size())));
+        cut_pages_cpu.insert(cut_pages_cpu.end(),list.begin(),list.end());
+    }
+    auto cut_pages=upload(gpu,upload_stream,cut_pages_cpu);
+    auto cut_ranges=upload(gpu,upload_stream,cut_ranges_cpu);
+    auto cut_ready=gpu.create_buffer<uint>(draw_count);
+    auto cut_priority=gpu.create_buffer<uint>(draw_count);
+    auto prepare_cuts=gpu.compile<1>([&] {
+        UInt i=dispatch_id().x;
+        if_(i>=draw_count,[&]{return_();});
+        UInt2 range=cut_ranges->read(i);
+        Bool ready=true;
+        for(auto j:dynamic_range(range.y))
+            if_(pages.table->read(cut_pages->read(range.x+j))==INVALID,[&]{ready=false;});
+        cut_ready->write(i,cast<uint>(ready));cut_priority->write(i,0u);
+    });
+    auto clear_epochs=gpu.compile<1>([&] {
+        UInt i=dispatch_id().x;
+        if_(i<page_count,[&]{pages.request_epochs->write(i,0u);});
+    });
+    auto clear_page_queue=gpu.compile<1>([&] {
+        pages.request_queue_count->write(0u,0u);
+        pages.request_queue_overflow->write(0u,0u);
+    });
+    auto request_cut_pages=gpu.compile<1>([&](UInt epoch) {
+        UInt i=dispatch_id().x;
+        if_(i>=draw_count,[&]{return_();});
+        UInt rank=cut_priority->read(i);
+        if_(rank==0u,[&]{return_();});
+        UInt2 range=cut_ranges->read(i);
+        for(auto j:dynamic_range(range.y)) {
+            UInt page=cut_pages->read(range.x+j);
+            UInt prior=pages.request_epochs->atomic(page).exchange(epoch);
+            pages.requests->atomic(page).fetch_max(rank);
+            if_(prior!=epoch,[&]{
+                UInt slot=pages.request_queue_count->atomic(0u).fetch_add(1u);
+                if_(slot<pages.request_queue_capacity,[&]{pages.request_queue->write(slot,page);})
+                .else_([&]{pages.request_queue_overflow->atomic(0u).fetch_add(1u);});
+            });
+        }
+    });
+    auto compact_page_requests=gpu.compile<1>([&] {
+        UInt i=dispatch_id().x;
+        if_(i>=min(pages.request_queue_count->read(0u),pages.request_queue_capacity),[&]{return_();});
+        UInt page=pages.request_queue->read(i);
+        pages.compact_requests->write(i,make_uint2(page,pages.requests->read(page)));
+        pages.requests->write(page,0u);
+    });
     auto coarse_visible=gpu.create_buffer<uint>(block_count);
     auto deferred=gpu.create_buffer<uint>(input_count);
     std::vector<uint4> mip_cpu;
@@ -97,6 +153,19 @@
                 if_(cut_errors->read(source+level)*factor<=threshold,[&]{result=source+level;});
             }
         });
+        if(virtual_pages) {
+            UInt desired=result;
+            UInt rank=as<uint>(clamp(b.w*float(height)*.5f/(max(nearz,eye.w)*up.w),1.f,1.e8f));
+            cut_priority->atomic(desired).fetch_max(rank);
+            // Never retire a representation until the entire replacement
+            // cut is resident. The final cut is pinned by the loader.
+            if_(cut_ready->read(desired)==0u,[&]{
+                for(auto j:dynamic_range(desired+1u,source+cut_counts->read(source))) {
+                    if_(cut_ready->read(j)!=0u,[&]{result=j;break_();});
+                }
+            });
+            cut_priority->atomic(result).fetch_max(rank);
+        }
         return result;
     };
     auto cull_first=gpu.compile<1>([&](Bool history,Float4 eye,Float4 fwd,Float4 right,Float4 up,
@@ -136,7 +205,7 @@
     for(const auto &d:scene.basic_draws)triangle_cost.push_back(d.triangles);
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
         coarse_bounds,draw_base,coarse_visible,deferred,mip_info,hzb,profile_counts,
-        cut_counts,cut_errors,instance_scales};
+        cut_counts,cut_errors,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
     const bool detail_selection=culling&&!env_enabled("NANITE_BASIC_NO_LOD");

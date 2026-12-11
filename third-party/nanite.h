@@ -12193,6 +12193,7 @@ struct Scene {
     std::vector<float4> basic_instance_bounds;
     std::vector<float> basic_instance_scales;
     bool basic_hierarchy_cook=false;
+    bool basic_virtual_pages=false;
     float basic_lock_cell=0.f;
     // The cooker owns these callbacks only until the placement and page
     // streams are finalized. Bounds and capacity accounting stay unchanged.
@@ -13111,7 +13112,7 @@ struct Residency {
             size_t(pool_mib) * 1024u * 1024u /
             (WORDS_PER_CLUSTER * sizeof(uint4))
         ),
-        basic_lease(s.basic_flat ? make_basic_pool_lease(s,gpu,stream,capacity,
+        basic_lease(s.basic_flat && !s.basic_virtual_pages ? make_basic_pool_lease(s,gpu,stream,capacity,
             previous&&previous->basic_lease?previous->basic_lease->pool:nullptr) : nullptr),
         pool(basic_lease ? basic_lease->pool->buffer : gpu.create_buffer<uint4>(
             size_t(capacity) * WORDS_PER_CLUSTER
@@ -13995,6 +13996,9 @@ layout(push_constant) uniform Camera {
 layout(set = 0, binding = 0, std430) readonly buffer RasterClusters { uvec4 values[]; } raster_clusters;
 layout(set = 0, binding = 4, std430) readonly buffer PagePool { uvec4 values[]; } page_pool;
 layout(set = 0, binding = 5, std430) readonly buffer Transforms { vec4 values[]; } transforms;
+#if NANITE_BASIC_CELLS
+layout(set = 0, binding = 9, std430) readonly buffer BasicPageTable { uint values[]; } basic_pages;
+#endif
 #if !NANITE_INDIRECT_BASE_INSTANCE
 layout(set = 0, binding = 8, std430) readonly buffer BucketOffsets { uint values[]; } bucket_offsets;
 #endif
@@ -14028,7 +14032,15 @@ void main() {
 #else
     uint transform_index = raster_cluster.y;
 #endif
-    if (raster_cluster.x == 0xffffffffu || triangle >= raster_cluster.z) {
+#if NANITE_BASIC_CELLS
+    uint page_slot = basic_pages.values[raster_cluster.x];
+    uint page_address = (page_slot + raster_cluster.w) * 256u;
+    bool missing = page_slot == 0xffffffffu;
+#else
+    uint page_address = raster_cluster.x;
+    bool missing = raster_cluster.x == 0xffffffffu;
+#endif
+    if (missing || triangle >= raster_cluster.z) {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         camera_z = 0.0;
         visibility_id = 0xffffffffu;
@@ -14037,10 +14049,10 @@ void main() {
 #endif
         return;
     }
-    uint packed = page_pool.values[raster_cluster.x + triangle].w;
+    uint packed = page_pool.values[page_address + triangle].w;
     uint vertex_index = (packed >> (corner * 8u)) & 255u;
     vec3 local_position = uintBitsToFloat(
-        page_pool.values[raster_cluster.x + vertex_index].xyz);
+        page_pool.values[page_address + vertex_index].xyz);
     vec4 r0 = transforms.values[transform_index * 3u + 0u];
     vec4 r1 = transforms.values[transform_index * 3u + 1u];
     vec4 r2 = transforms.values[transform_index * 3u + 2u];
@@ -14058,7 +14070,11 @@ void main() {
         dot(delta, camera.forward.xyz));
     float z = view_position.z;
     camera_z = z;
+#if NANITE_BASIC_CELLS
+    visibility_id = raster_index * 128u + triangle;
+#else
     visibility_id = raster_cluster.w + triangle;
+#endif
     gl_Position = vec4(
         view_position.x / camera.right.w,
         -view_position.y / camera.up.w,
@@ -16100,10 +16116,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     for (uint id = 0u; id < scene.clusters.size(); ++id) {
         const auto &c=scene.clusters[id];
         const auto &info=scene.cluster_info[id];
-        require(c.x<pages.offsets.size()&&pages.offsets[c.x]!=INVALID,
-                "Basic chunk has an unresident geometry page");
+        require(c.x<pages.offsets.size(),"Invalid virtual geometry page");
         require(info.x>0u&&info.x<=LANES,"Invalid source cluster size");
-        records.push_back(u4((pages.offsets[c.x]+c.y)*WORDS_PER_CLUSTER,0u,info.x,id*LANES));
+        records.push_back(u4(c.x,0u,info.x,c.y));
     }
     std::vector<uint> instances,source_cpu,args,triangles,draw_base_cpu,cut_count_cpu;
     std::vector<float> cut_error_cpu;
@@ -16207,7 +16222,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     #include "nanite-basic-visibility.inl"
     const bool profile=env_enabled("NANITE_BASIC_PROFILE");
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
-            history_valid=false,previous=nanite_camera{}]
+            history_valid=false,previous=nanite_camera{},request_epoch=0u]
            (const nanite_camera &camera, float lod_pixels, float, uint32_t, float) mutable {
         (void)visibility_resources;
         if(profile)stream << synchronize();
@@ -16251,6 +16266,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                         case 4u: launcher.add_buffer_by_index(i, pages.pool.view(), Usage::READ); break;
                         case 5u: launcher.add_buffer_by_index(i, vis.transforms.view(), Usage::READ); break;
                         case 8u: launcher.add_buffer_by_index(i, instance_ids.view(), Usage::READ); break;
+                        case 9u: launcher.add_buffer_by_index(i, pages.table.view(), Usage::READ); break;
                         default: throw std::runtime_error("Unexpected basic raster SRV");
                     }
                 } else if (binding.kind == NativeShaderResourceKind::RWStructuredBuffer && binding.register_index == 6u) {
@@ -16270,6 +16286,15 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 commands << hzb_reduce(i).dispatch(mip_cpu[i].y,mip_cpu[i].z);
         };
         const bool measure=profile&&sample_count==119u;
+        if(virtual_pages) {
+            if(request_epoch==std::numeric_limits<uint>::max()) {
+                commands << clear_epochs().dispatch(page_count);
+                request_epoch=0u;
+            }
+            ++request_epoch;
+            commands << clear_page_queue().dispatch(1u);
+            commands << prepare_cuts().dispatch(draw_count);
+        }
         if(culling) {
             commands << reset_draws().dispatch(draw_count);
             commands << cull_blocks(eye,fwd,right,up).dispatch(block_count);
@@ -16288,6 +16313,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             }
             pyramid();
             history_valid=true;previous=camera;
+        }
+        if(virtual_pages) {
+            commands << request_cut_pages(request_epoch).dispatch(draw_count);
+            commands << compact_page_requests().dispatch(pages.request_queue_capacity);
         }
         commands << copy().dispatch(pixels);
         stream << std::move(commands.commit());
@@ -20092,8 +20121,9 @@ int nanite_service(nanite_renderer *renderer)
     return checked<int>(0, [&] {
         require(renderer && renderer->rendered, "Render before servicing pages");
         if (renderer->scene->basic_flat) {
+            if(renderer->scene->basic_virtual_pages)renderer->pages.service_async();
             renderer->rendered = false;
-            return 1; // all selected pages were uploaded before publication
+            return 1;
         }
 #if NANITE_DEBUG_TIMING
         const auto service_begin = debug_clock::now();

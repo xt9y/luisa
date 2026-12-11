@@ -644,10 +644,28 @@ namespace world_archive {
         }
         std::fprintf(stderr,"[chunks] unique geometry %.2f MiB / %.2f MiB budget; %zu duplicate cell references removed\n",
             double(page_bytes)/1048576.,double(byte_budget)/1048576.,duplicate_placements);
-        if(page_bytes>byte_budget)
-            throw std::runtime_error("Full-detail chunk sphere needs "+std::to_string((page_bytes+1048575u)/1048576u)+
-                " MiB of unique GPU geometry; configured budget is "+std::to_string(config.page_pool_mib)+
-                " MiB (NANITE_PAGE_POOL_MIB)");
+        // All source and hierarchy pages stay mapped. When their decoded
+        // footprint exceeds the budget, pin complete coarse cuts and
+        // stream visible detail pages. Reference mode pins source cuts.
+        const bool exact=env_enabled("NANITE_BASIC_REFERENCE")||env_enabled("NANITE_BASIC_NO_LOD");
+        s.basic_virtual_pages=page_bytes>byte_budget||env_enabled("NANITE_BASIC_VIRTUAL");
+        if(s.basic_virtual_pages) {
+            for(auto &p:s.pages)p.pinned=false;
+            for(uint i=0u;i<s.basic_draws.size();++i) {
+                const auto &source=s.basic_draws[i];
+                if(source.source_draw!=i)continue;
+                const auto &cut=s.basic_draws[exact?i:i+source.cut_count-1u];
+                for(uint j=cut.first_cluster;j<cut.first_cluster+cut.cluster_count;++j)
+                    s.pages[s.clusters[j].x].pinned=true;
+            }
+            uint64_t root_bytes=0u;
+            for(const auto &p:s.pages)if(p.pinned)root_bytes+=uint64_t(p.count)*WORDS_PER_CLUSTER*sizeof(uint4);
+            std::fprintf(stderr,"[chunks] virtual geometry: %.2f MiB mapped decoded footprint, %.2f MiB pinned, %.2f MiB pool\n",
+                double(page_bytes)/1048576.,double(root_bytes)/1048576.,double(byte_budget)/1048576.);
+            if(root_bytes>byte_budget)
+                throw std::runtime_error("Complete pinned cuts need "+std::to_string((root_bytes+1048575u)/1048576u)+
+                    " MiB; geometry pool budget is "+std::to_string(config.page_pool_mib)+" MiB");
+        }
         std::fprintf(stderr,"[chunks] %zu unique clusters, %llu instanced clusters, %zu prototype draws, %zu transforms\n",
             s.clusters.size(),(unsigned long long)expanded_clusters,s.basic_draws.size(),placements);
         result->prepared=result->sealed=true;
