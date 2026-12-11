@@ -13024,30 +13024,79 @@ struct Residency {
         if (root_slots > capacity)
             throw std::runtime_error("Root geometry exceeds GPU pool");
 
-        std::vector<std::vector<uint4>> staging;
-        lcompute::CommandList initial_uploads;
-        initial_uploads.reserve(s.pages.size() + 3u, 0u);
-
-        for (uint i = 0; i < s.pages.size(); ++i)
-        {
-            if (!s.pages[i].pinned)
-                continue;
-
-            uint slot = allocate(s.pages[i].count);
-
-            if (slot == INVALID)
-                throw std::runtime_error("Root allocation failed");
-
-            upload_page(i, slot, staging, initial_uploads);
+        // Roots occupy one contiguous prefix of the pool. Decode batches
+        // directly into their final packed layout instead of allocating and
+        // submitting one upload command per pinned page.
+        const auto root_begin = std::chrono::steady_clock::now();
+        std::vector<uint> roots;
+        for (uint i = 0; i < s.pages.size(); ++i) {
+            if (!s.pages[i].pinned) continue;
+            const uint slot = allocate(s.pages[i].count);
+            require(slot != INVALID, "Root allocation failed");
+            mark_resident(i, slot);
+            roots.push_back(i);
         }
-
+        constexpr size_t batch_words = (32u * 1024u * 1024u) / sizeof(uint4);
+        for (size_t first = 0; first < roots.size();) {
+            size_t end = first, count = 0u;
+            while (end < roots.size()) {
+                const size_t words = size_t(s.pages[roots[end]].count) * WORDS_PER_CLUSTER;
+                if (end != first && words > batch_words - std::min(count, batch_words)) break;
+                count += words;
+                ++end;
+            }
+            const uint first_slot = offsets[roots[first]];
+            std::vector<uint4> staging(count);
+            auto decode = [&](size_t i) {
+                const uint page = roots[i];
+                const auto &p = s.pages[page];
+                const size_t offset = size_t(offsets[page] - first_slot) * WORDS_PER_CLUSTER;
+                const size_t words = size_t(p.count) * WORDS_PER_CLUSTER;
+                require(offset <= staging.size() && words <= staging.size() - offset,
+                        "Root staging range is invalid");
+                if (nanite_meshopt_decodeVertexBuffer(staging.data() + offset,
+                    words, sizeof(uint4), p.compressed.data(), p.compressed.size()) != 0)
+                    throw std::runtime_error("Page decode failed");
+            };
+            const unsigned workers = count >= 262144u && end - first >= 8u
+                ? std::clamp(std::thread::hardware_concurrency(), 1u, 4u) : 1u;
+            if (workers == 1u) {
+                for (size_t i = first; i < end; ++i) decode(i);
+            } else {
+                std::atomic<size_t> cursor{first};
+                std::vector<std::future<void>> jobs;
+                jobs.reserve(workers);
+                for (unsigned w = 0; w < workers; ++w)
+                    jobs.push_back(std::async(std::launch::async, [&] {
+                        for (;;) {
+                            const size_t i = cursor.fetch_add(1u, std::memory_order_relaxed);
+                            if (i >= end) break;
+                            decode(i);
+                        }
+                    }));
+                std::exception_ptr failure;
+                for (auto &job : jobs) {
+                    try { job.get(); }
+                    catch (...) { if (!failure) failure = std::current_exception(); }
+                }
+                if (failure) std::rethrow_exception(failure);
+            }
+            if (!staging.empty())
+                stream << pool.view(size_t(first_slot) * WORDS_PER_CLUSTER,
+                                    staging.size()).copy_from(staging.data())
+                       << lcompute::synchronize();
+            first = end;
+        }
         std::vector<uint> zero_requests(
             std::max<size_t>(1u, s.pages.size()), 0u);
-        initial_uploads << table.copy_from(offsets.data())
-                        << requests.copy_from(zero_requests.data())
-                        << request_epochs.copy_from(zero_requests.data());
-        stream << std::move(initial_uploads.commit())
+        stream << table.copy_from(offsets.data())
+               << requests.copy_from(zero_requests.data())
+               << request_epochs.copy_from(zero_requests.data())
                << lcompute::synchronize();
+        std::fprintf(stderr, "[nanite] root upload %zu pages (%.1f MiB), pool %u MiB, %.1f ms\n",
+            roots.size(), double(root_slots) * WORDS_PER_CLUSTER * sizeof(uint4) / (1024.0 * 1024.0),
+            pool_mib, std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - root_begin).count());
     }
 
     uint allocate(uint n)
@@ -13203,35 +13252,6 @@ struct Residency {
         upload_slots.push_back(slot);
         mark_resident(page, slot);
         table_updates.push_back({page, slot});
-    }
-
-    void upload_page(
-        uint page,
-        uint slot,
-        std::vector<std::vector<uint4>> &staging,
-        lcompute::CommandList &commands)
-    {
-        const auto &p = scene.pages[page];
-
-        auto &words = staging.emplace_back(
-            size_t(p.count) * WORDS_PER_CLUSTER
-        );
-
-        if (nanite_meshopt_decodeVertexBuffer(
-            words.data(),
-            words.size(),
-            sizeof(uint4),
-            p.compressed.data(),
-            p.compressed.size()
-        ) != 0)
-            throw std::runtime_error("Page decode failed");
-
-        commands << pool.view(
-            size_t(slot) * WORDS_PER_CLUSTER,
-            words.size()
-        ).copy_from(words.data());
-
-        mark_resident(page, slot);
     }
 
     void enqueue_requests(const uint2 *compact, uint compact_count)
