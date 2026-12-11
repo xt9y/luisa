@@ -55,6 +55,7 @@ namespace model
         std::shared_ptr<openusd::RegionalReader> _reader;
         openusd::Region _region{};
         uint64_t _reader_revision{};
+        bool _archive_cook = false;
         float _spatial_chunk_size = 2.f;
         std::map<MeshKey, uint32_t> _compiled_meshes;
         std::map<uint32_t, MeshRecord> _mesh_records;
@@ -100,6 +101,7 @@ namespace model
             NaniteScene built(nanite_scene_create(), nanite_scene_destroy);
             check(bool(built));
             built->data->load_progress = _load_progress;
+            built->data->archive_cook = _archive_cook;
             material_id(scene::Material{});
             const bool reuse_compiled = _previous && _reader &&
                 _reader == _previous->_reader && _previous->_nanite;
@@ -386,6 +388,10 @@ namespace model
             std::function<void(const char *, uint64_t, uint64_t)> progress) {
             _observer = std::move(observer);
             _load_progress = std::move(progress);
+        }
+        void set_archive_cook() {
+            if (_nanite) throw std::runtime_error("Archive cook must be selected before preparing the scene");
+            _archive_cook = true;
         }
         void prepare() {
             const auto begin = std::chrono::steady_clock::now();
