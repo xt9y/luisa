@@ -71,21 +71,35 @@ namespace world_chunks {
     inline bool can_publish(Window resident, Window candidate, Cell, uint32_t) {
         return candidate != resident && candidate.covers(resident);
     }
-    // Fixed-size player-centered working set with a large prefetch margin.
-    // Do not recenter on every cell boundary or accumulate all visited cells.
+    // Desired coverage follows the player every cell. Load the near square
+    // first and expand in bounded batches; never jump straight to c512.
     inline Window next_bounded_window(Window resident, Cell player, uint32_t radius) {
-        const uint32_t guard = std::min(radius, std::max(2u, radius / 2u));
-        if (resident.radius == radius && resident.covers({player, guard}))
-            return resident;
-        return {player, radius};
+        const uint64_t shift = ring(resident.cell, player);
+        if (!resident.contains(player)) return {player, std::min(radius, 1u)};
+        if (resident.radius > radius) return {player, radius};
+        if (shift != 0u) {
+            // Retain a large overlap when moving normally. On fast movement
+            // prioritize nearby geometry instead of a huge far-edge request.
+            const uint32_t covered = resident.radius - uint32_t(shift);
+            if (covered < std::min(2u, radius))
+                return {player, std::min(radius, std::max(2u, covered))};
+            return {player, std::min(radius, resident.radius)};
+        }
+        if (resident.radius == radius) return resident;
+        const uint32_t step = resident.radius < 2u ? 1u :
+            std::clamp(resident.radius / 2u, 1u, 8u);
+        return {player, resident.radius + std::min(step, radius-resident.radius)};
     }
     inline bool can_publish_bounded(Window resident, Window candidate, Cell player) {
-        if (candidate == resident) return false;
-        const uint32_t guard = std::min(2u, candidate.radius);
-        // Keep the active snapshot until the replacement covers the player.
-        // On rapid movement discard stale work, not the current geometry.
-        return candidate.covers({player, guard}) ||
-            (!resident.contains(player) && candidate.contains(player));
+        if (candidate == resident || !candidate.contains(player)) return false;
+        // During rapid movement, completed useful work must not starve
+        // publication, but don't replace a better-covered near region.
+        const uint64_t old_shift = ring(resident.cell, player);
+        const uint64_t new_shift = ring(candidate.cell, player);
+        const uint64_t old_near = resident.contains(player) ? resident.radius-old_shift : 0u;
+        const uint64_t new_near = candidate.radius-new_shift;
+        return !resident.contains(player) || candidate.cell == player ||
+            new_near >= std::min<uint64_t>(old_near, 2u);
     }
     inline Cell cell_at(double x, double z, double size) {
         auto axis = [size](double value) -> int64_t {
@@ -184,6 +198,19 @@ namespace world_chunks {
             if (!b) throw std::runtime_error("World chunk grid validation failed");
         };
         check(cell_at(0., 0., 8.) == Cell{0, 0});
+        check(next_bounded_window({{0,0},0}, {0,0},64) == Window{{0,0},1});
+        check(next_bounded_window({{0,0},1}, {0,0},64) == Window{{0,0},2});
+        check(next_bounded_window({{0,0},64}, {1,0},64) == Window{{1,0},64});
+        check(next_bounded_window({{0,0},64}, {100,0},64) == Window{{100,0},1});
+        check(next_bounded_window({{0,0},64}, {0,0},1) == Window{{0,0},1});
+        for (uint32_t limit : {1u, 12u, 64u, 512u}) {
+            Window w{{0,0},0};
+            while (w.radius < limit) {
+                Window n = next_bounded_window(w, {0,0}, limit);
+                check(n.radius > w.radius && n.radius <= limit && can_publish_bounded(w,n,{0,0}));
+                w = n;
+            }
+        }
         check(cell_at(-.001, -8., 8.) == Cell{-1, -1});
         check(cell_at(8., -8.001, 8.) == Cell{1, -2});
         check(cell_at(7.999, 7.999, 8.) == Cell{0, 0});
