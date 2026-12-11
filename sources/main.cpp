@@ -95,7 +95,7 @@ namespace init
     bool FULL_WORLD_STARTUP = false;
     bool WORLD_LOADED = false;
     float CHUNK_SIZE = 8.f;
-    uint32_t CHUNK_RADIUS = 12u;
+    uint32_t CHUNK_RADIUS = 64u;
     bool SHOW_CHUNK_BORDERS = false;
     std::optional<openusd::PlacementBounds> WORLD_BOUNDS;
     ChunkWindow ACTIVE_WINDOW{}, REQUEST_WINDOW{};
@@ -485,6 +485,8 @@ namespace renderer
             ImGui::Text("Loaded ring: c%u | target c%u", init::ACTIVE_WINDOW.radius,
                 init::ring_limit(init::ACTIVE_WINDOW.cell));
             ImGui::Text("Window cells: %llu", (unsigned long long)init::ACTIVE_WINDOW.count());
+            ImGui::Text("Target center: %lld, %lld", (long long)cell.x, (long long)cell.z);
+            if (init::REGION_JOB.valid()) ImGui::Text("In flight: (%lld, %lld), r=%u", (long long)init::REQUEST_WINDOW.cell.x, (long long)init::REQUEST_WINDOW.cell.z, init::REQUEST_WINDOW.radius);
             if (init::world_fully_covered(init::ACTIVE_WINDOW)) ImGui::TextUnformatted("Authored world covered");
             }
             ImGui::Text("CPU c0: %s | c1: %s", (init::WORLD_LOADED || init::ACTIVE_WINDOW.contains(cell)) ? "loaded" : "pending",
@@ -501,7 +503,7 @@ namespace renderer
             }
             if (!init::FULL_WORLD_MODE) {
                 int distance = int(init::CHUNK_RADIUS);
-                if (ImGui::SliderInt("Resident radius (chunks)", &distance, 2, 32))
+                if (ImGui::SliderInt("Resident radius (chunks)", &distance, 1, 512))
                     init::CHUNK_RADIUS = uint32_t(distance);
             }
             if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
@@ -542,17 +544,17 @@ namespace init
             char *end = nullptr;
             const float radius = std::strtof(value, &end);
             if (end == value || *end != '\0' || !std::isfinite(radius) ||
-                radius < 0.f || radius / CHUNK_SIZE > 128.f)
+                radius < 0.f || radius / CHUNK_SIZE > 512.f)
                 throw std::runtime_error("Invalid legacy NANITE_REGION_RADIUS");
             CHUNK_MODE = radius > 0.f;
             FULL_WORLD_MODE = false;
-            CHUNK_RADIUS = uint32_t(std::floor(radius / CHUNK_SIZE));
+            CHUNK_RADIUS = std::max(1u, uint32_t(std::floor(radius / CHUNK_SIZE)));
         }
         if (const char *value = std::getenv("NANITE_CHUNK_RADIUS"); value && *value) {
             char *end = nullptr;
             const auto radius = std::strtoul(value, &end, 10);
-            if (end == value || *end != '\0' || radius > 128u)
-                throw std::runtime_error("NANITE_CHUNK_RADIUS must be 0..128 chunks");
+            if (end == value || *end != '\0' || radius < 1u || radius > 512u)
+                throw std::runtime_error("NANITE_CHUNK_RADIUS must be 1..512 chunks");
             CHUNK_RADIUS = uint32_t(radius);
             CHUNK_MODE = true;
             FULL_WORLD_MODE = false;
@@ -838,8 +840,11 @@ static void service_world_region()
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
     if (!FULL_WORLD_MODE && FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
-    // Never cancel a useful expansion on camera movement. Its coverage is
-    // still useful even if the player has moved before it completes.
+    // Cancel only work that has become entirely irrelevant, not normal
+    // one-cell motion. Retain the old renderer until a useful job publishes.
+    if (!FULL_WORLD_MODE && REGION_JOB.valid() && REGION_CANCEL &&
+        !REQUEST_WINDOW.contains(player) && !ACTIVE_WINDOW.contains(player))
+        REGION_CANCEL->store(true, std::memory_order_relaxed);
     if (REGION_JOB.valid() &&
         REGION_JOB.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
         try {
@@ -929,8 +934,8 @@ static void service_world_region()
             request_region(ACTIVE_WINDOW, {pos.x, pos.y, pos.z}, true);
         return;
     }
-    // Recenter only after crossing the prefetch margin; all placements in
-    // the new region are imported before replacing the old snapshot.
+    // Re-evaluate the player-centered target after every publication.
+    // The scheduler first catches up to the player, then expands.
     const ChunkWindow next_target = next_chunk_window(player);
     if (!REGION_JOB.valid() && next_target != ACTIVE_WINDOW &&
         (!FAILED_WINDOW || *FAILED_WINDOW != next_target))
