@@ -16504,6 +16504,14 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             for(uint i=1u;i<mip_count;++i)
                 commands << hzb_reduce(i).dispatch(mip_cpu[i].y,mip_cpu[i].z);
         };
+        auto refine_dag=[&] {
+            if(!dag_draw_count)return;
+            for(auto it=dag_levels_cpu.rbegin();it!=dag_levels_cpu.rend();++it) {
+                if(it->y)commands << select_dag_groups(it->x,it->y,eye,fwd,right,up,
+                    detail_selection?lod_pixels:0.f,request_epoch).dispatch(it->y*64u);
+            }
+            commands << select_dag_draws(eye,fwd,right,up).dispatch(dag_draw_count*64u);
+        };
         const bool measure=profile&&sample_count==119u;
         if(virtual_pages) {
             if(request_epoch==std::numeric_limits<uint>::max()) {
@@ -16528,6 +16536,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
         }
         if(culling) {
+            refine_dag();
             commands << prepare_raster_batches().dispatch(raster_batch_count);
             if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up).dispatch(split_batch_count*64u);
         }
@@ -16538,6 +16547,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 pyramid();
                 commands << reset_draws().dispatch(draw_count);
                 commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f).dispatch(visible_dispatch,0u,1u);
+                refine_dag();
                 commands << prepare_raster_batches().dispatch(raster_batch_count);
                 if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up).dispatch(split_batch_count*64u);
                 draw();
