@@ -118,7 +118,23 @@ namespace init
             previous = LOAD_PROGRESS;
             last = now;
         }
-        loading::draw(snapshot, LOAD_PROGRESS->elapsed(), CHUNK_SIZE, x, z);
+        const double elapsed = LOAD_PROGRESS->elapsed();
+        static auto heartbeat = loading::Clock::time_point{};
+        if (!snapshot.published && !snapshot.failed && now - heartbeat >= std::chrono::seconds(5)) {
+            std::fprintf(stderr, "[load] heartbeat: %s; %llu/%llu; %.1f s; memory %.1f MiB\n",
+                snapshot.phase.c_str(), (unsigned long long)snapshot.done, (unsigned long long)snapshot.total,
+                elapsed, loading::memory_mib());
+            heartbeat = now;
+        }
+        loading::draw(snapshot, elapsed, CHUNK_SIZE, x, z);
+    }
+    static void publish_loading_progress() {
+        if (!LOAD_PROGRESS || !ACTIVE_SOURCE) return;
+        std::vector<loading::Cell> occupied;
+        const auto &cells = ACTIVE_SOURCE->get()->data->spatial_chunks;
+        occupied.reserve(cells.size());
+        for (const auto &[cell, id] : cells) { (void)id; occupied.emplace_back(cell[0], cell[2]); }
+        LOAD_PROGRESS->publish(occupied);
     }
     bool EXPLICIT_SPAWN = false;
     bool FRAME_RENDERED = true;
@@ -192,7 +208,8 @@ namespace init
                 const auto begin = std::chrono::steady_clock::now();
                 auto attach_progress = [&](const std::shared_ptr<model::Scene> &scene) {
                     openusd::ImportObserver observer;
-                    observer.progress = [progress](const char *phase, uint64_t done, uint64_t total, uint64_t detail, uint64_t detail_total) {
+                    observer.progress = [progress, full_world](const char *phase, uint64_t done, uint64_t total, uint64_t detail, uint64_t detail_total) {
+                        if (full_world && std::strcmp(phase, "Source import complete") == 0) progress->finish_discovery();
                         progress->report(phase, done, total, detail, detail_total);
                     };
                     observer.placement = [progress](double x, double z, unsigned event) {
@@ -233,6 +250,12 @@ namespace init
                     std::chrono::steady_clock::now() - begin).count();
                 PreparedRegion result{window, spawn, std::move(reader), std::move(scene),
                     cpu_ms, world_bounds, full_world};
+                if (full_world) {
+                    // The compiled Nanite scene owns its geometry. USD stage
+                    // payloads and index arrays can be released before GPU allocation.
+                    result.scene->release_import_reader();
+                    if (result.reader) result.reader->release_stage();
+                }
                 // The bootstrap renderer remains active on STREAM. The final
                 // world has its own initialization stream and is not published
                 // until all resource uploads have completed.
@@ -256,7 +279,6 @@ namespace init
                     result.gpu_milliseconds = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - gpu_begin).count();
                 }
-                if (full_world) result.scene->release_import_reader();
                 progress->report("Waiting to publish scene", 1u, 1u);
                 return result;
             });
@@ -708,7 +730,7 @@ namespace init
             renderer::CAMERA->pos = luisa::make_float3(spawn[0], spawn[1], spawn[2]);
         }
         REGION_STATUS = WORLD_LOADED ? "Complete model in memory" : "Ready";
-        if (LOAD_PROGRESS) LOAD_PROGRESS->publish();
+        publish_loading_progress();
         if (WORLD_LOADED) REGION_READER.reset();
         if (WORLD_LOADED)
             std::fprintf(stderr, "[world] full model ready: %zu placements\n", ACTIVE_SOURCE->retained() + ACTIVE_SOURCE->added());
@@ -893,7 +915,7 @@ static void service_world_region()
                 ACTIVE_SOURCE = std::move(prepared.scene);
                 WORLD_LOADED = prepared.full_world;
                 REGION_STATUS = WORLD_LOADED ? "Complete model in memory" : "Ready";
-                if (LOAD_PROGRESS) LOAD_PROGRESS->publish();
+                publish_loading_progress();
                 if (WORLD_LOADED) REGION_READER.reset();
             } else {
                 REGION_STATUS = "Superseded chunk request discarded";
@@ -1144,6 +1166,11 @@ int main(int, char **argv)
                "indexed_reference_triangles\n";
 #endif
 
+        // Do not wait for the first successful frame to start the full import.
+        if (init::CHUNK_MODE && init::FULL_WORLD_MODE && !init::WORLD_LOADED && !init::REGION_JOB.valid()) {
+            const auto p = renderer::CAMERA->pos;
+            init::request_region(init::ACTIVE_WINDOW, {p.x, p.y, p.z}, true);
+        }
         uint frame = 0;
 
         while (!init::WINDOW->should_close() &&
