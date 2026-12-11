@@ -14875,7 +14875,7 @@ public:
         std::lock_guard lock(mutex);
         auto it=grids.find(id);
         if(it!=grids.end()) return it->second.resolution ? &it->second : nullptr;
-        if(!scene.archive_cook && grids.size()>=4096u) return nullptr;
+        if(grids.size()>=4096u) return nullptr;
         VoxelGrid grid;
         const auto &a=scene.assets[id];
         if(a.root_indices.size()/3u<=65536u)
@@ -14894,9 +14894,8 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
     if(env_enabled("NANITE_DISABLE_VOXEL_LOD"))return false;
     const auto &chunk=scene.chunks[chunk_id];
     constexpr int n=16;
-    const size_t max_work = scene.archive_cook ? 64000000u : 2000000u;
-    if(!scene.archive_cook &&
-       chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
+    constexpr size_t max_work = 2000000u;
+    if(chunk.instances_view().size()+chunk.assemblies_view().size()>32768u)return false;
     const double extent=std::max({double(chunk.hi.x)-chunk.lo.x,
         double(chunk.hi.y)-chunk.lo.y,double(chunk.hi.z)-chunk.lo.z});
     const double cell=extent/(n-2);
@@ -15020,11 +15019,11 @@ static bool prepare_dense_voxel_proxy(const Scene &scene,uint chunk_id,
 static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBuild &result, VoxelPrototypeCache &cache) {
     const auto &chunk = scene.chunks[chunk_id];
     const size_t placement_count = chunk.instances_view().size() + chunk.assemblies_view().size();
-    const size_t minimum_placements = scene.archive_cook ? 2u : 64u;
+    const size_t minimum_placements = scene.archive_cook ? 32u : 64u;
     if (chunk.aggregate_assembly != INVALID || !chunk.has_bounds ||
         (placement_count < minimum_placements &&
          (!scene.archive_cook ||
-          (chunk.output_part_bound < 8u && chunk.group_state_bound < 128u)))) return;
+          (chunk.output_part_bound < 64u && chunk.group_state_bound < 4096u)))) return;
 
     // Dense foliage uses the occupancy union above rather than expanded
     // triangle soup. If bounded voxel work fails, keep source instancing.
@@ -15141,10 +15140,9 @@ static void publish_chunk_proxy(Scene &scene, uint chunk_id, ChunkProxyBuild &re
         for (const auto &v : a.group_levels) bytes += sizeof(v)+v.capacity()*sizeof(uint);
         for (const auto &v : a.root_group_levels) bytes += sizeof(v)+v.capacity()*sizeof(uint);
     }
-    // Offline archives can store every useful proxy on disk. A small
-    // interactive import still retains its original memory guard.
-    const size_t budget = scene.archive_cook ? std::numeric_limits<size_t>::max() :
-        32u*1024u*1024u;
+    // The cooker constructs proxies in RAM before serialization. Disk
+    // backing does not make an unlimited in-memory build safe.
+    const size_t budget = (scene.archive_cook ? 64u : 32u)*1024u*1024u;
     if (bytes > budget - std::min(budget, scene.spatial_proxy_bytes)) return;
     scene.spatial_proxy_bytes += bytes;
     chunk.aggregate_proxy_bytes = bytes;
@@ -15202,8 +15200,8 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         const auto &chunk = scene.chunks[id];
         const size_t placements = chunk.instances_view().size() + chunk.assemblies_view().size();
         if (chunk.aggregate_assembly == INVALID && chunk.has_bounds &&
-            (scene.archive_cook ? (placements >= 2u || chunk.output_part_bound >= 8u ||
-                chunk.group_state_bound >= 128u) : placements >= 64u))
+            (scene.archive_cook ? (placements >= 32u || chunk.output_part_bound >= 64u ||
+                chunk.group_state_bound >= 4096u) : placements >= 64u))
             candidates.push_back(id);
     }
     workers = std::min(workers, std::max(1u, narrow(candidates.size())));
@@ -15216,13 +15214,16 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     std::stable_sort(candidates.begin(),candidates.end(),[&](uint a,uint b) {
         return scene.chunks[a].output_part_bound > scene.chunks[b].output_part_bound;
     });
-    const size_t candidate_limit = scene.archive_cook ? candidates.size() :
-        std::min(candidates.size(), max_proxy_candidates);
+    const size_t candidate_limit = std::min(candidates.size(),
+        scene.archive_cook ? size_t(1024u) : max_proxy_candidates);
+    const auto proxy_begin = std::chrono::steady_clock::now();
+    const size_t proxy_budget = (scene.archive_cook ? 64u : 32u)*1024u*1024u;
     VoxelPrototypeCache cache(scene);
     if (scene.load_progress) scene.load_progress("Compiling bounded spatial proxies", 0u, candidate_limit);
     for (size_t first = 0; first < candidate_limit; first += batch_size) {
-        if (!scene.archive_cook &&
-            scene.spatial_proxy_bytes >= 32u*1024u*1024u - 64u*1024u) break;
+        if (scene.spatial_proxy_bytes >= proxy_budget - 64u*1024u ||
+            (scene.archive_cook && std::chrono::steady_clock::now() - proxy_begin >
+                std::chrono::seconds(8))) break;
         const size_t count = std::min(batch_size, candidate_limit - first);
         std::vector<ChunkProxyBuild> results(count);
         if (workers == 1u || count == 1u) {
@@ -15259,8 +15260,8 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         size_t published = 0u;
         for (const auto &chunk : scene.chunks)
             published += chunk.aggregate_assembly != INVALID;
-        std::fprintf(stderr, "[nanite] spatial proxies: %zu/%zu candidates processed, %zu/%zu chunks covered, %.2f MiB accounted, %u workers\n",
-            processed, candidates.size(), published, scene.chunks.size(),
+        std::fprintf(stderr, "[nanite] spatial proxies: %zu/%zu selected (%zu eligible), %zu/%zu chunks covered, %.2f MiB accounted, %u workers\n",
+            processed, candidate_limit, candidates.size(), published, scene.chunks.size(),
             double(scene.spatial_proxy_bytes)/1048576.0, workers);
     }
 }
