@@ -39,8 +39,8 @@ struct Backing {
 };
 
 template<class T> class PlacementRuns {
-    struct Record { uint chunk; T value; };
-    struct Run { uint64_t offset; uint count; };
+    struct Record { uint chunk; uint morton_bin; T value; };
+    struct Run { uint64_t offset; uint count; uint morton_bin; };
     static constexpr size_t batch_records = 16384u;
     std::fstream file;
     std::vector<Record> pending;
@@ -54,26 +54,28 @@ public:
         pending.reserve(batch_records);
         transfer.reserve(batch_records);
     }
-    void append(uint chunk, const T &value) {
-        pending.push_back({chunk, value});
+    void append(uint chunk, const T &value, uint morton_bin = 0u) {
+        pending.push_back({chunk, morton_bin, value});
         if (pending.size() == batch_records) flush();
     }
     void flush() {
         if (pending.empty()) return;
         std::sort(pending.begin(), pending.end(), [](const Record &a, const Record &b) {
-            return a.chunk < b.chunk;
+            return a.chunk == b.chunk ? a.morton_bin < b.morton_bin : a.chunk < b.chunk;
         });
         for (size_t first = 0; first < pending.size();) {
             size_t end = first + 1;
             const uint chunk = pending[first].chunk;
-            while (end < pending.size() && pending[end].chunk == chunk) ++end;
+            const uint bin = pending[first].morton_bin;
+            while (end < pending.size() && pending[end].chunk == chunk &&
+                   pending[end].morton_bin == bin) ++end;
             if (runs.size() <= chunk) runs.resize(size_t(chunk) + 1u);
             transfer.clear();
             for (size_t i = first; i < end; ++i) transfer.push_back(pending[i].value);
             const auto bytes = transfer.size() * sizeof(T);
             file.write(reinterpret_cast<const char *>(transfer.data()), std::streamsize(bytes));
             world_archive::check(bool(file), "Placement spool write failed");
-            runs[chunk].push_back({written, narrow(transfer.size())});
+            runs[chunk].push_back({written, narrow(transfer.size()), bin});
             written += bytes;
             first = end;
         }
@@ -83,6 +85,10 @@ public:
         flush();
         file.flush();
         world_archive::check(bool(file), "Placement spool flush failed");
+        for (auto &cell : runs)
+            std::stable_sort(cell.begin(), cell.end(), [](const Run &a, const Run &b) {
+                return a.morton_bin < b.morton_bin;
+            });
     }
     size_t count(uint chunk) const {
         size_t n = 0;
@@ -137,7 +143,12 @@ public:
     }
     void bind(Scene &scene) {
         scene.spool_instance = [this](uint id, const ChunkInstance &v) { meshes.append(id, v); };
-        scene.spool_assembly = [this](uint id, const AssemblyInstance &v) { assemblies.append(id, v); };
+        scene.spool_assembly = [this, &scene](uint id, const AssemblyInstance &v) {
+            // 6 high Morton bits group spatial neighbors across import
+            // batches without sorting a multi-million-instance cell in RAM.
+            const uint bin = assembly_instance_morton_key(v, scene.spatial_chunk_size) >> 24u;
+            assemblies.append(id, v, bin);
+        };
     }
     void drain_pages(Scene &scene) {
         while (page_offsets.size() < scene.pages.size()) {
