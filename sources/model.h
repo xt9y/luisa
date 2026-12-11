@@ -375,7 +375,7 @@ namespace model
             if (!_nanite || !_nanite->prepared || !_nanite->data->archive_backing)
                 throw std::runtime_error("Invalid prepared archive scene");
             for (const auto &chunk : _nanite->data->chunks)
-                _added += chunk.instances.size() + chunk.assemblies.size();
+                _added += chunk.instances_view().size() + chunk.assemblies_view().size();
         }
         Scene(std::shared_ptr<openusd::RegionalReader> reader, openusd::Region region,
               std::shared_ptr<const Scene> previous = {},
