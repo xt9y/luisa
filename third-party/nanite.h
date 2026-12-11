@@ -12102,6 +12102,8 @@ struct DebugMeshInstance {
 
 struct Scene {
     std::function<void(const char *, uint64_t, uint64_t)> load_progress;
+    // Runtime aggregates are optional; source instancing remains authoritative.
+    size_t spatial_proxy_bytes = 0u;
     std::vector<Asset> assets;
     std::vector<Assembly> assemblies;
     size_t shared_assembly_part_count{};
@@ -14299,6 +14301,13 @@ static void build_assembly_proxy(Scene &scene, Assembly &assembly, const Scene *
     // A one-part assembly already has its own virtualized mesh LOD.
     // Rebuilding a second triangle hierarchy cannot reduce placement work.
     if (assembly.parts.size() == 1u) return;
+    size_t input_triangles = 0u;
+    constexpr size_t max_prototype_triangles = 65536u;
+    for (const auto &part : assembly.parts) {
+        const size_t count = source_scene.assets[part.mesh].root_indices.size()/3u;
+        if (count > max_prototype_triangles - input_triangles) return;
+        input_triangles += count;
+    }
 
     struct ProxyMeshInput {
         uint material{};
@@ -14575,7 +14584,21 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
     if (chunk.aggregate_assembly != INVALID ||
         placement_count < minimum_placements || !chunk.has_bounds) return;
 
+    // Never expand a dense forest into unbounded world-space triangle soup.
+    // Expensive chunks retain the shared prototype LOD path instead.
+    constexpr size_t max_input_triangles = 8192u;
+    constexpr size_t max_input_parts = 2048u;
+    size_t input_triangles = 0u;
+    auto account = [&](uint mesh) {
+        const size_t triangles = scene.assets[mesh].root_indices.size() / 3u;
+        if (triangles > max_input_triangles - input_triangles) return false;
+        input_triangles += triangles;
+        return true;
+    };
     size_t part_count = chunk.instances.size();
+    if (part_count > max_input_parts) return;
+    for (const auto &instance : chunk.instances)
+        if (!account(instance.mesh)) return;
     float represented_assembly_error = 0.f;
     for (const auto &instance : chunk.assemblies) {
         const auto &assembly = scene.assemblies[instance.assembly];
@@ -14584,6 +14607,8 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
         require(parts.size() <= std::numeric_limits<size_t>::max() - part_count,
                 "Spatial aggregate source part count overflow");
         part_count += parts.size();
+        if (part_count > max_input_parts) return;
+        for (const auto &part : parts) if (!account(part.mesh)) return;
         if (!assembly.proxy_parts.empty()) {
             float matrix[16];
             row_transform_to_column_major(instance.transform, matrix);
@@ -14618,6 +14643,14 @@ static void prepare_chunk_proxy(const Scene &scene, uint chunk_id, ChunkProxyBui
 
     build_assembly_proxy(result.output, aggregate, &scene);
     aggregate.proxy_source_error += represented_assembly_error;
+    // Reject aggregates that do not materially reduce geometry. The original
+    // placements remain intact and use their ordinary shared mesh hierarchy.
+    if (aggregate.proxy_root_work_count >= aggregate.root_work_count ||
+        result.output.stored_triangles > input_triangles ||
+        aggregate.proxy_parts.size() >= aggregate.parts.size()) {
+        aggregate.proxy_parts.clear();
+        result.output = Scene{};
+    }
 #if NANITE_DEBUG_TIMING
     for (const auto &part : aggregate.parts)
         result.source_root_triangles += scene.assets[part.mesh].root_indices.size() / 3u;
@@ -14647,6 +14680,23 @@ static void publish_chunk_proxy(Scene &scene, uint chunk_id, ChunkProxyBuild &re
 #endif
     if (aggregate.proxy_parts.empty()) return;
     auto &output = result.output;
+    // Charge compressed pages, metadata, and retained construction arrays.
+    // This is a conservative accounting estimate, not the process RSS.
+    size_t bytes = 0u;
+    for (const auto &p : output.pages) bytes += sizeof(p) + p.compressed.capacity();
+    for (const auto &a : output.assets) {
+        bytes += sizeof(a) + a.clusters.capacity()*sizeof(Cluster)
+            + a.groups.capacity()*sizeof(nanite_clodGroup)
+            + a.nodes.capacity()*sizeof(nanite_clodNode)
+            + (a.root_positions.capacity()+a.root_normals.capacity()+a.root_uvs.capacity())*sizeof(float)
+            + a.root_indices.capacity()*sizeof(uint);
+        for (const auto &v : a.parents) bytes += sizeof(v)+v.capacity()*sizeof(uint);
+        for (const auto &v : a.group_levels) bytes += sizeof(v)+v.capacity()*sizeof(uint);
+        for (const auto &v : a.root_group_levels) bytes += sizeof(v)+v.capacity()*sizeof(uint);
+    }
+    constexpr size_t budget = 32u*1024u*1024u;
+    if (bytes > budget - std::min(budget, scene.spatial_proxy_bytes)) return;
+    scene.spatial_proxy_bytes += bytes;
     const uint mesh_base = narrow(scene.assets.size());
     const uint page_base = narrow(scene.pages.size());
     narrow(scene.assets.size() + output.assets.size());
@@ -14706,7 +14756,9 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     workers = std::min(workers, std::max(1u, narrow(candidates.size())));
     const size_t batch_size = size_t(workers);
     if (scene.load_progress) scene.load_progress("Compiling spatial proxies", 0u, candidates.size());
+    size_t processed = 0u;
     for (size_t first = 0; first < candidates.size(); first += batch_size) {
+        if (scene.spatial_proxy_bytes >= 32u*1024u*1024u) break;
         const size_t count = std::min(batch_size, candidates.size() - first);
         std::vector<ChunkProxyBuild> results(count);
         if (workers == 1u || count == 1u) {
@@ -14736,11 +14788,12 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         }
         for (size_t i = 0; i < count; ++i)
             publish_chunk_proxy(scene, candidates[first + i], results[i]);
-        if (scene.load_progress) scene.load_progress("Compiling spatial proxies", first + count, candidates.size());
+        processed = first + count;
+        if (scene.load_progress) scene.load_progress("Compiling spatial proxies", processed, candidates.size());
     }
     if (!candidates.empty())
-        std::fprintf(stderr, "[nanite] prepared %zu spatial proxy candidates with %u CPU workers\n",
-            candidates.size(), workers);
+        std::fprintf(stderr, "[nanite] bounded spatial proxies: %zu/%zu candidates, %.2f MiB accounted, %u workers\n",
+            processed, candidates.size(), double(scene.spatial_proxy_bytes)/1048576.0, workers);
 }
 
 #if NANITE_DEBUG_TIMING
