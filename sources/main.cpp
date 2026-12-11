@@ -665,12 +665,16 @@ namespace renderer
         using GeometryShader=lcompute::Shader2D<lcompute::Image<float>,luisa::float4,luisa::float4,luisa::float4,luisa::float4,luisa::uint2>;
         GeometryShader geometry_shader;
         uint32_t spp=0,diff_spp=0,source_width=0,source_height=0;
-        int max_bounces=16,spp_step=1,display_mode=0,error_component=0,error_kind=0;
-        float gain=4.f,cached_lod=-1.f,cached_gain=-1.f;
+        int max_bounces=16,spp_step=1,display_mode=2,error_component=2,error_kind=9;
+        float gain=1.f,cached_lod=-1.f,cached_gain=-1.f;
+        bool inspect_pixels=false;
+        std::vector<luisa::float4> pixel_snapshot;
+        uint32_t snapshot_spp=0;
+        double max_error=0.,relative_mean=0.,relative_p95=0.,changed_percent=0.;
         nanite_camera captured_view{};
         luisa::uint2 extent{};
         std::array<float,20> key{};
-        lcompute::Buffer<luisa::float4> mean_direct,mean_indirect,m2,metrics;
+        lcompute::Buffer<luisa::float4> mean_direct,mean_indirect,m2,metrics,raw_comparison;
         lcompute::Image<float> preview,gst_direct,gst_indirect,error;
         ReferenceShader trace;
         lcompute::Shader2D<lcompute::Image<float>,luisa::uint2,uint32_t,uint32_t> show_reference;
@@ -695,7 +699,8 @@ namespace renderer
             preview=lcompute::Image<float>{};gst_direct=lcompute::Image<float>{};
             gst_indirect=lcompute::Image<float>{};error=lcompute::Image<float>{};
             mean_direct=lcompute::Buffer<luisa::float4>{};mean_indirect=lcompute::Buffer<luisa::float4>{};
-            m2=lcompute::Buffer<luisa::float4>{};metrics=lcompute::Buffer<luisa::float4>{};
+            m2=lcompute::Buffer<luisa::float4>{};metrics=lcompute::Buffer<luisa::float4>{};raw_comparison=lcompute::Buffer<luisa::float4>{};
+            pixel_snapshot.clear();snapshot_spp=0;
             ready=diff_ready=valid=gst_valid=report_valid=matched_ready=nanite_ready=geometry_ready=false;spp=diff_spp=0;
         }
 
@@ -807,13 +812,21 @@ namespace renderer
                 gst_indirect=init::GPU.create_image<float>(lcompute::PixelStorage::FLOAT4,extent.x,extent.y);
                 error=init::GPU.create_image<float>(lcompute::PixelStorage::BYTE4,extent.x,extent.y);
                 metrics=init::GPU.create_buffer<luisa::float4>(size_t(extent.x)*extent.y);
+                raw_comparison=init::GPU.create_buffer<luisa::float4>(size_t(extent.x)*extent.y*4u);
                 error_texture=init::WINDOW->register_texture(error,lcompute::Sampler::linear_point_edge());
                 compare=init::GPU.compile<2>([&](lcompute::ImageFloat out,lcompute::ImageFloat gd,lcompute::ImageFloat gi,
                     lcompute::UInt2 size,lcompute::Float gain,lcompute::UInt component,lcompute::UInt kind,lcompute::UInt samples){
                     using namespace lcompute;
                     UInt2 xy=dispatch_id().xy();UInt index=xy.y*size.x+xy.x;
-                    Float3 a=gd.read(xy).xyz()+gi.read(xy).xyz();
-                    Float3 b=mean_direct->read(index).xyz()+mean_indirect->read(index).xyz();
+                    Float3 ad=gd.read(xy).xyz(),ai=gi.read(xy).xyz();
+                    Float3 bd=mean_direct->read(index).xyz(),bi=mean_indirect->read(index).xyz();
+                    Float3 a=ad+ai,b=bd+bi;
+                    // Store every component in linear HDR, independently of
+                    // the selected display metric or tone mapping.
+                    raw_comparison->write(index*4u,lcompute::make_float4(ad,1.f));
+                    raw_comparison->write(index*4u+1u,lcompute::make_float4(ai,1.f));
+                    raw_comparison->write(index*4u+2u,lcompute::make_float4(bd,1.f));
+                    raw_comparison->write(index*4u+3u,lcompute::make_float4(bi,1.f));
                     Float variance=m2->read(index).x;
                     if_(component==1u,[&]{a=gd.read(xy).xyz();b=mean_direct->read(index).xyz();variance=m2->read(index).y;});
                     if_(component==2u,[&]{a=gi.read(xy).xyz();b=mean_indirect->read(index).xyz();variance=m2->read(index).z;});
@@ -822,11 +835,29 @@ namespace renderer
                     Float bias=dot(delta,lcompute::make_float3(.2126f,.7152f,.0722f));
                     Float se2=max(0.f,variance)/max(1.f,cast<float>(samples)*cast<float>(samples-1u));
                     metrics->write(index,lcompute::make_float4(mse,ref2,bias,se2));
-                    Float e=sqrt(mse)*gain;
-                    if_(kind==1u,[&]{e=sqrt(mse)/max(.005f,sqrt(ref2))*gain;});
-                    e=clamp(e,0.f,1.f);
-                    Float3 heat=lcompute::make_float3(clamp(e*3.f-1.f,0.f,1.f),
-                        clamp(e*3.f-2.f,0.f,1.f),clamp(e*3.f,0.f,1.f));
+                    // Relative max-channel error is symmetric, with no
+                    // arbitrary .005 radiance floor hiding dark surfaces.
+                    // Identical black channels are exactly zero.
+                    auto relative=[&](Float3 x,Float3 y){
+                        Float3 r=abs(x-y)/max(max(abs(x),abs(y)),lcompute::make_float3(1.e-12f));
+                        return max(r.x,max(r.y,r.z));
+                    };
+                    auto tonemap=[](Float3 c){
+                        c=max(c,lcompute::make_float3(0.f));
+                        return pow(c/(1.f+c),lcompute::make_float3(1.f/2.2f));
+                    };
+                    // Logarithmic display: at gain 1, 0.1%, 1%, 10% and
+                    // 100% relative errors occupy distinct visible levels.
+                    auto contrast=[&](Float x){return clamp(log(1.f+1000.f*max(0.f,x)*gain)/log(1001.f),0.f,1.f);};
+                    auto palette=[](Float t){
+                        // Black -> blue -> cyan -> yellow -> white.
+                        return lcompute::make_float3(clamp(t*4.f-2.f,0.f,1.f),
+                            clamp(t*4.f-1.f,0.f,1.f),
+                            clamp(t*4.f,0.f,1.f)-clamp(t*4.f-2.f,0.f,1.f)+clamp(t*4.f-3.f,0.f,1.f));
+                    };
+                    Float e=clamp(sqrt(mse)*gain,0.f,1.f);
+                    Float3 heat=palette(e);
+                    if_(kind==1u,[&]{heat=palette(contrast(relative(a,b)));});
                     if_(kind==2u,[&]{
                         Float s=clamp(abs(bias)*gain,0.f,1.f);
                         heat=lcompute::make_float3(0.f,0.f,s);
@@ -834,7 +865,27 @@ namespace renderer
                     });
                     if_(kind==3u,[&]{heat=lcompute::make_float3(clamp(sqrt(se2)*gain,0.f,1.f));});
                     if_(kind==5u,[&]{Float3 c=max(a,lcompute::make_float3(0.f));heat=pow(c/(1.f+c),lcompute::make_float3(1.f/2.2f));});
-                    if_(kind==6u,[&]{Float3 c=max(b,lcompute::make_float3(0.f));heat=pow(c/(1.f+c),lcompute::make_float3(1.f/2.2f));});
+                    if_(kind==6u,[&]{heat=tonemap(b);});
+                    // Display-domain differences expose precisely the
+                    // brightness/colour differences visible in the previews.
+                    if_(kind==7u,[&]{heat=palette(contrast(max(abs(tonemap(a)-tonemap(b)).x,max(abs(tonemap(a)-tonemap(b)).y,abs(tonemap(a)-tonemap(b)).z))));});
+                    if_(kind==8u,[&]{
+                        Float magnitude=contrast(relative(a,b));
+                        heat=lcompute::make_float3(magnitude,0.f,magnitude);
+                        if_(bias>0.f,[&]{heat=lcompute::make_float3(magnitude,0.f,0.f);});
+                        if_(bias<0.f,[&]{heat=lcompute::make_float3(0.f,0.f,magnitude);});
+                    });
+                    // Never let direct and indirect errors cancel each
+                    // other in the combined image.
+                    if_(kind==9u,[&]{heat=palette(contrast(max(relative(ad,bd),max(relative(ai,bi),relative(ad+ai,bd+bi)))));});
+                    if_(kind==10u,[&]{
+                        heat=lcompute::make_float3(0.f);
+                        if_(any(ad!=bd)|any(ai!=bi),[&]{heat=lcompute::make_float3(1.f);});
+                    });
+                    if_(kind==11u,[&]{
+                        heat=palette(contrast(sqrt(mse)/max(1.e-12f,sqrt(se2))*.01f));
+                        if_(samples<2u,[&]{heat=lcompute::make_float3(.5f);});
+                    });
                     out.write(xy,lcompute::make_float4(heat,1.f));
                 });
                 diff_ready=true;
@@ -921,26 +972,64 @@ namespace renderer
                 init::STREAM<<geometry_shader(error,eye,fwd,right,up,extent).dispatch(extent);
             }else init::STREAM<<compare(error,gst_direct,gst_indirect,extent,gain,uint32_t(error_component),uint32_t(error_kind),spp).dispatch(extent);
             diff_spp=spp;cached_error_kind=error_kind;cached_component=error_component;cached_gain=gain;
+            snapshot_spp=0;report_valid=false;
         }
 
         void measure(){
             if(!diff_ready||!diff_spp||cached_error_kind==4)return;
             std::vector<luisa::float4> values(size_t(extent.x)*extent.y);
             init::STREAM<<metrics.copy_to(values.data())<<lcompute::synchronize();
-            double e=0.,r=0.,b=0.,v=0.;std::vector<float> errors;errors.reserve(values.size());
-            for(auto x:values){
+            pixel_snapshot.resize(values.size()*4u);
+            init::STREAM<<raw_comparison.copy_to(pixel_snapshot.data())<<lcompute::synchronize();
+            snapshot_spp=diff_spp;
+            double e=0.,r=0.,b=0.,v=0.,relative_sum=0.;
+            size_t changed=0;
+            std::vector<float> errors,relatives;errors.reserve(values.size());relatives.reserve(values.size());
+            for(size_t i=0;i<values.size();++i){
+                auto x=values[i];
                 if(!std::isfinite(x.x)||!std::isfinite(x.y)||!std::isfinite(x.z)||!std::isfinite(x.w))continue;
                 e+=x.x;r+=x.y;b+=x.z;v+=x.w;errors.push_back(std::sqrt(std::max(0.f,x.x)));
+                auto ad=pixel_snapshot[i*4u],ai=pixel_snapshot[i*4u+1u];
+                auto bd=pixel_snapshot[i*4u+2u],bi=pixel_snapshot[i*4u+3u];
+                double rel=0.;bool diff=false;
+                for(uint32_t c=0;c<3u;++c){
+                    double a=cached_component==1?ad[c]:cached_component==2?ai[c]:double(ad[c])+ai[c];
+                    double z=cached_component==1?bd[c]:cached_component==2?bi[c]:double(bd[c])+bi[c];
+                    rel=std::max(rel,std::abs(a-z)/std::max({std::abs(a),std::abs(z),1.e-12}));
+                    diff|=ad[c]!=bd[c]||ai[c]!=bi[c];
+                }
+                relative_sum+=rel;relatives.push_back(float(rel));changed+=diff;
             }
             if(errors.empty())return;
             double n=double(errors.size());
             rmse=std::sqrt(e/n);nrmse=std::sqrt(e/std::max(r,1.e-20));
             signed_bias=b/n;noise=std::sqrt(v/n);
             std::sort(errors.begin(),errors.end());
-            p95=errors[size_t(.95*(errors.size()-1u))];p99=errors[size_t(.99*(errors.size()-1u))];
+            p95=errors[size_t(.95*(errors.size()-1u))];p99=errors[size_t(.99*(errors.size()-1u))];max_error=errors.back();
+            std::sort(relatives.begin(),relatives.end());relative_mean=relative_sum/n;
+            relative_p95=relatives[size_t(.95*(relatives.size()-1u))];changed_percent=100.*double(changed)/n;
             report_valid=true;report_spp=diff_spp;report_component=cached_component;report_matched=cached_matched;
             std::fprintf(stderr,"GST comparison: %u SPP, RMSE %.8g, NRMSE %.5f%%, signed luminance %.8g, PT standard error %.8g, p95 %.8g, p99 %.8g\n",
                 report_spp,rmse,nrmse*100.,signed_bias,noise,p95,p99);
+        }
+
+        void export_comparison(){
+            if(!diff_ready||!diff_spp||cached_error_kind==4)return;
+            if(snapshot_spp!=diff_spp)measure();
+            if(pixel_snapshot.size()!=size_t(extent.x)*extent.y*4u)return;
+            std::ofstream out("gst-comparison.csv");
+            if(!out){std::fprintf(stderr,"GST: could not open gst-comparison.csv\n");return;}
+            out<<"x,y,spp,bounces,matched,final_gather,channel,gst_direct,gst_indirect,pt_direct,pt_indirect,delta_direct,delta_indirect,delta_combined\n";
+            out<<std::setprecision(std::numeric_limits<double>::max_digits10);
+            for(uint32_t y=0;y<extent.y;++y)for(uint32_t x=0;x<extent.x;++x){
+                size_t i=(size_t(y)*extent.x+x)*4u;
+                for(uint32_t c=0;c<3u;++c){
+                    double a=pixel_snapshot[i][c],b=pixel_snapshot[i+1u][c],d=pixel_snapshot[i+2u][c],e=pixel_snapshot[i+3u][c];
+                    out<<x<<','<<y<<','<<diff_spp<<','<<max_bounces<<','<<cached_matched<<','<<cached_final_gather<<','<<c<<','
+                       <<a<<','<<b<<','<<d<<','<<e<<','<<a-d<<','<<b-e<<','<<(a+b)-(d+e)<<'\n';
+                }
+            }
+            if(out)std::fprintf(stderr,"GST: exported linear HDR comparison to gst-comparison.csv\n");
         }
 
         void show(uint64_t texture){
@@ -948,7 +1037,25 @@ namespace renderer
             if(available.x<=1.f||available.y<=1.f)return;
             float ratio=float(extent.x)/float(extent.y);
             float width=std::min(available.x,available.y*ratio);
-            if(width>1.f)ImGui::Image(static_cast<ImTextureID>(texture),ImVec2(width,width/ratio));
+            if(width>1.f){
+                ImGui::Image(static_cast<ImTextureID>(texture),ImVec2(width,width/ratio));
+                if(texture==error_texture&&inspect_pixels&&snapshot_spp==diff_spp&&cached_error_kind!=4&&
+                   pixel_snapshot.size()==size_t(extent.x)*extent.y*4u&&ImGui::IsItemHovered()){
+                    auto p=ImGui::GetMousePos(),lo=ImGui::GetItemRectMin();
+                    uint32_t x=std::min(extent.x-1u,uint32_t(std::max(0.f,(p.x-lo.x)/width)*extent.x));
+                    uint32_t y=std::min(extent.y-1u,uint32_t(std::max(0.f,(p.y-lo.y)/(width/ratio))*extent.y));
+                    size_t i=(size_t(y)*extent.x+x)*4u;
+                    ImGui::BeginTooltip();
+                    ImGui::Text("Pixel %u,%u | %u SPP | linear HDR",x,y,snapshot_spp);
+                    for(uint32_t c=0;c<3u;++c){
+                        double a=pixel_snapshot[i][c],b=pixel_snapshot[i+1u][c],d=pixel_snapshot[i+2u][c],e=pixel_snapshot[i+3u][c];
+                        ImGui::Text("%c direct GST %.9g PT %.9g delta %+.9g","RGB"[c],a,d,a-d);
+                        ImGui::Text("  indirect GST %.9g PT %.9g delta %+.9g",b,e,b-e);
+                        ImGui::Text("  combined delta %+.9g",(a+b)-(d+e));
+                    }
+                    ImGui::EndTooltip();
+                }
+            }
         }
 
         void windows(const nanite_camera &view){
@@ -992,8 +1099,15 @@ namespace renderer
                         if(ImGui::Checkbox("128-ray final gather (validation)",&final_gather)){matched_ready=false;gst_valid=false;}
                     }
                     ImGui::Combo("Component",&error_component,"Combined\0Direct + emission\0Indirect\0");
-                    ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RMS (floor .005)\0Signed luminance (red over / blue under)\0PT standard error\0Geometry depth mismatch\0GST component (HDR preview)\0Reference component (HDR preview)\0");
-                    ImGui::SliderFloat("Error gain",&gain,.25f,16.f);
+                    ImGui::Combo("Error metric",&error_kind,"Absolute HDR RMS\0Relative RGB (log)\0Signed absolute luminance\0PT standard error\0Geometry depth mismatch\0GST component (HDR preview)\0Reference component (HDR preview)\0Display-space difference (log)\0Signed relative RGB (log)\0All components relative (log)\0Any unequal RGB (binary)\0Error / PT standard error\0");
+                    ImGui::SliderFloat("Error gain",&gain,.01f,100.f,"%.3f",ImGuiSliderFlags_Logarithmic);
+                    if(error_kind==1||error_kind==7||error_kind==9)
+                        ImGui::TextWrapped("Log scale at gain 1: black 0; blue ~0.1%%; cyan/green ~1%%; yellow ~10%%; white 100%%.");
+                    if(error_kind==8)ImGui::TextWrapped("Red: GST brighter; blue: darker; magenta: equal luminance but different RGB.");
+                    if(error_kind==9)ImGui::TextWrapped("Maximum error across direct, indirect and combined; independent of Component.");
+                    if(error_kind==10)ImGui::TextWrapped("White = any unequal direct/indirect RGB, including reference sampling noise.");
+                    if(error_kind==11)ImGui::TextWrapped("Relative to estimated PT standard error; grey when fewer than two samples.");
+                    ImGui::Checkbox("Inspect exact pixel values (paused)",&inspect_pixels);
                     const bool settings_changed=!gst_valid||cached_matched!=matched||
                         cached_exact_direct!=exact_direct||cached_final_gather!=final_gather||cached_error_kind!=error_kind||
                         cached_component!=error_component||cached_gain!=gain||diff_spp!=spp;
@@ -1006,17 +1120,22 @@ namespace renderer
                     }
                     if(!running&&settings_changed&&!can_refresh)
                         ImGui::TextWrapped("Resume tracing to refresh the live Nanite comparison.");
+                    if(running){advance_once();if(ready&&spp>0u)difference(view);}
                     if(ImGui::Button("Measure cached comparison"))measure();
+                    ImGui::SameLine();
+                    if(ImGui::Button("Export HDR CSV"))export_comparison();
+                    if(!running&&inspect_pixels&&diff_spp&&snapshot_spp!=diff_spp&&cached_error_kind!=4)measure();
                     if(report_valid){
                         ImGui::Text("%s / %s at %u SPP: RMSE %.5g | NRMSE %.3f%%",
                             report_matched?"matched":"Nanite",report_component==1?"direct":report_component==2?"indirect":"combined",
                             report_spp,rmse,nrmse*100.);
                         ImGui::Text("Signed %.5g | PT SE %.5g | p95 %.5g | p99 %.5g",signed_bias,noise,p95,p99);
                         ImGui::Text("Noise-adjusted RMSE estimate %.5g",std::sqrt(std::max(0.,rmse*rmse-noise*noise)));
+                        ImGui::Text("Max HDR RMS %.6g | mean relative %.3f%% | p95 relative %.3f%%",max_error,relative_mean*100.,relative_p95*100.);
+                        ImGui::Text("Unequal direct/indirect pixels %.3f%%",changed_percent);
                     }
                     auto available=ImGui::GetContentRegionAvail();
                     if(available.x>1.f&&available.y>24.f){
-                        if(running){advance_once();if(ready&&spp>0u)difference(view);}
                         if(diff_ready&&diff_spp>0u){
                             ImGui::Text("%u reference SPP | cached %s",diff_spp,
                                 cached_error_kind==4?"geometry mismatch":cached_component==1?"direct":cached_component==2?"indirect":"combined");
