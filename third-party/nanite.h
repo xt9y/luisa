@@ -13200,18 +13200,40 @@ struct Residency {
         auto request_mesh = [&](uint mesh, uint rank) {
             mesh_priority[mesh] = std::max(mesh_priority[mesh], rank);
         };
+        auto box_rank = [&](float3 center,float3 extent) -> uint {
+            const double dx=std::max(0.,std::abs(double(center.x)-x)-extent.x);
+            const double dy=std::max(0.,std::abs(double(center.y)-y)-extent.y);
+            const double dz=std::max(0.,std::abs(double(center.z)-z)-extent.z);
+            const double d2=dx*dx+dy*dy+dz*dz;
+            if (d2>4.*size*size) return 0u;
+            return d2<.25*size*size ? 3u : d2<size*size ? 2u : 1u;
+        };
+        auto prefetch_part = [&](uint mesh,const std::array<float,12> &transform) {
+            const auto &asset=scene.assets[mesh];
+            float3 center,extent;
+            transform_box(asset.bounds_center,asset.bounds_extent,transform,center,extent);
+            const uint rank=box_rank(center,extent);
+            if(rank)request_mesh(mesh,rank);
+        };
         for (const auto &chunk : scene.chunks) {
             if (!chunk.has_bounds) continue;
             const double dx = std::max({double(chunk.lo.x)-x, x-double(chunk.hi.x), 0.0});
             const double dy = std::max({double(chunk.lo.y)-y, y-double(chunk.hi.y), 0.0});
             const double dz = std::max({double(chunk.lo.z)-z, z-double(chunk.hi.z), 0.0});
-            const double band = std::sqrt(dx*dx+dy*dy+dz*dz)/size;
-            if (band > 2.0) continue;
-            const uint rank = band < .5 ? 3u : band < 1.0 ? 2u : 1u;
-            for (const auto &instance : chunk.instances) request_mesh(instance.mesh, rank);
-            for (const auto &instance : chunk.assemblies)
-                for (const auto &part : scene.assemblies[instance.assembly].parts)
-                    request_mesh(part.mesh, rank);
+            if (dx*dx+dy*dy+dz*dz > 4.*size*size) continue;
+            for (const auto &instance : chunk.instances)
+                prefetch_part(instance.mesh,instance.transform);
+            for (const auto &instance : chunk.assemblies) {
+                const auto &assembly=scene.assemblies[instance.assembly];
+                float3 center,extent;
+                transform_box(assembly.bounds_center,assembly.bounds_extent,instance.transform,center,extent);
+                if (!box_rank(center,extent)) continue;
+                for (const auto &part : assembly.parts) {
+                    std::array<float,12> transform;
+                    compose_transform(instance.transform,part.transform,transform);
+                    prefetch_part(part.mesh,transform);
+                }
+            }
         }
         auto old = std::move(last_near_requests);
         last_near_requests.clear();
