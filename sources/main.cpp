@@ -693,6 +693,12 @@ namespace renderer
             if(init::NANITE->renderer) {
                 const auto &pages=init::NANITE->renderer->pages;
                 ImGui::Text("Resident pages: %zu / %zu",pages.resident_pages.size(),pages.scene.pages.size());
+                const auto &vis=init::NANITE->renderer->vis;
+                if(vis.basic_stats_valid) {
+                    ImGui::Text("Submitted triangles: %llu",(unsigned long long)vis.basic_submitted_triangles);
+                    ImGui::Text("Selected instance cuts: %llu",(unsigned long long)vis.basic_visible_instances);
+                }
+                ImGui::Text("Frame time: %.2f ms",1000.f/std::max(ImGui::GetIO().Framerate,1.f));
             }
             if(init::FAILED_WINDOW&&ImGui::Button("Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
@@ -1762,6 +1768,7 @@ int main(int argc, char **argv)
                     view.render_center[k]=init::RENDER_CENTER[k];
                     view.render_axes[k]=float(init::RENDER_AXES[k])*init::CHUNK_SIZE;
                 }
+                view.debug_render_cells=init::SHOW_RENDER_CHUNKS?1u:0u;
             }
             init::FRAME_RENDERED = !init::ARCHIVE_MODE || init::BASIC_REGION_READY;
             if(!init::FRAME_RENDERED)init::PREVIEW_READY=false;
