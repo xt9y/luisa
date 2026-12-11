@@ -17665,6 +17665,16 @@ static auto setup(
     std::vector<float> frame_shared_scales;
     std::vector<float4> frame_shared_colors;
     std::vector<uint8_t> chunk_proxy_state(scene.chunks.size(), 0u);
+    struct CandidateCost {
+        uint64_t parts{}, states{}, candidates{}, roots{};
+        void add(const CandidateCost &other) {
+            parts += other.parts; states += other.states;
+            candidates += other.candidates; roots += other.roots;
+        }
+    };
+    // Lazily calculate block costs: archived placement pages are touched
+    // only when a block intersects the camera, not at renderer construction.
+    std::vector<std::vector<CandidateCost>> block_costs(scene.chunks.size());
 
     return [=, &stream = runtime_stream, &scene, &pages, &vis,
             frame_shared_instances = std::move(frame_shared_instances),
@@ -17683,6 +17693,7 @@ static auto setup(
             spatial_large_chunks = std::move(spatial_large_chunks),
             unindexed_chunks = std::move(unindexed_chunks),
             chunk_proxy_state = std::move(chunk_proxy_state),
+            block_costs = std::move(block_costs),
             chunk_cull_ids = std::move(chunk_cull_ids),
             chunk_cull_nodes = std::move(chunk_cull_nodes),
             shared_spatial_chunk_size = shared_spatial_chunk_size,
@@ -17766,7 +17777,10 @@ static auto setup(
                 bool aggregate;
                 float aggregate_error_pixels;
                 float ring;
+                CandidateCost source_cost{};
+                uint block_begin{}, block_end{};
             };
+            std::vector<uint> visible_blocks;
             std::vector<VisibleChunk> visible_chunks;
             visible_chunks.reserve(4096u);
             // Render coverage is centered on the current cell every frame,
@@ -17904,6 +17918,54 @@ static auto setup(
             // aggregate representation. This preserves a coarse representation
             // instead of allowing the GPU expansion queue to drop whole
             // assemblies when the configured capacity is reached.
+            // A chunk AABB is only a broad phase. Count each intersecting
+            // assembly block, not all placements in every intersecting chunk.
+            // Direct meshes use the same test as their eventual submission.
+            for (auto &visible : visible_chunks) {
+                if (visible.aggregate) continue;
+                const auto &chunk = scene.chunks[visible.id];
+                auto &cost = visible.source_cost;
+                const auto &bounds = shared_chunk_candidate_block_bounds[visible.id];
+                auto &cached = block_costs[visible.id];
+                if (cached.empty()) cached.resize(bounds.size());
+                visible.block_begin = narrow(visible_blocks.size());
+                for (uint block = 0u; block < bounds.size(); ++block) {
+                    if (!sphere_in_frustum_cpu(camera_frustum, bounds[block]))
+                        continue;
+                    auto &entry = cached[block];
+                    if (!entry.candidates) {
+                        const size_t first = size_t(block) * SHARED_CANDIDATE_BLOCK_SIZE;
+                        const size_t end = std::min(first + SHARED_CANDIDATE_BLOCK_SIZE,
+                            chunk.assemblies_view().size());
+                        for (size_t i = first; i < end; ++i) {
+                            const auto &a = scene.assemblies[chunk.assemblies_view()[i].assembly];
+                            entry.parts += std::max(a.parts.size(), a.proxy_parts.size());
+                            entry.states += std::max(a.group_state_count, a.proxy_group_state_count);
+                            entry.roots += assembly_root_work_bound(a);
+                        }
+                        entry.candidates = end - first;
+                    }
+                    cost.add(entry);
+                    visible_blocks.push_back(block);
+                }
+                visible.block_end = narrow(visible_blocks.size());
+                for (const auto &instance : chunk.instances_view()) {
+                    const auto &asset = scene.assets[instance.mesh];
+                    if (!sphere_in_frustum_cpu(camera_frustum,
+                            transformed_instance_sphere(asset, instance))) continue;
+                    ++cost.parts;
+                    cost.states += asset.groups.size();
+                    cost.roots += asset_root_work_count(asset);
+                }
+            }
+            auto aggregate_cost = [&](uint id) {
+                const auto &chunk = scene.chunks[id];
+                return CandidateCost{chunk.aggregate_output_part_bound,
+                    chunk.aggregate_group_state_bound, 1u, chunk.aggregate_root_work_bound};
+            };
+            auto chosen_cost = [&](const VisibleChunk &v) {
+                return v.aggregate ? aggregate_cost(v.id) : v.source_cost;
+            };
             uint64_t estimated_output_parts = 0u;
             uint64_t estimated_group_states = 0u;
             uint64_t estimated_assembly_candidates = 0u;
@@ -17914,26 +17976,12 @@ static auto setup(
                         message);
                 total += value;
             };
-            for (const auto &visible_chunk : visible_chunks) {
-                const auto &chunk = scene.chunks[visible_chunk.id];
-                accumulate_capacity(estimated_output_parts,
-                    visible_chunk.aggregate
-                        ? chunk.aggregate_output_part_bound
-                        : chunk.output_part_bound,
-                    "Visible output-part estimate overflow");
-                accumulate_capacity(estimated_group_states,
-                    visible_chunk.aggregate
-                        ? chunk.aggregate_group_state_bound
-                        : chunk.group_state_bound,
-                    "Visible group-state estimate overflow");
-                accumulate_capacity(estimated_assembly_candidates,
-                    visible_chunk.aggregate ? 1u : chunk.assemblies_view().size(),
-                    "Visible assembly-candidate estimate overflow");
-                accumulate_capacity(estimated_root_work,
-                    visible_chunk.aggregate
-                        ? chunk.aggregate_root_work_bound
-                        : chunk.root_work_bound,
-                    "Visible root-work estimate overflow");
+            for (const auto &v : visible_chunks) {
+                const auto cost = chosen_cost(v);
+                accumulate_capacity(estimated_output_parts, cost.parts, "Visible output-part estimate overflow");
+                accumulate_capacity(estimated_group_states, cost.states, "Visible group-state estimate overflow");
+                accumulate_capacity(estimated_assembly_candidates, cost.candidates, "Visible candidate estimate overflow");
+                accumulate_capacity(estimated_root_work, cost.roots, "Visible root-work estimate overflow");
             }
             const uint64_t output_part_limit =
                 shared_instance_capacity_value;
@@ -17959,23 +18007,19 @@ static auto setup(
                         (strict_lod &&
                          visible_chunk.aggregate_error_pixels > lod_pixels) ||
                         chunk.aggregate_output_part_bound >
-                            chunk.output_part_bound ||
+                            visible_chunk.source_cost.parts ||
                         chunk.aggregate_group_state_bound >
-                            chunk.group_state_bound ||
+                            visible_chunk.source_cost.states ||
                         chunk.aggregate_root_work_bound >
-                            chunk.root_work_bound)
+                            visible_chunk.source_cost.roots)
                         continue;
                     const bool reduces_output =
-                        chunk.aggregate_output_part_bound <
-                            chunk.output_part_bound;
+                        chunk.aggregate_output_part_bound < visible_chunk.source_cost.parts;
                     const bool reduces_state =
-                        chunk.aggregate_group_state_bound <
-                            chunk.group_state_bound;
-                    const bool reduces_candidates =
-                        chunk.assemblies_view().size() > 1u;
+                        chunk.aggregate_group_state_bound < visible_chunk.source_cost.states;
+                    const bool reduces_candidates = visible_chunk.source_cost.candidates > 1u;
                     const bool reduces_root_work =
-                        chunk.aggregate_root_work_bound <
-                            chunk.root_work_bound;
+                        chunk.aggregate_root_work_bound < visible_chunk.source_cost.roots;
                     if (reduces_output || reduces_state ||
                         reduces_candidates || reduces_root_work)
                         fallback_candidates.push_back(i);
@@ -17993,24 +18037,12 @@ static auto setup(
                             right.aggregate_error_pixels)
                             return left.aggregate_error_pixels <
                                    right.aggregate_error_pixels;
-                        const auto &left_chunk = scene.chunks[left.id];
-                        const auto &right_chunk = scene.chunks[right.id];
-                        const uint64_t left_saving =
-                            (left_chunk.output_part_bound -
-                             left_chunk.aggregate_output_part_bound) +
-                            (left_chunk.group_state_bound -
-                             left_chunk.aggregate_group_state_bound) +
-                            (left_chunk.root_work_bound -
-                             left_chunk.aggregate_root_work_bound) +
-                            (left_chunk.assemblies_view().empty() ? 0u : left_chunk.assemblies_view().size() - 1u);
-                        const uint64_t right_saving =
-                            (right_chunk.output_part_bound -
-                             right_chunk.aggregate_output_part_bound) +
-                            (right_chunk.group_state_bound -
-                             right_chunk.aggregate_group_state_bound) +
-                            (right_chunk.root_work_bound -
-                             right_chunk.aggregate_root_work_bound) +
-                            (right_chunk.assemblies_view().empty() ? 0u : right_chunk.assemblies_view().size() - 1u);
+                        auto saving = [&](const VisibleChunk &v) {
+                            const auto old = v.source_cost, next = aggregate_cost(v.id);
+                            return old.parts - next.parts + old.states - next.states +
+                                old.roots - next.roots + (old.candidates > 0u ? old.candidates - 1u : 0u);
+                        };
+                        const auto left_saving = saving(left), right_saving = saving(right);
                         if (left_saving != right_saving) return left_saving > right_saving;
                         return left.id < right.id;
                     });
@@ -18018,23 +18050,13 @@ static auto setup(
                     if (!over_capacity()) break;
                     auto &visible_chunk = visible_chunks[index];
                     const auto &chunk = scene.chunks[visible_chunk.id];
-                    // Direct-mesh-only chunks gain one assembly candidate
-                    // when replaced by a proxy. Account for it without underflow.
-                    const uint64_t old_candidates = chunk.assemblies_view().size();
-                    if (old_candidates == 0u &&
-                        estimated_assembly_candidates >= assembly_candidate_limit)
-                        continue;
-                    estimated_output_parts -=
-                        chunk.output_part_bound -
-                        chunk.aggregate_output_part_bound;
-                    estimated_group_states -=
-                        chunk.group_state_bound -
-                        chunk.aggregate_group_state_bound;
-                    estimated_root_work -=
-                        chunk.root_work_bound -
-                        chunk.aggregate_root_work_bound;
-                    estimated_assembly_candidates =
-                        estimated_assembly_candidates - old_candidates + 1u;
+                    const auto old = visible_chunk.source_cost, next = aggregate_cost(visible_chunk.id);
+                    if (old.candidates == 0u &&
+                        estimated_assembly_candidates >= assembly_candidate_limit) continue;
+                    estimated_output_parts -= old.parts - next.parts;
+                    estimated_group_states -= old.states - next.states;
+                    estimated_root_work -= old.roots - next.roots;
+                    estimated_assembly_candidates = estimated_assembly_candidates - old.candidates + next.candidates;
                     visible_chunk.aggregate = true;
                     chunk_proxy_state[visible_chunk.id] = 1u;
                     ++capacity_fallback_chunks;
@@ -18095,8 +18117,7 @@ static auto setup(
             };
             for (const auto &visible_chunk : visible_chunks) {
                 const auto &chunk = scene.chunks[visible_chunk.id];
-                const size_t assembly_count = visible_chunk.aggregate
-                    ? 1u : chunk.assemblies_view().size();
+                const uint64_t assembly_count = chosen_cost(visible_chunk).candidates;
                 require(chunk.assemblies_view().size() <=
                             std::numeric_limits<uint64_t>::max() -
                                 visible_assembly_candidate_count,
@@ -18121,72 +18142,62 @@ static auto setup(
                     visible_chunks.size() + 1u));
             frame_candidate_block_bounds.reserve(
                 frame_candidate_block_map.capacity());
-            for (const auto &visible_chunk : visible_chunks) {
-                const auto &chunk = scene.chunks[visible_chunk.id];
-                const uint candidate_count = visible_chunk.aggregate
-                    ? 1u : narrow(chunk.assemblies_view().size());
-                if (candidate_count) {
-                    assembly_candidate_cache.touch(
-                        (uint64_t(visible_chunk.id) << 1u) |
-                            uint64_t(visible_chunk.aggregate),
-                        candidate_count);
+            // Stable per-block cache keys let the bounded GPU transform
+            // cache reuse visible blocks without uploading off-frustum ones.
+            struct PlannedBlock {
+                uint chunk, block, count, offset;
+                const AssemblyInstance *source;
+                float4 bounds;
+            };
+            std::vector<PlannedBlock> plan;
+            plan.reserve(frame_candidate_block_map.capacity());
+            for (const auto &v : visible_chunks) {
+                const auto &chunk = scene.chunks[v.id];
+                if (v.aggregate) {
+                    plan.push_back({v.id, INVALID, 1u, INVALID, &chunk.aggregate_instance,
+                        shared_chunk_aggregate_bounds[v.id]});
+                } else {
+                    for (uint i = v.block_begin; i < v.block_end; ++i) {
+                        const uint block = visible_blocks[i];
+                        const size_t first = size_t(block) * SHARED_CANDIDATE_BLOCK_SIZE;
+                        const uint count = narrow(std::min<size_t>(SHARED_CANDIDATE_BLOCK_SIZE,
+                            chunk.assemblies_view().size() - first));
+                        plan.push_back({v.id, block, count, INVALID,
+                            chunk.assemblies_view().data() + first,
+                            shared_chunk_candidate_block_bounds[v.id][block]});
+                    }
                 }
             }
-            // Plan the entire frame before building GPU block references.
-            // If fragmentation prevents a contiguous allocation, rebuild a
-            // compact layout from the immutable CPU scene in this same frame.
-            // The total visible count was already checked against capacity.
-            std::vector<uint> candidate_offsets(visible_chunks.size(), INVALID);
+            auto block_key = [](const PlannedBlock &v) {
+                return (uint64_t(v.chunk) << 32u) | uint64_t(v.block);
+            };
+            for (const auto &v : plan)
+                assembly_candidate_cache.touch(block_key(v), v.count);
             auto reserve_candidate_layout = [&]() {
                 frame_candidate_uploads.clear();
-                for (size_t i = 0u; i < visible_chunks.size(); ++i) {
-                    const auto &v = visible_chunks[i];
-                    const auto &chunk = scene.chunks[v.id];
-                    const uint count = v.aggregate ? 1u : narrow(chunk.assemblies_view().size());
-                    if (!count) continue;
-                    const uint64_t key = (uint64_t(v.id) << 1u) | uint64_t(v.aggregate);
-                    const auto [offset, upload] = assembly_candidate_cache.reserve(key, count);
+                for (auto &v : plan) {
+                    const auto [offset, upload] = assembly_candidate_cache.reserve(block_key(v), v.count);
                     if (offset == INVALID) return false;
-                    candidate_offsets[i] = offset;
+                    v.offset = offset;
                     if (upload)
-                        frame_candidate_uploads.push_back({
-                            offset, count, v.aggregate ? &chunk.aggregate_instance
-                                                       : chunk.assemblies_view().data()});
+                        frame_candidate_uploads.push_back({offset, v.count, v.source});
                 }
                 return true;
             };
             if (!reserve_candidate_layout()) {
                 assembly_candidate_cache.reset_layout();
                 require(reserve_candidate_layout(),
-                        "Candidate cache repack failed despite a bounded visible set");
+                    "Candidate cache repack failed despite a bounded visible set");
             }
-            for (size_t chunk_index = 0u; chunk_index < visible_chunks.size(); ++chunk_index) {
-                const auto &visible_chunk = visible_chunks[chunk_index];
-                const uint chunk_id = visible_chunk.id;
-                const auto &chunk = scene.chunks[chunk_id];
+            for (const auto &v : plan) {
+                require(v.offset != INVALID && v.count <= shared_assembly_candidate_capacity - v.offset,
+                    "Invalid candidate block cache layout");
+                frame_candidate_block_map.push_back(u2(v.offset, v.count));
+                frame_candidate_block_bounds.push_back(v.bounds);
+            }
+            for (const auto &visible_chunk : visible_chunks) {
+                const auto &chunk = scene.chunks[visible_chunk.id];
                 ++visible_chunk_count;
-                const uint candidate_count = visible_chunk.aggregate
-                    ? 1u : narrow(chunk.assemblies_view().size());
-                if (candidate_count) {
-                    const uint cache_offset = candidate_offsets[chunk_index];
-                    require(cache_offset != INVALID &&
-                            candidate_count <= shared_assembly_candidate_capacity - cache_offset,
-                            "Invalid candidate cache layout");
-                    for (uint first = 0u; first < candidate_count;
-                         first += SHARED_CANDIDATE_BLOCK_SIZE) {
-                        const uint block_index =
-                            first / SHARED_CANDIDATE_BLOCK_SIZE;
-                        frame_candidate_block_map.push_back(u2(
-                            cache_offset + first,
-                            std::min(SHARED_CANDIDATE_BLOCK_SIZE,
-                                     candidate_count - first)));
-                        frame_candidate_block_bounds.push_back(
-                            visible_chunk.aggregate
-                                ? shared_chunk_aggregate_bounds[chunk_id]
-                                : shared_chunk_candidate_block_bounds[
-                                    chunk_id][block_index]);
-                    }
-                }
                 if (!visible_chunk.aggregate) {
                     for (const auto &instance : chunk.instances_view()) {
                         if (!sphere_in_frustum_cpu(camera_frustum,
