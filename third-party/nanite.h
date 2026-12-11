@@ -14327,13 +14327,18 @@ static bool rasterize_voxel_grid(const std::vector<float> &positions,
                                  const std::vector<uint> &indices,
                                  int fine, VoxelGrid &grid) {
     constexpr size_t max_tests = 1000000u;
-    if (indices.empty() || positions.empty() || fine<4 || fine>16) return false;
+    if (indices.empty() || positions.empty() || indices.size()%3u || positions.size()%3u ||
+        (fine!=4 && fine!=8 && fine!=16)) return false;
     using V = std::array<double,3>;
     const double limit=std::numeric_limits<double>::max();
     V lo{limit,limit,limit}, hi{-limit,-limit,-limit};
-    for (uint id : indices) for (int a=0;a<3;++a) {
-        const double v = positions[size_t(id)*3u+a];
-        lo[a]=std::min(lo[a],v); hi[a]=std::max(hi[a],v);
+    for (uint id : indices) {
+        if (id>=positions.size()/3u) return false;
+        for (int a=0;a<3;++a) {
+            const double v = positions[size_t(id)*3u+a];
+            if (!std::isfinite(v)) return false;
+            lo[a]=std::min(lo[a],v); hi[a]=std::max(hi[a],v);
+        }
     }
     const double cell = std::max({hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2]})/(fine-1);
     if (!(cell>1.e-10) || !std::isfinite(cell)) return false;
@@ -14388,6 +14393,8 @@ static bool rasterize_voxel_grid(const std::vector<float> &positions,
 }
 static VoxelSurface mesh_voxel_grid(VoxelGrid grid,size_t target) {
     const int fine=grid.resolution;
+    if ((fine!=4 && fine!=8 && fine!=16) || grid.cells.size()!=size_t(fine*fine*fine) ||
+        !(grid.cell>0.) || !std::isfinite(grid.cell)) return {};
     const auto &lo=grid.lo;
     const double cell=grid.cell;
     auto &voxels=grid.cells;
@@ -14448,7 +14455,8 @@ static VoxelSurface mesh_voxel_grid(VoxelGrid grid,size_t target) {
                     while(i+w<n&&mask[size_t(j)*n+i+w])++w;
                     while(j+h<n) {
                         bool ok=true;for(int k=0;k<w;++k)if(!mask[size_t(j+h)*n+i+k]){ok=false;break;}
-                        if(!ok)break;++h;
+                        if(!ok)break;
+                        ++h;
                     }
                     for(int a=0;a<h;++a)for(int b=0;b<w;++b)mask[size_t(j+a)*n+i+b]=0u;
                     if(out.indices.size()/3u+2u>target){over=true;break;}
