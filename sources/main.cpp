@@ -7,6 +7,7 @@
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include "sources/loading_progress.h"
+#include "sources/cook_process.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -235,61 +236,16 @@ namespace init
                 std::chrono::steady_clock::now() - begin).count());
     }
 
-    struct ArchiveDeferred : std::runtime_error {
-        using std::runtime_error::runtime_error;
-    };
-
-    static bool archive_deferred(const std::string &path, const std::string &source, float size) {
-        const auto marker = path + ".deferred";
-        std::error_code ec;
-        const auto marked = std::filesystem::last_write_time(marker, ec);
-        if (ec) return false;
-        const auto modified = std::filesystem::last_write_time(source, ec);
-        if (ec || modified > marked) return false;
-        std::ifstream in(marker);
-        uint32_t version{};
-        float stored_size{};
-        std::string stored_source;
-        in >> version >> stored_size;
-        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-        std::getline(in, stored_source);
-        return bool(in) && version == world_archive::version &&
-            stored_size == archive_cell_size(size) && stored_source == source;
-    }
-
     static void auto_cook_world_archive(const std::string &source, const std::string &path,
                                        float size, const std::function<void()> &checkpoint,
                                        const std::shared_ptr<loading::Progress> &progress) {
-        if (archive_deferred(path, source, size))
-            throw ArchiveDeferred("Previous automatic archive cook exceeded its startup budget");
-        // Full-world USD conversion is not a prerequisite for playing.
-        // On very large worlds stop automatic cooking before it causes
-        // sustained memory pressure, and use the existing bounded importer.
-        // An explicit offline build remains available without this guard.
-        const auto begin = std::chrono::steady_clock::now();
-        auto last_check = begin - std::chrono::seconds(1);
-        std::string limit;
-        auto bounded_checkpoint = [&] {
-            checkpoint();
-            const auto now = std::chrono::steady_clock::now();
-            if (now - last_check < std::chrono::milliseconds(100)) return;
-            last_check = now;
-            const double mib = loading::memory_mib();
-            if (mib >= 3072.0) limit = "3 GiB process footprint";
-            else if (now - begin >= std::chrono::seconds(15)) limit = "15 second startup budget";
-            if (!limit.empty()) throw ArchiveDeferred("Automatic archive cook exceeded " + limit);
-        };
-        try {
-            cook_world_archive(source, path, size, bounded_checkpoint, progress);
-        } catch (...) {
-            if (limit.empty()) throw;
-            // Do not retry the same oversized world on every launch.
-            // Source/version changes or an explicit offline cook supersede this.
-            std::ofstream out(path + ".deferred", std::ios::trunc);
-            out << world_archive::version << ' ' << archive_cell_size(size) << '\n'
-                << source << '\n';
-            throw ArchiveDeferred("Automatic archive cook exceeded " + limit);
-        }
+        // USD composition and its allocator caches die with the child.
+        // Do not discard the cook because it takes longer than 15 seconds,
+        // and never silently re-enter the high-memory snapshot loader.
+        progress->report("Cooking world in separate process (see console)");
+        cook_process::run(USD_EXECUTABLE, source, path, size, checkpoint);
+        if (!world_archive::current(path, source, archive_cell_size(size)))
+            throw std::runtime_error("World cooker did not publish a compatible archive");
     }
 
     static void request_region(ChunkWindow window, std::array<float, 3> spawn = {},
@@ -718,7 +674,7 @@ namespace renderer
                 if (ImGui::SliderInt(init::ARCHIVE_MODE ? "Detail radius (chunks)" : "Resident radius (chunks)", &distance, 1, 512))
                     init::CHUNK_RADIUS = uint32_t(distance);
             }
-            if (init::FAILED_WINDOW && ImGui::Button("Retry chunk loading"))
+            if (init::FAILED_WINDOW && ImGui::Button(init::ARCHIVE_MODE ? "Retry archive preparation" : "Retry chunk loading"))
                 init::FAILED_WINDOW.reset();
         }
         if (!init::RENDER_FAILURE.empty())
@@ -1112,7 +1068,8 @@ static void service_world_region()
         (FULL_WORLD_MODE ? ACTIVE_WINDOW : next_chunk_window(player));
     // A failed window remains stable until a different cell is entered or
     // the user explicitly retries. No repeated allocation failures per frame.
-    if ((!FULL_WORLD_MODE || !ACTIVE_SOURCE) && FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
+    if (!ARCHIVE_MODE && (!FULL_WORLD_MODE || !ACTIVE_SOURCE) &&
+        FAILED_WINDOW && *FAILED_WINDOW != target) FAILED_WINDOW.reset();
     // Cancel only work that has become entirely irrelevant, not normal
     // one-cell motion. Retain the old renderer until a useful job publishes.
     if (ACTIVE_SOURCE && !FULL_WORLD_MODE && REGION_JOB.valid() && REGION_CANCEL &&
@@ -1230,14 +1187,6 @@ static void service_world_region()
             }
         } catch (const world_chunks::Cancelled &) {
             REGION_STATUS = "Superseded chunk request cancelled";
-        } catch (const ArchiveDeferred &error) {
-            // No renderer exists yet. The next request below imports c0
-            // directly and expands only the player-centered working set.
-            ARCHIVE_MODE = false;
-            FULL_WORLD_MODE = FULL_WORLD_STARTUP = false;
-            FAILED_WINDOW.reset();
-            REGION_STATUS = std::string(error.what()) + "; switching to regional streaming";
-            std::fprintf(stderr, "[archive] %s\n", REGION_STATUS.c_str());
         } catch (const std::exception &error) {
             FAILED_WINDOW = REQUEST_WINDOW;
             REGION_STATUS = std::string("Chunk load failed: ") + error.what();
@@ -1246,7 +1195,7 @@ static void service_world_region()
         }
     }
     if (!ACTIVE_SOURCE) {
-        if (!REGION_JOB.valid() && (!FAILED_WINDOW || *FAILED_WINDOW != target))
+        if (!REGION_JOB.valid() && !FAILED_WINDOW)
             request_region(target, {pos.x, pos.y, pos.z}, ARCHIVE_MODE);
         return;
     }
@@ -1265,7 +1214,7 @@ static void service_world_region()
         REGION_STATUS = "Ready";
 }
 
-int main(int, char **argv)
+int main(int argc, char **argv)
 {
     try
     {
@@ -1273,6 +1222,35 @@ int main(int, char **argv)
             scene && scene[0] != '\0')
             init::MODEL_PATH = scene;
         init::USD_EXECUTABLE = argv[0];
+        if (argc > 1 && std::strcmp(argv[1], "--cook-world") == 0) {
+            if (argc != 5) throw std::runtime_error("--cook-world requires source, destination and chunk size");
+            char *end = nullptr;
+            const float size = std::strtof(argv[4], &end);
+            if (end == argv[4] || *end != '\0' || !std::isfinite(size) || size < 1.f || size > 1024.f)
+                throw std::runtime_error("Invalid cooker chunk size");
+            // This process never initializes Luisa, MoltenVK or ImGui.
+            // Limit its footprint on low-memory machines at cooperative
+            // checkpoints; zero permits an explicit unrestricted cook.
+            double limit_mib = 6144.;
+            if (const char *limit = std::getenv("NANITE_COOK_MEMORY_MIB"); limit && *limit) {
+                char *tail = nullptr;
+                limit_mib = std::strtod(limit, &tail);
+                if (tail == limit || *tail != '\0' || !std::isfinite(limit_mib) || limit_mib < 0.)
+                    throw std::runtime_error("Invalid NANITE_COOK_MEMORY_MIB");
+            }
+            auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+            auto checkpoint = [&] {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last < std::chrono::milliseconds(100)) return;
+                last = now;
+                const double footprint = loading::memory_mib();
+                if (limit_mib > 0. && footprint >= limit_mib)
+                    throw std::runtime_error("World cooker exceeded process memory limit");
+            };
+            auto progress = std::make_shared<loading::Progress>(size);
+            init::cook_world_archive(argv[2], argv[3], size, checkpoint, progress);
+            return 0;
+        }
         // A cooked world is independent of the source USD at runtime.
         // Automatically use the sibling archive when it exists; an explicit
         // NANITE_WORLD_ARCHIVE path can point elsewhere.
@@ -1294,7 +1272,8 @@ int main(int, char **argv)
                     chunk_size < 1.f || chunk_size > 1024.f)
                     throw std::runtime_error("Invalid NANITE_CHUNK_SIZE");
             }
-            init::cook_world_archive(init::MODEL_PATH, init::ARCHIVE_PATH, chunk_size);
+            cook_process::run(init::USD_EXECUTABLE, init::MODEL_PATH,
+                init::ARCHIVE_PATH, chunk_size, {});
             return 0;
         }
         // Normal c build run automatically cooks a missing or outdated archive
