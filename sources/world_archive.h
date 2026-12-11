@@ -652,6 +652,8 @@ namespace world_archive {
                             if(level==0u)check(c.refined==INVALID,"Source cut changed");
                             s.clusters.push_back(u4(mesh.page_base+c.page,c.local,0u,INVALID));
                             s.cluster_info.push_back(u4(c.triangles,instance_id,level,mesh.material));
+                            s.basic_local_cluster_bounds.push_back(f4(c.bounds.center[0],c.bounds.center[1],
+                                c.bounds.center[2],c.bounds.radius));
                             s.basic_voxel_cluster_base.push_back(cut.kind==1u?voxel_base:INVALID);
                             draw.triangles+=c.triangles;
                         }
