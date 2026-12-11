@@ -12950,16 +12950,16 @@ struct Residency {
 
     std::vector<uint> offsets;
     std::vector<uint> priority;
+    std::vector<uint> view_priority, near_priority;
+    std::vector<uint> last_view_requests, last_near_requests;
     std::vector<uint> resident_pages;
     std::vector<uint> resident_positions;
     std::set<EvictionKey, EvictionKeyLess> evictable_pages;
-    std::vector<uint> requested_resident_pages;
     std::vector<std::vector<uint4>> upload_staging;
     std::vector<TableUpdate> table_updates;
     std::vector<uint> pending_page_requests;
     // One queued or decoding request per page, independent of its eviction priority.
     std::vector<uint8_t> request_state; // 0=idle, 1=queued, 2=decoding
-    std::vector<uint8_t> resident_request_tracked;
     std::future<DecodedBatch> decode_future;
     std::vector<uint2> request_readback;
     uint request_count_readback{};
@@ -12993,18 +12993,18 @@ struct Residency {
         request_readback_event(gpu.create_event()),
         offsets(s.pages.size(), INVALID),
         priority(s.pages.size(), 0u),
+        view_priority(s.pages.size(), 0u), near_priority(s.pages.size(), 0u),
         resident_positions(s.pages.size(), INVALID),
         upload_staging(),
         table_updates(),
         pending_page_requests(),
         request_state(s.pages.size(), 0u),
-        resident_request_tracked(s.pages.size(), 0u),
         decode_future(),
         request_readback(request_queue_capacity, u2(0u, 0u)),
         free{{0, capacity}}
     {
         resident_pages.reserve(std::min<size_t>(s.pages.size(), capacity));
-        requested_resident_pages.reserve(MAX_PAGE_REQUESTS_PER_FRAME);
+        last_view_requests.reserve(MAX_PAGE_REQUESTS_PER_FRAME);
         upload_staging.reserve(1024u);
         table_updates.reserve(8192u);
         pending_page_requests.reserve(request_queue_capacity);
@@ -13105,15 +13105,66 @@ struct Residency {
         resident_positions[page] = INVALID;
         table_updates.push_back({page, INVALID});
         offsets[page] = INVALID;
-        priority[page] = 0u;
     }
 
-    void track_resident_request(uint page)
+    void refresh_priority(uint page)
     {
-        if (!scene.pages[page].pinned && !resident_request_tracked[page]) {
-            resident_request_tracked[page] = 1u;
-            requested_resident_pages.push_back(page);
+        const uint next = std::max(view_priority[page], near_priority[page]);
+        const bool evictable = offsets[page] != INVALID && !scene.pages[page].pinned;
+        if (evictable && priority[page] != next) {
+            require(evictable_pages.erase({priority[page], scene.pages[page].depth, page}) == 1u,
+                    "Resident page priority is inconsistent");
+            evictable_pages.emplace(EvictionKey{next, scene.pages[page].depth, page});
         }
+        priority[page] = next;
+        if (next != 0u && offsets[page] == INVALID && request_state[page] == 0u &&
+            scene.pages[page].count <= capacity) {
+            request_state[page] = 1u;
+            pending_page_requests.push_back(page);
+        }
+    }
+
+    void prefetch_near(int64_t cx, int64_t cz, float size)
+    {
+        // Scan only when the integer player cell changes, never on a turn.
+        // Source pages in c0, intermediate pages in c1/c2. Meshes shared by
+        // many foliage placements appear only once in the request set.
+        std::vector<uint> mesh_priority(scene.assets.size(), 0u);
+        auto request_mesh = [&](uint mesh, uint rank) {
+            mesh_priority[mesh] = std::max(mesh_priority[mesh], rank);
+        };
+        for (const auto &chunk : scene.chunks) {
+            if (!chunk.has_bounds) continue;
+            const double dx = std::max({std::floor(double(chunk.lo.x) / size) - double(cx),
+                double(cx) - std::floor(double(chunk.hi.x) / size), 0.0});
+            const double dz = std::max({std::floor(double(chunk.lo.z) / size) - double(cz),
+                double(cz) - std::floor(double(chunk.hi.z) / size), 0.0});
+            const double ring = std::max(dx, dz);
+            if (ring > 2.0) continue;
+            const uint rank = ring < 1.0 ? 3u : ring < 2.0 ? 2u : 1u;
+            for (const auto &instance : chunk.instances) request_mesh(instance.mesh, rank);
+            for (const auto &instance : chunk.assemblies)
+                for (const auto &part : scene.assemblies[instance.assembly].parts)
+                    request_mesh(part.mesh, rank);
+        }
+        auto old = std::move(last_near_requests);
+        last_near_requests.clear();
+        for (uint page : old) near_priority[page] = 0u;
+        for (size_t mesh = 0; mesh < mesh_priority.size(); ++mesh) {
+            const uint rank = mesh_priority[mesh];
+            if (!rank) continue;
+            const auto &asset = scene.assets[mesh];
+            for (size_t i = 0; i < asset.groups.size(); ++i) {
+                const uint page = asset.page_base + uint(i);
+                const auto &p = scene.pages[page];
+                if (p.pinned || (rank < 3u && p.depth == 0u)) continue;
+                near_priority[page] = rank == 3u ? 0x7f7fffffu :
+                    rank == 2u ? 0x41800000u : 0x40800000u;
+                last_near_requests.push_back(page);
+            }
+        }
+        for (uint page : old) refresh_priority(page);
+        for (uint page : last_near_requests) refresh_priority(page);
     }
 
     void mark_resident(uint page, uint slot)
@@ -13132,7 +13183,6 @@ struct Residency {
                 priority[page], scene.pages[page].depth, page}).second;
             require(inserted,
                     "Resident page is already in the eviction set");
-            if (priority[page] != 0u) track_resident_request(page);
         }
     }
 
@@ -13179,49 +13229,19 @@ struct Residency {
 
     void enqueue_requests(const uint2 *compact, uint compact_count)
     {
-        for (uint page : requested_resident_pages) {
-            resident_request_tracked[page] = 0u;
-            // An evicted page can already have a new pending request.
-            if (offsets[page] == INVALID) continue;
-            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
-                const size_t erased = evictable_pages.erase(EvictionKey{
-                    priority[page], scene.pages[page].depth, page});
-                require(erased == 1u,
-                        "Requested resident page is missing from the eviction set");
-            }
-            priority[page] = 0u;
-            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
-                const bool inserted = evictable_pages.emplace(EvictionKey{
-                    0u, scene.pages[page].depth, page}).second;
-                require(inserted,
-                        "Resident page is already in the eviction set");
-            }
-        }
-        requested_resident_pages.clear();
+        auto old = std::move(last_view_requests);
+        last_view_requests.clear();
+        for (uint page : old) view_priority[page] = 0u;
         for (uint i = 0u; i < compact_count; ++i) {
             const uint page = compact[i].x;
-            if (page >= scene.pages.size()) continue;
-            const uint request_priority = compact[i].y;
-            if (offsets[page] == INVALID && request_state[page] == 0u) {
-                request_state[page] = 1u;
-                pending_page_requests.push_back(page);
-            }
-            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
-                const size_t erased = evictable_pages.erase(EvictionKey{
-                    priority[page], scene.pages[page].depth, page});
-                require(erased == 1u,
-                        "Resident page is missing from the eviction set");
-            }
-            priority[page] = std::max(priority[page], request_priority);
-            if (offsets[page] != INVALID && !scene.pages[page].pinned) {
-                const bool inserted = evictable_pages.emplace(EvictionKey{
-                    priority[page], scene.pages[page].depth, page}).second;
-                require(inserted,
-                        "Resident page is already in the eviction set");
-            }
-            if (offsets[page] != INVALID && priority[page] != 0u)
-                track_resident_request(page);
+            if (page >= scene.pages.size() || compact[i].y == 0u) continue;
+            if (view_priority[page] == 0u) last_view_requests.push_back(page);
+            view_priority[page] = std::max(view_priority[page], compact[i].y);
         }
+        // Update only after the new priority set is complete, avoiding
+        // transient zero priorities for pages requested in successive frames.
+        for (uint page : old) refresh_priority(page);
+        for (uint page : last_view_requests) refresh_priority(page);
     }
 
     void start_decode_job()
@@ -13302,7 +13322,10 @@ struct Residency {
             const uint page = decoded.page;
             request_state[page] = 0u;
             if (offsets[page] != INVALID) continue;
-            decoded.priority = std::max(decoded.priority, priority[page]);
+            // A decode may finish after the player left its region.
+            // Do not let stale work evict pages from the current view.
+            if (priority[page] == 0u) continue;
+            decoded.priority = priority[page];
             const uint count = scene.pages[page].count;
             uint slot = allocate(count);
             while (slot == INVALID && !evictable_pages.empty() &&
@@ -13313,7 +13336,8 @@ struct Residency {
             if (slot != INVALID)
                 queue_page_upload(
                     page, slot, std::move(decoded.words), upload_slots);
-            else priority[page] = 0u;
+            // Failed allocations are reconsidered when the next priority
+            // snapshot arrives, not repeatedly in the same service call.
         }
 
         // Finish potentially throwing CPU bookkeeping before recording GPU work.
@@ -17793,6 +17817,8 @@ struct nanite_renderer {
     float effective_streaming_radius{};
     uint32_t radius_recovery_frames{};
     bool capacity_radius_fallback = true;
+    bool near_cell_valid = false;
+    int64_t near_cell_x{}, near_cell_z{};
 
     nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
@@ -18343,6 +18369,8 @@ int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer
             const uint slot = dst.allocate(b.count);
             if (slot == INVALID) continue;
             dst.priority[page] = src.priority[old_page];
+            dst.view_priority[page] = src.priority[old_page];
+            if (dst.view_priority[page] != 0u) dst.last_view_requests.push_back(page);
             dst.mark_resident(page, slot);
             copies.push_back({src.offsets[old_page], slot, b.count});
         }
@@ -18467,6 +18495,18 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         for (int i = 0; i < 3; ++i)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
+        if (renderer->config.world_chunk_size > 0.f) {
+            const double size = renderer->config.world_chunk_size;
+            const double x = std::floor(double(camera->position[0]) / size);
+            const double z = std::floor(double(camera->position[2]) / size);
+            require(std::abs(x) < 1.e12 && std::abs(z) < 1.e12, "Player chunk out of range");
+            const int64_t cx = int64_t(x), cz = int64_t(z);
+            if (!renderer->near_cell_valid || renderer->near_cell_x != cx || renderer->near_cell_z != cz) {
+                renderer->pages.prefetch_near(cx, cz, float(size));
+                renderer->near_cell_x = cx; renderer->near_cell_z = cz;
+                renderer->near_cell_valid = true;
+            }
+        }
         // A preflight capacity failure occurs before any commands are
         // submitted. Retry with a bounded radius rather than aborting the
         // application. Never hide this degraded mode: expose the radius
