@@ -997,7 +997,7 @@ struct Transport {
             for(;;){
                 uint32_t first=next_node.fetch_add(32u);if(first>=n)break;
                 for(uint32_t i=first;i<std::min(n,first+32u);++i){
-                    auto &p=t.patches[i];double near=0.,variation=0.,last=-1.;
+                    auto &p=t.patches[i];double proximity=0.,variation=0.,last=-1.;
                     double scale=std::max(t.cell*.02,std::sqrt(p.area));
                     for(uint32_t j=0;j<pilot;++j){
                         const auto &site=p.points[j];
@@ -1008,11 +1008,11 @@ struct Transport {
                         V d=unit(tangent*(.70710678118*std::cos(phi))+bitangent*(.70710678118*std::sin(phi))+normal*.70710678118);
                         auto h=t.visibility.trace_cpu(o,d,limit,eps*.1);
                         double value=h.hit?1./(1.+h.distance/scale):0.;
-                        near=std::max(near,value);
+                        proximity=std::max(proximity,value);
                         if(last>=0.)variation=std::max(variation,std::abs(value-last));
                         last=value;
                     }
-                    sample_importance[i]=p.area*(1.+3.*near+4.*variation);
+                    sample_importance[i]=p.area*(1.+3.*proximity+4.*variation);
                 }
             }
         };
@@ -1067,7 +1067,7 @@ struct Transport {
         next_node.store(0);
         auto integrate_rows=[&]{
             uint64_t local_rays=0,local_unmapped=0,local_solar=0,local_grouped=0;uint32_t local_compressed=0;
-            struct Link{uint32_t first;double second,energy,near;};
+            struct Link{uint32_t first;double second,energy,proximity;};
             struct Measure{double low=1.e300,high=0.;uint32_t count=0;};
             std::vector<Link> entries,compact;
             std::unordered_map<uint32_t,Measure> measured;
@@ -1141,7 +1141,7 @@ struct Transport {
                     t.first_emission[i]=receiver.rho*first_emission;
                     std::sort(entries.begin(),entries.end(),[](auto a,auto b){return a.first<b.first;});
                     for(auto e:entries){
-                        if(!compact.empty()&&compact.back().first==e.first){compact.back().second+=e.second;compact.back().energy+=e.energy;compact.back().near+=e.near;}
+                        if(!compact.empty()&&compact.back().first==e.first){compact.back().second+=e.second;compact.back().energy+=e.energy;compact.back().proximity+=e.proximity;}
                         else compact.push_back(e);
                     }
                     if(compact.size()>quota){
@@ -1164,7 +1164,7 @@ struct Transport {
                         std::sort(compact.begin(),compact.end(),[](auto a,auto b){return a.first<b.first;});
                         size_t used=0;
                         for(auto e:compact){
-                            if(used&&compact[used-1u].first==e.first){compact[used-1u].second+=e.second;compact[used-1u].energy+=e.energy;compact[used-1u].near+=e.near;}
+                            if(used&&compact[used-1u].first==e.first){compact[used-1u].second+=e.second;compact[used-1u].energy+=e.energy;compact[used-1u].proximity+=e.proximity;}
                             else compact[used++]=e;
                         }
                         compact.resize(used);
@@ -1180,8 +1180,8 @@ struct Transport {
                         // Systematically resample the remaining coefficient
                         // mass, preserving total incoming measure (no darkening).
                         std::sort(compact.begin(),compact.end(),[](auto a,auto b){
-                            double x=(a.energy+.01*a.second)*(1.+2.*a.near/a.second),
-                                y=(b.energy+.01*b.second)*(1.+2.*b.near/b.second);
+                            double x=(a.energy+.01*a.second)*(1.+2.*a.proximity/a.second),
+                                y=(b.energy+.01*b.second)*(1.+2.*b.proximity/b.second);
                             return x==y?a.first<b.first:x>y;
                         });
                         uint32_t keep=quota/2u,slots=quota-keep;
