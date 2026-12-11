@@ -40,7 +40,10 @@ void build(C_Build *b)
 
     const char *libs[] = {
         "luisa-dsl", "luisa-runtime", "luisa-ast", "luisa-xir",
-        "luisa-core", "luisa-tile", "luisa-osl", "luisa-coro", "luisa-gui", "luisa-ext-glfw"
+        "luisa-core", "luisa-tile", "luisa-osl", "luisa-coro", "luisa-gui"
+#ifndef _WIN32
+        , "luisa-ext-glfw"
+#endif
     };
 
 #ifdef _WIN32
@@ -50,6 +53,7 @@ void build(C_Build *b)
     c_define(app, "NOMINMAX");
     c_flag(app, "-fms-runtime-lib=dll");
     c_link_flag(app, "-fms-runtime-lib=dll");
+    c_link_flag(app, "user32.lib");
     for (size_t i = 0; i < sizeof(libs) / sizeof(*libs); ++i)
     {
         char path[128];
