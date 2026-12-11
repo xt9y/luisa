@@ -157,6 +157,9 @@ namespace renderer
     std::unique_ptr<gst::Gpu> GI;
 
     float sun_intensity = 4.f;
+    // The full-resolution geometric gather can exceed Windows' GPU watchdog.
+    // Keep the expensive version opt-in for controlled diagnostic captures.
+    bool exact_frame = false;
     std::array<float, 3> sun_color{1.f, .95f, .85f};
 
     // Use the original USD mesh data and instance transforms, never a demo room
@@ -266,10 +269,11 @@ namespace renderer
         auto &pool = *static_cast<Buffer<luisa::uint4> *>(vis.page_pool);
         auto &transforms = *static_cast<Buffer<luisa::float4> *>(vis.transforms);
         auto &gi = *GI;
+        const bool realtime=!exact_frame;
 
         // mode is a host constant: each debug pipeline contains only its own
         // shading path. Nothing here is compiled for a collapsed debug window.
-        return init::GPU.compile<2>([&, vis, mode](ImageFloat image,
+        return init::GPU.compile<2>([&, vis, mode, realtime](ImageFloat image,
             Float4 eye, Float4 fwd, Float4 right, Float4 up, Float4 sun, UInt2 extent)
         {
             UInt2 xy = dispatch_id().xy();
@@ -396,8 +400,9 @@ namespace renderer
                                 if (mode == 3u) color = shading*.5f+.5f;
                                 else if (mode == 6u) color = gi.material_rho(meta.w);
                                 else if (mode == 7u) {
-                                    auto receiver=gi.receiver(p,geometric,meta.w);
-                                    Float shadow=gi.shadow_visibility(receiver.position,receiver.normal);
+                                    gst::Gpu::Receiver receiver{p,geometric,Bool(false)};
+                                    if(!realtime)receiver=gi.receiver(p,geometric,meta.w);
+                                    Float shadow=gi.solar_visibility(receiver.position,receiver.normal,receiver.normal,false,realtime);
                                     color=lcompute::make_float3(shadow);
                                 }
                                 else if (mode == 8u) {
@@ -406,7 +411,8 @@ namespace renderer
                                         1.f-clamp(error*1000.f,0.f,1.f),0.f);
                                 }
                                 else {
-                                    auto receiver=gi.receiver(p,geometric,meta.w);
+                                    gst::Gpu::Receiver receiver{p,geometric,Bool(false)};
+                                    if(!realtime||mode==12u)receiver=gi.receiver(p,geometric,meta.w);
                                     if (mode == 12u) {
                                         color=lcompute::make_float3(.8f,.04f,.6f);
                                         if_(receiver.mapped,[&]{color=lcompute::make_float3(.08f,.75f,.2f);});
@@ -414,11 +420,13 @@ namespace renderer
                                     else {
                                     // Direct-only view never invokes indirect reconstruction.
                                     if (mode == 1u) {
-                                        color=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz());
+                                        color=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz(),realtime);
                                         color=max(color,lcompute::make_float3(0.f));
                                         color=pow(color/(1.f+color),lcompute::make_float3(1.f/2.2f));
                                     } else {
-                                    auto sample=gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz());
+                                    auto sample=realtime
+                                        ?gi.sample_realtime(receiver.position,receiver.normal,meta.w,sun.xyz())
+                                        :gi.sample(receiver.position,receiver.normal,meta.w,sun.xyz());
                                     if (mode == 5u) {
                                         color=lcompute::make_float3(.8f,.04f,.6f);
                                         if_(sample.weight>1.e-8f,[&]{
@@ -450,7 +458,7 @@ namespace renderer
                                     else {
                                         color=lcompute::make_float3(0.f);
                                         if (mode==0u||mode==1u||mode==13u)
-                                            color+=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz());
+                                            color+=gi.direct(receiver.position,receiver.normal,shading,meta.w,sun.xyz(),realtime);
                                         if (mode==0u||mode==2u||mode==13u) color+=sample.indirect;
                                         if (mode==0u||mode==13u) color+=gi.material_emission(meta.w);
                                         color=max(color,lcompute::make_float3(0.f));
@@ -726,6 +734,7 @@ namespace renderer
             ImGui::Text("GST: %u patches, %u links",GI->stats.patches,GI->stats.coefficients);
             ImGui::Text("GST buffers: %.2f MiB",double(GI->device_bytes())/1048576.);
             ImGui::Text("GST: %u directions / two-sided static transport",GI->stats.directions);
+            ImGui::Text("Frame shading: %s",exact_frame?"exact (slow)":"bounded surface reconstruction");
             ImGui::Text("Model visibility: %s",GI->exact_visibility()?"original triangles":"UNAVAILABLE (budget)");
             ImGui::Text("Visibility geometry: %llu tris / %.2f MiB",
                 (unsigned long long)GI->stats.visibility_triangles,double(GI->stats.visibility_bytes)/1048576.);
@@ -773,6 +782,8 @@ namespace init
         model::check(nanite_get_scene_info(renderer::SCENE->get(), &init::NANITE->info));
 
         renderer::build_transport();
+        std::fprintf(stderr,"[startup] GST complete; creating Nanite renderer\n");
+        init::STREAM << lcompute::synchronize();
 
         init::NANITE->renderer = nanite_create(
             renderer::SCENE->get(),
@@ -782,6 +793,8 @@ namespace init
         );
         
         model::check(bool(init::NANITE->renderer));
+        init::STREAM << lcompute::synchronize();
+        std::fprintf(stderr,"[startup] Nanite creation complete\n");
 #if NANITE_DEBUG_TIMING
         if (debug_lod_pixels > 0.f) {
             init::NANITE->config.lod_pixels = debug_lod_pixels;
@@ -806,7 +819,12 @@ int main(int, char **argv)
         model::register_usd_plugins(argv[0]);
         init::renderer(); 
 
+        if(const char *exact=std::getenv("GST_EXACT_FRAME"))
+            renderer::exact_frame=exact[0]=='1';
+        std::fprintf(stderr,"[startup] compiling %s GST background shader\n",
+            renderer::exact_frame?"exact":"bounded");
         init::MAIN = renderer::compile_view(0u);
+        std::fprintf(stderr,"[startup] GST background shader ready\n");
 #if NANITE_DEBUG_TIMING
         init::timeline_label("GSTBackground", init::MAIN.handle());
         init::TIMING_CSV.open("build/nanite-frame-timing.csv", std::ios::out | std::ios::trunc);
@@ -841,13 +859,23 @@ int main(int, char **argv)
 #if NANITE_DEBUG_TIMING
             const auto camera_done = init::debug_clock::now();
 #endif
+            if(frame==0u)std::fprintf(stderr,"[startup] first Nanite visibility dispatch\n");
             model::check(nanite_render(init::NANITE->renderer, &view));
+            if(frame==0u){
+                init::STREAM<<lcompute::synchronize();
+                std::fprintf(stderr,"[startup] first Nanite visibility complete\n");
+            }
 #if NANITE_DEBUG_TIMING
             const auto nanite_done = init::debug_clock::now();
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/nanite");
 #endif
 
+            if(frame==0u)std::fprintf(stderr,"[startup] first GST shading dispatch\n");
             renderer::background(view);
+            if(frame==0u){
+                init::STREAM<<lcompute::synchronize();
+                std::fprintf(stderr,"[startup] first GST shading complete\n");
+            }
 #if NANITE_DEBUG_TIMING
             const auto clear_done = init::debug_clock::now();
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/gst_background");
@@ -858,7 +886,9 @@ int main(int, char **argv)
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/imgui");
 #endif
 
+            if(frame==0u)std::fprintf(stderr,"[startup] first present\n");
             init::WINDOW->render_frame();
+            if(frame==0u)std::fprintf(stderr,"[startup] first present complete\n");
 #if NANITE_DEBUG_TIMING
             const auto render_frame_done = init::debug_clock::now();
             init::timeline_mark("frame=" + std::to_string(frame + 1u) + "/present");
