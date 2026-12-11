@@ -116,7 +116,8 @@
     const bool virtual_pages=scene.basic_virtual_pages;
     const uint page_count=narrow(scene.pages.size());
     // Kind 1 is an adaptive source's visibility list, not a raster draw.
-    // Kind 2 is a DAG draw part. Ordinary cuts retain kind 0.
+    // Kind 2 is a DAG draw part, kind 3 an unused uniform triangle cut.
+    // Ordinary cuts retain kind 0.
     std::vector<uint> dag_kind_cpu(draw_count,0u),dag_group_bases_cpu,dag_group_order_cpu;
     std::vector<uint4> dag_group_meta_cpu,dag_draw_meta_cpu;
     std::vector<float4> dag_group_bounds_cpu,dag_draw_bounds_cpu;
@@ -139,6 +140,7 @@
     for(uint draw=0u;draw<draw_count;++draw) {
         const auto &d=scene.basic_draws[draw];
         if(d.adaptive_source)dag_kind_cpu[draw]=1u;
+        else if(!raster_cut_enabled(d))dag_kind_cpu[draw]=3u;
         if(d.dag_group!=INVALID) {
             dag_kind_cpu[draw]=2u;
             dag_draw_meta_cpu.push_back(u4(draw,d.dag_group,d.dag_child,d.source_draw));
@@ -419,7 +421,7 @@
         Float3 c=abs(local.xyz());
         Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
             dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
-        return make_float4(bound.xyz(),bound.w+1.e-4f+1.e-5f*max(m,bound.w));
+        return make_float4(bound.x,bound.y,bound.z,bound.w+1.e-4f+1.e-5f*max(m,bound.w));
     };
     auto dag_enqueue_page=[&](UInt page,UInt rank,UInt epoch) {
         UInt prior=pages.request_epochs->atomic(page).exchange(epoch);
@@ -535,7 +537,7 @@
                         dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
                     Float radius=bound.w+1.e-4f+1.e-5f*max(m,bound.w);
                     if_((m<FLT_MAX)&(radius<FLT_MAX),[&]{
-                        keep=in_frustum(make_float4(bound.xyz(),radius),eye,fwd,right,up);
+                        keep=in_frustum(make_float4(bound.x,bound.y,bound.z,radius),eye,fwd,right,up);
                     });
                 });
                 if_(keep,[&]{
