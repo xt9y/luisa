@@ -12096,6 +12096,7 @@ struct Chunk {
     // Nonempty only for synthetic HLOD parents. Leaf chunks remain the
     // authoritative placement records; a parent is never drawn with its children.
     std::vector<uint> world_children;
+    std::vector<uint> archive_root_meshes;
     std::span<const ChunkInstance> instances_view() const noexcept {
         return mapped_instances.empty() ? std::span<const ChunkInstance>{instances} : mapped_instances;
     }
@@ -13261,10 +13262,16 @@ struct Residency {
         for (uint page : old) refresh_priority(page);
         for (uint page : last_world_requests) refresh_priority(page);
     }
-    void request_world_mesh(uint mesh, std::vector<uint> &requested) const {
+    bool request_world_mesh(uint mesh, std::vector<uint> &requested) const {
         const auto &a = scene.assets[mesh];
+        bool ready = true;
         for (const auto &level : a.root_group_levels)
-            for (uint group : level) requested.push_back(a.page_base + group);
+            for (uint group : level) {
+                const uint page = a.page_base + group;
+                if (!pinned(page)) requested.push_back(page);
+                ready = ready && offsets[page] != INVALID;
+            }
+        return ready;
     }
 
     void prefetch_near(double x, double y, double z, float size)
@@ -17986,39 +17993,56 @@ static auto setup(
                 std::isfinite(query_radius) && query_radius < 1.e12;
             if (!scene.world_roots.empty()) {
                 std::vector<uint> wanted_roots;
-                auto traverse_world = [&](auto &self, uint id) -> void {
+                auto request_proxy = [&](const Chunk &node) {
+                    bool ready = true;
+                    for (const auto &part : scene.assemblies[node.aggregate_assembly].proxy_parts)
+                        if (!pages.request_world_mesh(part.mesh, wanted_roots)) ready = false;
+                    return ready;
+                };
+                auto traverse_world = [&](auto &self, uint id, bool need_ready) -> bool {
                     const auto &node = scene.chunks[id];
                     const auto &bounds = shared_chunk_bounds_cpu[id];
-                    if (!node.has_bounds || !sphere_in_frustum_cpu(camera_frustum, bounds)) return;
+                    if (!node.has_bounds || !sphere_in_frustum_cpu(camera_frustum, bounds)) return true;
                     if (limit_square && (node.hi.x < center_x-half || node.lo.x > center_x+half ||
-                        node.hi.z < center_z-half || node.lo.z > center_z+half)) return;
+                        node.hi.z < center_z-half || node.lo.z > center_z+half)) return true;
                     if (node.world_children.empty()) {
+                        const size_t before = visible_chunks.size();
                         consider_chunk(id);
-                        return;
+                        if (!need_ready || visible_chunks.size() == before) return true;
+                        if (visible_chunks.back().aggregate) return request_proxy(node);
+                        bool ready = true;
+                        for (uint mesh : node.archive_root_meshes)
+                            if (!pages.request_world_mesh(mesh, wanted_roots)) ready = false;
+                        return ready;
                     }
-                    // Select a complete parent or its descendants, never both.
-                    // Root pages are requested before publication of the cut.
                     const float x = camera.position[0], y = camera.position[1], z = camera.position[2];
                     const float dx = std::max({node.lo.x-x, x-node.hi.x, 0.f});
                     const float dy = std::max({node.lo.y-y, y-node.hi.y, 0.f});
                     const float dz = std::max({node.lo.z-z, z-node.hi.z, 0.f});
                     const float distance = std::sqrt(dx*dx+dy*dy+dz*dz);
-                    const bool eligible = node.aggregate_assembly != INVALID &&
+                    const bool has_proxy = node.aggregate_assembly != INVALID;
+                    const bool eligible = has_proxy &&
                         distance >= std::max(8.f, scene.spatial_chunk_size * .5f) &&
                         projected_error_cpu(bounds, node.aggregate_error, camera, height) <=
                             lod_pixels * world_lod_scale * std::clamp(distance / 64.f, 1.f, 16.f);
-                    if (eligible) {
-                        const auto &a = scene.assemblies[node.aggregate_assembly];
-                        for (const auto &part : a.proxy_parts)
-                            pages.request_world_mesh(part.mesh, wanted_roots);
-                        // Parent roots are permanently resident within the
-                        // explicit 8 MiB world-root budget.
+                    if (eligible && request_proxy(node)) {
                         consider_chunk(id, true);
-                        return;
+                        return true;
                     }
-                    for (uint child : node.world_children) self(self, child);
+                    const auto begin = visible_chunks.size();
+                    bool children_ready = true;
+                    for (uint child : node.world_children)
+                        if (!self(self, child, need_ready || has_proxy)) children_ready = false;
+                    // Keep a complete coarse cut while the replacement roots
+                    // arrive. Never submit the parent and descendants together.
+                    if (!children_ready && has_proxy && request_proxy(node)) {
+                        visible_chunks.resize(begin);
+                        consider_chunk(id, true);
+                        return true;
+                    }
+                    return children_ready;
                 };
-                for (uint root : scene.world_roots) traverse_world(traverse_world, root);
+                for (uint root : scene.world_roots) traverse_world(traverse_world, root, false);
                 pages.set_world_requests(std::move(wanted_roots));
             } else if (use_spatial_index) {
                 const double size = shared_spatial_chunk_size;
