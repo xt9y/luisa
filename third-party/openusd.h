@@ -63,6 +63,12 @@ inline bool intersects(const Region &region, const PlacementBounds &b)
         : dx * dx + dz * dz <= double(region.radius) * region.radius;
 }
 using BoundsReceiver = std::function<void(const PlacementBounds &)>;
+struct ImportObserver {
+    // done/total are actual source groups, not elapsed-time estimates.
+    std::function<void(const char *, uint64_t, uint64_t, uint64_t, uint64_t)> progress;
+    // phase 0: discovered, 1: compiled, 2: no geometry.
+    std::function<void(double, double, unsigned)> placement;
+};
 class RegionalReader {
     struct Impl;
     std::shared_ptr<Impl> _impl;
@@ -76,7 +82,8 @@ public:
                 const AssemblyInstanceReceiver &assembly_instance_receiver,
                 const BoundsReceiver &bounds_receiver = {},
                 const Region *exclude = nullptr,
-                const std::function<void()> &checkpoint = {});
+                const std::function<void()> &checkpoint = {},
+                const ImportObserver *observer = nullptr);
 };
 void register_plugins(const char *executable);
 }
@@ -794,7 +801,8 @@ namespace openusd
             const BoundsReceiver *bounds_receiver = nullptr,
             const Region *exclude = nullptr,
             StageIndex *stage_index = nullptr,
-            const std::function<void()> *checkpoint = nullptr)
+            const std::function<void()> *checkpoint = nullptr,
+            const ImportObserver *observer = nullptr)
         {
             auto check_cancel = [&] {
                 if (checkpoint && *checkpoint) (*checkpoint)();
@@ -827,6 +835,14 @@ namespace openusd
                 {UsdGeomTokens->default_, UsdGeomTokens->render,
                  UsdGeomTokens->proxy, UsdGeomTokens->guide}, true, true);
 
+            uint64_t groups_done = 0u, groups_total = 0u;
+            auto report = [&](const char *phase, uint64_t done = 0u, uint64_t total = 0u) {
+                if (observer && observer->progress) observer->progress(phase, groups_done, groups_total, done, total);
+            };
+            auto observe = [&](const GfMatrix4d &world, unsigned phase) {
+                if (observer && observer->placement) observer->placement(world[3][0], world[3][2], phase);
+            };
+            report("Indexing USD stage");
             StageIndex local_index;
             auto &index = stage_index ? *stage_index : local_index;
             if (!index.traversed) {
@@ -855,8 +871,12 @@ namespace openusd
                 index.traversed = true;
             }
 
+            groups_total = index.meshes.size() + index.instancers.size();
+            report("Importing meshes");
             for (const UsdPrim &prim : index.meshes) {
                 check_cancel();
+                ++groups_done;
+                if ((groups_done & 31u) == 0u) report("Importing meshes");
                 UsdPrim sourcePrim = prim.IsInstanceProxy() ? prim.GetPrimInPrototype() : prim;
                 UsdGeomMesh sourceMesh(sourcePrim);
                 if (!sourceMesh)
@@ -869,17 +889,21 @@ namespace openusd
                         bounds.ComputeUntransformedBound(prim).ComputeAlignedRange(), world);
                     if (!selected(region, exclude, placement)) continue;
                 }
+                observe(world, 0u);
+                const auto before = emitted_instances;
                 auto meshIds = import_mesh_and_deliver(
                     sourceMesh, data, materialCache, meshCache, mesh_receiver);
                 if (bounds_receiver && *bounds_receiver) (*bounds_receiver)(placement);
                 add_instance(data, meshIds, world,
                     instance_receiver, emitted_instances);
+                observe(world, emitted_instances != before ? 1u : 2u);
             }
 
             for (const auto &instancer : index.instancers)
             {
                 check_cancel();
                 const auto instancer_key = instancer.GetPath().GetString();
+                report("Reading point instancer");
                 VtIntArray protoIndices;
                 if (!instancer.GetProtoIndicesAttr().Get(
                         &protoIndices, UsdTimeCode::Default()))
@@ -1090,6 +1114,8 @@ namespace openusd
                     return result;
                 };
 
+                uint64_t processed_points = 0u;
+                report("Importing point instances", 0u, protoIndices.size());
                 std::vector<size_t> candidates;
                 candidates.reserve(std::min(transformBatchSize, protoIndices.size()));
                 auto process_candidates = [&] {
@@ -1114,12 +1140,16 @@ namespace openusd
                             placement = placement_bounds(prototypeBounds[prototypeIndex], world);
                             if (!selected(region, exclude, placement)) continue;
                         }
+                        observe(world, 0u);
+                        const auto before = emitted_instances;
                         ensure_prototype(static_cast<size_t>(prototypeIndex));
                         ++points_per_prototype[prototypeIndex];
                         if (assembly_instance_receiver) {
                             if (assemblyIds[prototypeIndex] ==
-                                std::numeric_limits<uint32_t>::max())
+                                std::numeric_limits<uint32_t>::max()) {
+                                observe(world, 2u);
                                 continue;
+                            }
                             if (bounds_receiver && *bounds_receiver)
                                 (*bounds_receiver)(placement);
                             (*assembly_instance_receiver)(
@@ -1138,8 +1168,12 @@ namespace openusd
                                     instancerWorld * conversion,
                                     instance_receiver, emitted_instances);
                         }
+                        observe(world, emitted_instances != before ? 1u : 2u);
+                        if ((local & 1023u) == 0u) report("Importing point instances", processed_points + local, protoIndices.size());
                     }
+                    processed_points += candidates.size();
                     candidates.clear();
+                    report("Importing point instances", processed_points, protoIndices.size());
                 };
                 size_t tested = 0u;
                 auto feed = [&](size_t i) {
@@ -1153,6 +1187,8 @@ namespace openusd
                 else
                     for (size_t i = 0; i < protoIndices.size(); ++i) feed(i);
                 process_candidates();
+                ++groups_done;
+                report("Importing source groups");
                 if (FILE *stats = debug_usd_stats_file()) {
                     for (size_t i = 0; i < prototypes.size(); ++i) {
                         size_t assets = 0;
@@ -1172,6 +1208,7 @@ namespace openusd
             }
 
             check_cancel();
+            report("Source import complete");
             const bool has_meshes = streaming
                 ? !meshCache.empty() : !data.meshes.empty();
             const bool has_instances = streaming
@@ -1260,14 +1297,15 @@ namespace openusd
                                 const AssemblyInstanceReceiver &assembly_instance_receiver,
                                 const BoundsReceiver &bounds_receiver,
                                 const Region *exclude,
-                                const std::function<void()> &checkpoint)
+                                const std::function<void()> &checkpoint,
+                                const ImportObserver *observer)
     {
         if (!mesh_receiver || !instance_receiver || !assembly_receiver ||
             !assembly_instance_receiver)
             throw std::runtime_error("USD regional receivers must all be provided");
         (void)detail::import_stage(_impl->stage, &mesh_receiver, &instance_receiver,
             &assembly_receiver, &assembly_instance_receiver, &region,
-            &bounds_receiver, exclude, &_impl->index, &checkpoint);
+            &bounds_receiver, exclude, &_impl->index, &checkpoint, observer);
     }
 
     scene::Data load_scene(const char *path)
