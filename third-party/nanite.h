@@ -14755,11 +14755,15 @@ static void build_spatial_chunk_proxies(Scene &scene) {
     }
     workers = std::min(workers, std::max(1u, narrow(candidates.size())));
     const size_t batch_size = size_t(workers);
-    if (scene.load_progress) scene.load_progress("Compiling spatial proxies", 0u, candidates.size());
     size_t processed = 0u;
-    for (size_t first = 0; first < candidates.size(); first += batch_size) {
-        if (scene.spatial_proxy_bytes >= 32u*1024u*1024u) break;
-        const size_t count = std::min(batch_size, candidates.size() - first);
+    // Bound preparation work as well as retained memory. Skipped chunks
+    // use source/prototype Nanite LOD and are never omitted from the scene.
+    constexpr size_t max_proxy_candidates = 256u;
+    const size_t candidate_limit = std::min(candidates.size(), max_proxy_candidates);
+    if (scene.load_progress) scene.load_progress("Compiling bounded spatial proxies", 0u, candidate_limit);
+    for (size_t first = 0; first < candidate_limit; first += batch_size) {
+        if (scene.spatial_proxy_bytes >= 32u*1024u*1024u - 64u*1024u) break;
+        const size_t count = std::min(batch_size, candidate_limit - first);
         std::vector<ChunkProxyBuild> results(count);
         if (workers == 1u || count == 1u) {
             for (size_t i = 0; i < count; ++i)
@@ -14789,7 +14793,7 @@ static void build_spatial_chunk_proxies(Scene &scene) {
         for (size_t i = 0; i < count; ++i)
             publish_chunk_proxy(scene, candidates[first + i], results[i]);
         processed = first + count;
-        if (scene.load_progress) scene.load_progress("Compiling spatial proxies", processed, candidates.size());
+        if (scene.load_progress) scene.load_progress("Compiling bounded spatial proxies", processed, candidate_limit);
     }
     if (!candidates.empty())
         std::fprintf(stderr, "[nanite] bounded spatial proxies: %zu/%zu candidates, %.2f MiB accounted, %u workers\n",
