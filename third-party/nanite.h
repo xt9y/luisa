@@ -16785,15 +16785,15 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         return account(std::move(buffer),MemoryClass::metadata);
     };
     auto scratch_buffer=[&]<class T>(const char *name,size_t count) {
-        auto create=[&]{return gpu.create_buffer<T>(count);};
-        auto buffer=vis.scratch?vis.scratch->get<Buffer<T>>(name,count,count*sizeof(T),vis.previous_scratch.get(),create):
-            create();
+        auto create=[&](size_t capacity){return gpu.create_buffer<T>(capacity);};
+        auto buffer=vis.scratch?vis.scratch->get<Buffer<T>>(name,count,sizeof(T),vis.previous_scratch.get(),create,
+            env_enabled("NANITE_BASIC_GROWABLE_SCRATCH")):create(count);
         return account(std::move(buffer),MemoryClass::scratch);
     };
     auto scratch_indirect=[&](const char *name) {
-        auto create=[&]{return gpu.create_indirect_dispatch_buffer(1u);};
-        using Resource=decltype(create());
-        auto resource=vis.scratch?vis.scratch->get<Resource>(name,1u,0u,vis.previous_scratch.get(),create):create();
+        auto create=[&](size_t){return gpu.create_indirect_dispatch_buffer(1u);};
+        using Resource=decltype(create(1u));
+        auto resource=vis.scratch?vis.scratch->get<Resource>(name,1u,0u,vis.previous_scratch.get(),create):create(1u);
         vis.inventory.add(MemoryKind::indirect,resource.handle(),0u,MemoryClass::scratch);
         return resource;
     };
@@ -17134,9 +17134,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     }
     if(vis.scratch) {
         const auto &r=*vis.scratch;
-        std::fprintf(stderr,"[basic-scratch] reused %zu resources (%.2f MiB), allocated %zu (%.2f MiB)\n",
+        std::fprintf(stderr,"[basic-scratch] reused %zu resources (%.2f MiB), allocated %zu (%.2f MiB), spare %.2f MiB\n",
             r.retained_resources,double(r.retained_bytes)/1048576.,
-            r.allocated_resources,double(r.allocated_bytes)/1048576.);
+            r.allocated_resources,double(r.allocated_bytes)/1048576.,double(r.spare_bytes)/1048576.);
     }
     std::fprintf(stderr,"[basic-memory] nominal GPU %.2f MiB across %zu resources (%zu unpriced indirect buffers)\n",
         double(vis.inventory.total)/1048576.,vis.inventory.resources.size(),vis.inventory.unknown);
@@ -17358,10 +17358,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             diagnostic->has_depth=camera.debug_render_cells!=0u;
             if(diagnostic->has_depth) {
                 commands << gather_depth().dispatch(sample_side*sample_side);
-                commands << sample_depth.copy_to(diagnostic->depth.data());
+                commands << sample_depth.view(0u,sample_side*sample_side).copy_to(diagnostic->depth.data());
             }
-            commands << profile_counts.copy_to(diagnostic->counts.data())
-                     << raster_profile_counts.copy_to(diagnostic->batches.data());
+            commands << profile_counts.view(0u,draw_count).copy_to(diagnostic->counts.data())
+                     << raster_profile_counts.view(0u,raster_batch_count).copy_to(diagnostic->batches.data());
         }
         stream << std::move(commands.commit());
         if(async_measure) {
@@ -17376,8 +17376,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             sum_ms+=ms;max_ms=std::max(max_ms,ms);
             if(++sample_count==120u) {
                 std::vector<uint> counts(draw_count),batch_counts(raster_batch_count);
-                stream << profile_counts.copy_to(counts.data())
-                       << raster_profile_counts.copy_to(batch_counts.data()) << synchronize();
+                stream << profile_counts.view(0u,draw_count).copy_to(counts.data())
+                       << raster_profile_counts.view(0u,raster_batch_count).copy_to(batch_counts.data()) << synchronize();
                 uint64_t drawn=0u,visible_instances=0u;
                 for(uint i=0u;i<draw_count;++i)visible_instances+=counts[i];
                 for(uint i=0u;i<raster_batch_count;++i)drawn+=raster_triangle_cost[i]*batch_counts[i];
