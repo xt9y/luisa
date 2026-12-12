@@ -16677,6 +16677,8 @@ static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
 }
 
 
+#include "nanite-basic-hierarchy-programs.inl"
+
 /* Exact source geometry, with conservative visibility independent of chunk membership. */
 static std::function<void(const nanite_camera &, float, float, uint32_t, float)>
 setup_basic(const Scene &scene, lcompute::Device &gpu,
@@ -17003,6 +17005,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
            (const nanite_camera &camera, float lod_pixels, float, uint32_t, float) mutable {
         (void)visibility_resources;
         (void)compact_resources;
+        (void)hierarchy_programs; // keep the shared executable directory alive
         ++diagnostic_frame;
         if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
@@ -17149,15 +17152,16 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             commands << prepare_cuts().dispatch(draw_count);
         }
         if(culling) {
-            commands << reset_draws().dispatch(draw_count);
-            commands << reset_blocks().dispatch(hierarchy_level_count);
+            commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
+            commands << reset_blocks(active_block_count,hierarchy_counts,hierarchy_queue,hierarchy_level_count,hierarchy_root).dispatch(hierarchy_level_count);
             for(uint level=hierarchy_level_count;level-- >0u;) {
                 const uint next_first=level?hierarchy_levels[level-1u].x:0u;
-                commands << prepare_hierarchy(hierarchy_dispatch,level).dispatch(1u);
-                commands << cull_blocks(level,hierarchy_levels[level].x,next_first,eye,fwd,right,up,volume_center,volume_inv)
+                commands << prepare_hierarchy(hierarchy_dispatch,hierarchy_counts,level).dispatch(1u);
+                commands << cull_blocks(hierarchy_counts,hierarchy_queue,coarse_bounds,node_meta,active_block_count,active_blocks,
+                    level,hierarchy_levels[level].x,next_first,eye,fwd,right,up,volume_center,volume_inv)
                     .dispatch(hierarchy_dispatch,0u,1u);
             }
-            commands << prepare_visible_blocks(visible_dispatch).dispatch(1u);
+            commands << prepare_visible_blocks(visible_dispatch,active_block_count).dispatch(1u);
             commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
                 prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
         }
@@ -17183,7 +17187,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     commands << compact_scatter().dispatch(compact_dispatch,0u,1u);
                     draw(true);
                 }
-                commands << reset_draws().dispatch(draw_count);
+                commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
                 commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
                 refine_dag();
                 commands << prepare_raster_batches().dispatch(raster_batch_count);

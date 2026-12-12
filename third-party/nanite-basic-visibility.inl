@@ -234,22 +234,8 @@
     auto active_blocks=gpu.create_buffer<uint>(block_count);
     auto active_block_count=gpu.create_buffer<uint>(1u);
     auto visible_dispatch=gpu.create_indirect_dispatch_buffer(1u);
-    auto reset_blocks=gpu.compile<1>([&] {
-        UInt i=dispatch_id().x;
-        if_(i>=hierarchy_level_count,[&]{return_();});
-        if_(i==0u,[&]{active_block_count->write(0u,0u);});
-        Bool root=i==hierarchy_level_count-1u;
-        hierarchy_counts->write(i,cast<uint>(root));
-        if_(root,[&]{hierarchy_queue->write(hierarchy_root,hierarchy_root);});
-    });
-    auto prepare_hierarchy=gpu.compile<1>([&](IndirectDispatchBufferVar args,UInt level) {
-        UInt n=hierarchy_counts->read(level);
-        UInt groups=n/64u+cast<uint>((n%64u)!=0u);
-        set_indirect_candidate_blocks64(args,groups);
-    });
-    auto prepare_visible_blocks=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
-        set_indirect_candidate_blocks64(args,active_block_count->read(0u));
-    });
+    auto hierarchy_programs=acquire_basic_hierarchy_programs(gpu);
+    auto [reset_draws,reset_blocks,prepare_hierarchy,prepare_visible_blocks,cull_blocks]=*hierarchy_programs;
     auto deferred=gpu.create_buffer<uint>(input_count);
     std::vector<uint4> mip_cpu;
     // A conservative 2x2 maximum-depth base saves the full-resolution
@@ -322,41 +308,7 @@
         });
         return hidden;
     };
-    auto reset_draws=gpu.compile<1>([&] {
-        UInt i=dispatch_id().x;
-        if_(i>=draw_count,[&]{return_();});
-        draw_args->write(i*4u+1u,0u);
-    });
-    // Two conservative lower bounds on the normalized distance from the
-    // ellipsoid to a bounding sphere. Never use (axes + radius) as an
-    // ellipsoid approximation: it can reject real intersections.
-    auto in_render_volume=[](Float4 b,Float4 center,Float4 inv) {
-        Float3 delta=abs(b.xyz()-center.xyz());
-        Float r=max(b.w,0.f);
-        Float3 nearest=max(delta-r,make_float3(0.f))*inv.xyz();
-        Float normalized=length(delta*inv.xyz());
-        Float reach=r*max(inv.x,max(inv.y,inv.z));
-        return !( (dot(nearest,nearest)>1.00001f) |
-                  (normalized>1.00001f+reach) );
-    };
-    auto cull_blocks=gpu.compile<2>([&](UInt level,UInt first,UInt next_first,
-        Float4 eye,Float4 fwd,Float4 right,Float4 up,Float4 volume_center,Float4 volume_inv) {
-        set_block_size(64u,1u,1u);
-        UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
-        if_(i>=hierarchy_counts->read(level),[&]{return_();});
-        UInt node=hierarchy_queue->read(first+i);
-        Float4 bound=coarse_bounds->read(node);
-        if_(!in_render_volume(bound,volume_center,volume_inv)|!in_frustum(bound,eye,fwd,right,up),[&]{return_();});
-        UInt2 meta=node_meta->read(node);
-        if_(meta.x==INVALID,[&]{
-            UInt slot=active_block_count->atomic(0u).fetch_add(1u);
-            active_blocks->write(slot,meta.y);
-        }).else_([&]{
-            UInt slot=hierarchy_counts->atomic(level-1u).fetch_add(meta.y);
-            for(auto j:dynamic_range(meta.y))
-                hierarchy_queue->write(next_first+slot+j,meta.x+j);
-        });
-    });
+    auto in_render_volume=basic_in_render_volume;
     auto emit_instance=[&](UInt draw,UInt id) {
         UInt slot=draw_args->atomic(draw*4u+1u).fetch_add(1u);
         instance_ids->write(draw_base->read(draw)+slot,id);
