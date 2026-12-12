@@ -16736,6 +16736,7 @@ static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
 
 
 #include "nanite-basic-hierarchy-programs.inl"
+#include "nanite-basic-spatial.inl"
 
 /* Exact source geometry, with conservative visibility independent of chunk membership. */
 static std::function<void(const nanite_camera &, float, float, uint32_t, float)>
@@ -16824,6 +16825,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     require(raster_triangle_capacity<=uint64_t(INVALID)/3u,"Basic raster triangle range exceeded");
     triangle_runs.reserve(records.size());
     uint64_t submitted_triangles=0u,padded_triangles=0u;
+    const bool stable_bvh=env_enabled("NANITE_BASIC_STABLE_BVH")&&
+        !env_enabled("NANITE_BASIC_REFERENCE")&&
+        std::isfinite(scene.spatial_chunk_size)&&scene.spatial_chunk_size>0.f;
     for(uint draw=0u;draw<scene.basic_draws.size();++draw) {
         const auto &d=scene.basic_draws[draw];
         require(d.source_draw<=draw,"Invalid source cut");
@@ -16859,11 +16863,28 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             return std::array<double,3>{std::floor(double(b.x)/scene.spatial_chunk_size),
                 std::floor(double(b.y)/scene.spatial_chunk_size),std::floor(double(b.z)/scene.spatial_chunk_size)};
         };
+        auto tile_key=[&](uint id) {
+            const auto &b=scene.basic_instance_bounds[id];
+            const double size=double(scene.spatial_chunk_size)*4.;
+            return std::array<double,3>{std::floor(double(b.x)/size),
+                std::floor(double(b.y)/size),std::floor(double(b.z)/size)};
+        };
         std::sort(ordered.begin(),ordered.end(),[&](uint a,uint b){
-            const auto ka=key(a),kb=key(b);return ka==kb?a<b:ka<kb;
+            if(stable_bvh) {
+                const auto ta=tile_key(a),tb=tile_key(b);
+                if(ta!=tb)return ta<tb;
+            }
+            const auto ka=key(a),kb=key(b);
+            if(ka!=kb)return ka<kb;
+            if(stable_bvh&&vis.instance_lease) {
+                const auto sa=vis.instance_lease->slots[a],sb=vis.instance_lease->slots[b];
+                if(sa!=sb)return sa<sb;
+            }
+            return a<b;
         });
-        for(size_t begin=0;begin<ordered.size();begin+=64u) {
-            const size_t end=std::min(ordered.size(),begin+64u);
+        const auto ranges=basic_tile_blocks(ordered.size(),
+            [&](size_t i){return tile_key(ordered[i]);},stable_bvh);
+        for(const auto &[begin,end]:ranges) {
             const uint block=narrow(block_bounds.size());
             block_ranges_cpu.push_back(u2(narrow(source_cpu.size()),narrow(end-begin)));
             std::array<double,3> lo,hi;

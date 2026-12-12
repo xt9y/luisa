@@ -30,8 +30,17 @@
             code|=((q[axis]>>bit)&1u)<<(bit*3u+axis);
         return code;
     };
-    std::vector<uint> spatial_keys(block_count);
-    for(uint i=0u;i<block_count;++i)spatial_keys[i]=morton(i);
+    std::vector<uint64_t> spatial_keys(block_count);
+    bool anchored=stable_bvh;
+    if(anchored)for(uint i=0u;i<block_count;++i) {
+        const auto &b=block_bounds[i];
+        if(!basic_world_morton(b.x,b.y,b.z,scene.spatial_chunk_size,spatial_keys[i])) {
+            anchored=false;break;
+        }
+    }
+    if(!anchored)for(uint i=0u;i<block_count;++i)spatial_keys[i]=morton(i);
+    if(stable_bvh)std::fprintf(stderr,"[basic-bvh] %u blocks, %s Morton ordering\n",
+        block_count,anchored?"world-anchored":"relative fallback");
     std::sort(spatial_order.begin(),spatial_order.end(),[&](uint a,uint b){
         return spatial_keys[a]==spatial_keys[b]?a<b:spatial_keys[a]<spatial_keys[b];
     });
