@@ -713,7 +713,9 @@ namespace renderer
                 ImGui::Text("Resident pages: %zu / %zu",pages.resident_pages.size(),pages.scene.pages.size());
                 const auto &vis=init::NANITE->renderer->vis;
                 if(vis.basic_stats_valid) {
-                    ImGui::Text("Submitted triangles: %llu",(unsigned long long)vis.basic_submitted_triangles);
+                    ImGui::Text(nanite_detail::env_enabled("NANITE_BASIC_COMPACT_RASTER")?
+                        "Candidate triangles: %llu":"Submitted triangles: %llu",
+                        (unsigned long long)vis.basic_submitted_triangles);
                     ImGui::Text("Selected instance cuts: %llu",(unsigned long long)vis.basic_visible_instances);
                 }
                 ImGui::Text("Frame time: %.2f ms",1000.f/std::max(ImGui::GetIO().Framerate,1.f));
