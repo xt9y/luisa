@@ -718,6 +718,30 @@ namespace renderer
             if(init::NANITE->renderer) {
                 const auto &pages=init::NANITE->renderer->pages;
                 ImGui::Text("Resident pages: %zu / %zu",pages.resident_pages.size(),pages.scene.pages.size());
+                if(pages.virtual_lease) {
+                    const auto &arena=*pages.virtual_lease->arena;
+                    uint used=0u,capacity=0u,reserve=0u;
+                    size_t allocations=0u,roots=0u;
+                    {
+                        std::lock_guard lock(arena.mutex);
+                        capacity=arena.capacity;
+                        used=capacity-arena.available;
+                        reserve=arena.transition_reserve;
+                        allocations=arena.live.size();
+                        roots=arena.ready_roots.size();
+                    }
+                    constexpr double mib=sizeof(luisa::uint4)/1048576.;
+                    char memory[128];
+                    std::snprintf(memory,sizeof(memory),"%.1f / %.1f MiB allocated",
+                        double(used)*mib,double(capacity)*mib);
+                    ImGui::TextUnformatted("Shared packed geometry arena");
+                    ImGui::ProgressBar(capacity?float(used)/float(capacity):0.f,
+                        ImVec2(-1.f,0.f),memory);
+                    ImGui::Text("Transition reserve: %.1f MiB | free: %.1f MiB",
+                        double(reserve)*mib,double(capacity-used)*mib);
+                    ImGui::Text("Unique allocations: %zu | cached roots: %zu",allocations,roots);
+                    ImGui::Text("Retiring page ranges: %zu",pages.virtual_lease->retired.size());
+                }
                 const auto &vis=init::NANITE->renderer->vis;
                 if(vis.basic_stats_valid) {
                     ImGui::Text(nanite_detail::env_enabled("NANITE_BASIC_COMPACT_RASTER")?
