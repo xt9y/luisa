@@ -14050,13 +14050,21 @@ void main() {
     uint triangle = uint(gl_VertexIndex) / 3u;
     uint corner = uint(gl_VertexIndex) % 3u;
 #if NANITE_BASIC_CELLS
-    // A draw covers all clusters of a prototype, instanced once per
-    // placement. No expanded per-instance cluster records are necessary.
-    // firstVertex in each indirect command selects an exact triangle
-    // range. No padded clusters, per-draw uniforms or baseInstance feature.
-    uint triangle_id = bucket_offsets.values[camera.padding.x + triangle];
-    uint raster_index = triangle_id / 128u;
-    triangle = triangle_id % 128u;
+    // Resolve the exact triangle stream from a compact run directory.
+    // One run per cluster, one directory entry per 64 triangles. The
+    // second directory entry bounds the search, even for tiny clusters.
+    uint block = triangle >> 6u;
+    uint lo = bucket_offsets.values[camera.padding.y + block];
+    uint hi = bucket_offsets.values[camera.padding.y + block + 1u];
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo + 1u) >> 1u);
+        uint start = bucket_offsets.values[camera.padding.x + mid * 2u];
+        if (start <= triangle) lo = mid;
+        else hi = mid - 1u;
+    }
+    uint run = camera.padding.x + lo * 2u;
+    uint raster_index = bucket_offsets.values[run + 1u];
+    triangle -= bucket_offsets.values[run];
 #else
 #if NANITE_INDIRECT_BASE_INSTANCE
     uint raster_index = uint(gl_InstanceIndex);
@@ -16251,7 +16259,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         require(info.x>0u&&info.x<=LANES,"Invalid source cluster size");
         records.push_back(u4(c.x,0u,info.x,c.y));
     }
-    std::vector<uint> instances,source_cpu,args,triangles,draw_base_cpu,cut_count_cpu,cut_kind_cpu;
+    std::vector<uint> instances,source_cpu,args,draw_base_cpu,cut_count_cpu,cut_kind_cpu;
+    std::vector<uint2> triangle_runs;
+    uint64_t triangle_count=0u;
     std::vector<float> cut_error_cpu;
     std::vector<uint2> instance_meta;
     std::vector<float4> block_bounds;
@@ -16269,7 +16279,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     for(const auto &d:scene.basic_draws)if(raster_cut_enabled(d))
         raster_triangle_capacity+=d.triangles;
     require(raster_triangle_capacity<=uint64_t(INVALID)/3u,"Basic raster triangle range exceeded");
-    triangles.reserve(size_t(raster_triangle_capacity));
+    triangle_runs.reserve(records.size());
     uint64_t submitted_triangles=0u,padded_triangles=0u;
     for(uint draw=0u;draw<scene.basic_draws.size();++draw) {
         const auto &d=scene.basic_draws[draw];
@@ -16282,14 +16292,17 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         cut_kind_cpu.push_back(d.kind);
         require(uint64_t(d.first_cluster)+d.cluster_count<=records.size(),"Invalid basic draw range");
         const bool raster_enabled=raster_cut_enabled(d);
-        require(!raster_enabled||(uint64_t(triangles.size())+d.triangles)*3u<=INVALID,"Basic draw vertex range exceeded");
-        const uint first_vertex=narrow(triangles.size()*3u);
+        require(!raster_enabled||(triangle_count+d.triangles)*3u<=INVALID,"Basic draw vertex range exceeded");
+        const uint first_vertex=narrow(triangle_count*3u);
         const uint instance_offset=narrow(instances.size());
         for(uint i=d.first_cluster;i<d.first_cluster+d.cluster_count;++i) {
             records[i].y=instance_offset;
-            if(raster_enabled)for(uint t=0;t<records[i].z;++t)triangles.push_back(i*LANES+t);
+            if(raster_enabled) {
+                triangle_runs.push_back(u2(narrow(triangle_count),i));
+                triangle_count+=records[i].z;
+            }
         }
-        args.push_back(narrow(triangles.size()*3u-first_vertex));
+        args.push_back(narrow(triangle_count*3u-first_vertex));
         args.push_back(original?narrow(source.instances.size()):0u);
         args.push_back(first_vertex);args.push_back(0u);
         draw_base_cpu.push_back(instance_offset);
@@ -16412,11 +16425,28 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     }
     const uint raster_batch_count=narrow(raster_batch_meta_cpu.size());
     const uint split_batch_count=narrow(split_batch_ids.size());
-    require(uint64_t(instances.size())+triangles.size()<=INVALID,"Basic raster address range exceeded");
+    require(triangle_count==raster_triangle_capacity&&!triangle_runs.empty(),"Invalid compact triangle stream");
+    const uint64_t directory_count=(triangle_count+63u)/64u+1u;
+    require(uint64_t(instances.size())+uint64_t(triangle_runs.size())*2u+directory_count<=INVALID,
+            "Basic raster address range exceeded");
     const uint triangle_offset=narrow(instances.size());
     const uint input_count=narrow(source_cpu.size());
     auto source_instances=upload(gpu,upload_stream,source_cpu);
-    instances.insert(instances.end(),triangles.begin(),triangles.end());
+    instances.reserve(instances.size()+triangle_runs.size()*2u+size_t(directory_count));
+    for(auto run:triangle_runs) {
+        instances.push_back(run.x);instances.push_back(run.y);
+    }
+    const uint directory_offset=narrow(instances.size());
+    size_t cursor=0u;
+    for(uint64_t block=0u;block<directory_count;++block) {
+        const uint64_t t=block*64u;
+        while(cursor+1u<triangle_runs.size()&&triangle_runs[cursor+1u].x<=t)++cursor;
+        instances.push_back(narrow(cursor));
+    }
+    const uint64_t compact_words=uint64_t(triangle_runs.size())*2u+directory_count;
+    std::fprintf(stderr,"[basic] triangle directory: %llu words instead of %llu (%.2f MiB vs %.2f MiB)\n",
+        (unsigned long long)compact_words,(unsigned long long)triangle_count,
+        double(compact_words)*4./1048576.,double(triangle_count)*4./1048576.);
     const uint draw_count=narrow(args.size()/4u);
     auto raster_list=upload(gpu,upload_stream,records);
     auto instance_ids=upload(gpu,upload_stream,instances);
@@ -16429,7 +16459,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         raster_batch_count,split_batch_count,double(extra_slots)*sizeof(uint)/1048576.);
     std::fprintf(stderr,"[basic] %u draws in one render pass; %llu source triangles/frame; %llu padded triangles eliminated; %zu unique triangle IDs\n",
         draw_count,(unsigned long long)submitted_triangles,
-        (unsigned long long)(padded_triangles-submitted_triangles),triangles.size());
+        (unsigned long long)(padded_triangles-submitted_triangles),size_t(triangle_count));
     std::array<uint,4> count_values{narrow(records.size()),narrow(records.size()),0u,0u};
     std::array<uint,38> debug_values{};
     upload_stream << vis.counts.copy_from(count_values.data())
@@ -16557,6 +16587,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             constants.width = width;
             constants.height = height;
             constants.padding[0] = triangle_offset;
+            constants.padding[1] = directory_offset;
             auto launcher = raster_shader->launcher();
             auto bindings = raster_shader->bindings();
             for (uint i = 0u; i < bindings.size(); ++i) {
