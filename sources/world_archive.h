@@ -657,14 +657,17 @@ namespace world_archive {
             candidates.push_back({mesh.page_base,records.size(),mesh.clusters});
             return meshes.emplace(id,mesh).first->second;
         };
-        const int64_t r=axes[0]?int64_t(axes[0])+1:radius;
-        const std::array<int64_t,3> lo{center[0]-r,center[1]-(axes[1]?int64_t(axes[1])+1:r),center[2]-(axes[2]?int64_t(axes[2])+1:r)};
-        auto it=std::lower_bound(archive->cells.begin(),archive->cells.end(),lo,
-            [](const BasicCellRecord &a,const auto &b){return a.cell<b;});
-        for(;it!=archive->cells.end()&&it->cell[0]<=center[0]+r;++it) {
+        // Visit just the authoritative selected cells, not every occupied
+        // cell in the X slab. Regional packs can contain empty cache keys.
+        std::vector<BasicCell> full_selection;
+        if(selection.complete_world)
+            full_selection=select_cells(*archive,center,radius,axes,{},checkpoint).active;
+        auto consume_cell=[&](const BasicCell &key) {
+            if(!stream_cell_intersects(key,center,radius,axes))return;
+            const auto it=std::lower_bound(archive->cells.begin(),archive->cells.end(),key,
+                [](const BasicCellRecord &record,const BasicCell &cell){return record.cell<cell;});
+            if(it==archive->cells.end()||it->cell!=key)return;
             const auto &cell=it->cell;
-            if(!selection.complete_world&&!selection.cells.count(cell))continue;
-            if(!stream_cell_intersects(cell,center,radius,axes))continue;
             if(checkpoint)checkpoint();
             ++cell_count;
             s.basic_occupied_cells.push_back(cell);
@@ -756,7 +759,9 @@ namespace world_archive {
             const auto max=min+luisa::make_float3(size);
             s.lo=luisa::make_float3(std::min(s.lo.x,min.x),std::min(s.lo.y,min.y),std::min(s.lo.z,min.z));
             s.hi=luisa::make_float3(std::max(s.hi.x,max.x),std::max(s.hi.y,max.y),std::max(s.hi.z,max.z));
-        }
+        };
+        if(selection.complete_world)for(const auto &cell:full_selection)consume_cell(cell);
+        else for(const auto &cell:selection.cells)consume_cell(cell);
         }
         std::sort(s.basic_occupied_cells.begin(),s.basic_occupied_cells.end());
         s.basic_occupied_cells.erase(std::unique(s.basic_occupied_cells.begin(),s.basic_occupied_cells.end()),s.basic_occupied_cells.end());
