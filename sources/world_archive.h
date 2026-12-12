@@ -489,6 +489,62 @@ namespace world_archive {
         std::set<BasicCell> cells; // authoritative cache entries for this batch
         bool complete_world=false; // sparse directory: absent cells are empty
     };
+    // These identities belong to the immutable archive mapping, not to an
+    // extracted snapshot. Page offsets are unique within that mapping.
+    struct StablePageID {
+        uint64_t offset{};
+        bool operator==(const StablePageID &) const = default;
+    };
+    struct StablePlacementID {
+        uint32_t asset{};
+        std::array<float,12> transform{};
+        bool operator==(const StablePlacementID &) const = default;
+    };
+    struct CellDelta {
+        std::vector<BasicCell> active,entering,leaving;
+        size_t retained{};
+    };
+    inline CellDelta select_cells(const BasicArchive &archive,BasicCell center,
+            uint32_t radius,BasicAxes axes,std::span<const BasicCell> previous={},
+            const std::function<void()> &checkpoint={}) {
+        CellDelta result;
+        const int64_t rx=axes[0]?int64_t(axes[0])+1:radius;
+        const int64_t ry=axes[1]?int64_t(axes[1])+1:radius;
+        const int64_t rz=axes[2]?int64_t(axes[2])+1:radius;
+        // Seek to each occupied X/Y row, skipping distant Z ranges. Do not
+        // enumerate empty cells or scan the full X slab on thin ellipsoids.
+        auto seek=[&](auto first,BasicCell key) {
+            return std::lower_bound(first,archive.cells.end(),key,
+                [](const BasicCellRecord &a,const BasicCell &b){return a.cell<b;});
+        };
+        auto it=seek(archive.cells.begin(),{center[0]-rx,center[1]-ry,center[2]-rz});
+        while(it!=archive.cells.end()&&it->cell[0]<=center[0]+rx) {
+            if(checkpoint)checkpoint();
+            const auto c=it->cell;
+            if(c[1]<center[1]-ry) {
+                it=seek(it,{c[0],center[1]-ry,center[2]-rz});continue;
+            }
+            if(c[1]>center[1]+ry) {
+                it=seek(it,{c[0]+1,center[1]-ry,center[2]-rz});continue;
+            }
+            if(c[2]<center[2]-rz) {
+                it=seek(it,{c[0],c[1],center[2]-rz});continue;
+            }
+            if(c[2]>center[2]+rz) {
+                it=seek(it,{c[0],c[1]+1,center[2]-rz});continue;
+            }
+            if(stream_cell_intersects(c,center,radius,axes))result.active.push_back(c);
+            ++it;
+        }
+        // Both inputs are sorted unique cell keys. A delta is independent
+        // of any compact renderer-local instance or page numbering.
+        std::set_difference(result.active.begin(),result.active.end(),previous.begin(),previous.end(),
+            std::back_inserter(result.entering));
+        std::set_difference(previous.begin(),previous.end(),result.active.begin(),result.active.end(),
+            std::back_inserter(result.leaving));
+        result.retained=result.active.size()-result.entering.size();
+        return result;
+    }
     inline BasicSnapshot extract_basic(const std::vector<BasicSelection> &selections,
             std::array<int64_t,3> center,uint32_t radius,float chunk_size,
             const nanite_config &config,const std::function<void()> &checkpoint={},BasicAxes axes={}) {
