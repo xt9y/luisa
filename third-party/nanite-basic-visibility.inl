@@ -260,10 +260,10 @@
         mw=(mw+1u)/2u;mh=(mh+1u)/2u;scale*=2u;
     }
     const uint mip_count=narrow(mip_cpu.size());
-    auto mip_info=upload(gpu,upload_stream,mip_cpu);
+    auto mip_info=vis.basic_frame?vis.basic_frame->mip_info:upload(gpu,upload_stream,mip_cpu);
     require(!vis.basic_frame||vis.basic_frame->hzb_words==mip_words,"Shared HZB size mismatch");
     auto hzb=vis.basic_frame?vis.basic_frame->hzb:gpu.create_buffer<uint>(mip_words);
-    auto hzb_base=gpu.compile<2>([&] {
+    auto hzb_base=vis.basic_frame?vis.basic_frame->hzb_base_shader:gpu.compile<2>([&] {
         UInt2 xy=dispatch_id().xy();
         UInt4 dst=mip_info->read(0u);
         if_((xy.x>=dst.y)|(xy.y>=dst.z),[&]{return_();});
@@ -274,7 +274,7 @@
         }
         hzb->write(xy.y*dst.y+xy.x,value);
     });
-    auto hzb_reduce=gpu.compile<2>([&](UInt level) {
+    auto hzb_reduce=vis.basic_frame?vis.basic_frame->hzb_reduce_shader:gpu.compile<2>([&](UInt level) {
         UInt4 src=mip_info->read(level-1u),dst=mip_info->read(level);
         UInt2 xy=dispatch_id().xy();
         if_((xy.x>=dst.y)|(xy.y>=dst.z),[&]{return_();});

@@ -14033,8 +14033,12 @@ struct Residency {
 struct BasicFrameTargets {
     const uint width,height,hzb_words;
     lcompute::Buffer<uint> depth,id,hzb;
+    lcompute::Buffer<uint4> mip_info;
     lcompute::Image<uint> target;
     lcompute::DepthBuffer attachment;
+    lcompute::Shader1D<> clear_shader,resolve_shader;
+    lcompute::Shader2D<> hzb_base_shader;
+    lcompute::Shader2D<uint> hzb_reduce_shader;
     static uint mip_words(uint w,uint h) {
         uint result=0u;
         do {
@@ -14043,13 +14047,59 @@ struct BasicFrameTargets {
         } while(w!=1u||h!=1u);
         return result;
     }
-    BasicFrameTargets(lcompute::Device &gpu,uint w,uint h):
+    BasicFrameTargets(lcompute::Device &gpu,lcompute::Stream &upload_stream,uint w,uint h):
         width(w),height(h),hzb_words(mip_words(w,h)),
         depth(gpu.create_buffer<uint>(size_t(w)*h)),
         id(gpu.create_buffer<uint>(size_t(w)*h)),
         hzb(gpu.create_buffer<uint>(hzb_words)),
         target(gpu.create_image<uint>(lcompute::PixelStorage::INT2,luisa::make_uint2(w,h),1u,false,true)),
-        attachment(gpu.create_depth_buffer(lcompute::DepthFormat::D32,luisa::make_uint2(w,h))) {}
+        attachment(gpu.create_depth_buffer(lcompute::DepthFormat::D32,luisa::make_uint2(w,h))) {
+        using namespace lcompute;
+        std::vector<uint4> layout;
+        uint offset=0u,mw=(width+1u)/2u,mh=(height+1u)/2u,scale=2u;
+        for(;;) {
+            layout.push_back(u4(offset,mw,mh,scale));offset+=mw*mh;
+            if(mw==1u&&mh==1u)break;
+            mw=(mw+1u)/2u;mh=(mh+1u)/2u;scale*=2u;
+        }
+        require(offset==hzb_words,"Invalid persistent HZB layout");
+        mip_info=upload(gpu,upload_stream,layout);
+        // All captured buffers and constants are frame-owned, never
+        // renderer-local. Compile once per target size.
+        clear_shader=gpu.compile<1>([&] {
+            UInt i=dispatch_id().x;
+            target->write(make_uint2(i%width,i/width),make_uint4(INVALID,FAR_DEPTH,0u,0u));
+        });
+        resolve_shader=gpu.compile<1>([&] {
+            UInt i=dispatch_id().x;
+            UInt4 value=target->read(make_uint2(i%width,i/width));
+            id->write(i,value.x);depth->write(i,value.y);
+        });
+        hzb_base_shader=gpu.compile<2>([&] {
+            UInt2 xy=dispatch_id().xy();
+            UInt4 dst=mip_info->read(0u);
+            if_((xy.x>=dst.y)|(xy.y>=dst.z),[&]{return_();});
+            UInt value=0u;
+            for(uint y=0;y<2u;++y)for(uint x=0;x<2u;++x) {
+                UInt2 p=xy*2u+make_uint2(x,y);
+                if_((p.x<width)&(p.y<height),[&]{value=max(value,target->read(p).y);});
+            }
+            hzb->write(xy.y*dst.y+xy.x,value);
+        });
+        hzb_reduce_shader=gpu.compile<2>([&](UInt level) {
+            UInt4 src=mip_info->read(level-1u),dst=mip_info->read(level);
+            UInt2 xy=dispatch_id().xy();
+            if_((xy.x>=dst.y)|(xy.y>=dst.z),[&]{return_();});
+            UInt value=0u;
+            for(uint y=0;y<2u;++y)for(uint x=0;x<2u;++x) {
+                UInt2 p=xy*2u+make_uint2(x,y);
+                if_((p.x<src.y)&(p.y<src.z),[&]{
+                    value=max(value,hzb->read(src.x+p.y*src.y+p.x));
+                });
+            }
+            hzb->write(dst.x+xy.y*dst.y+xy.x,value);
+        });
+    }
 };
 
 // Shared per-pixel visibility data
@@ -14079,7 +14129,7 @@ struct Visibility {
         basic_frame(s.basic_flat&&width&&height&&
             (env_enabled("NANITE_BASIC_SHARED_FRAME_TARGETS")||env_enabled("NANITE_BASIC_SHARED_VIRTUAL_POOL"))?
             (previous&&previous->basic_frame&&previous->basic_frame->width==width&&previous->basic_frame->height==height?
-                previous->basic_frame:std::make_shared<BasicFrameTargets>(gpu,width,height)):nullptr),
+                previous->basic_frame:std::make_shared<BasicFrameTargets>(gpu,stream,width,height)):nullptr),
         depth(basic_frame?basic_frame->depth:gpu.create_buffer<uint>(pixels)),
         id(basic_frame?basic_frame->id:gpu.create_buffer<uint>(pixels)),
         counts(gpu.create_buffer<uint>(4u)),
@@ -16869,11 +16919,11 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         gpu.create_image<uint>(PixelStorage::INT2,make_uint2(width,height),1u,false,true);
     auto depth = vis.basic_frame?vis.basic_frame->attachment:
         gpu.create_depth_buffer(DepthFormat::D32,make_uint2(width,height));
-    auto clear = gpu.compile<1>([&] {
+    auto clear = vis.basic_frame?vis.basic_frame->clear_shader:gpu.compile<1>([&] {
         UInt i = dispatch_id().x;
         target->write(make_uint2(i % width, i / width), make_uint4(INVALID, FAR_DEPTH, 0u, 0u));
     });
-    auto copy = gpu.compile<1>([&] {
+    auto copy = vis.basic_frame?vis.basic_frame->resolve_shader:gpu.compile<1>([&] {
         UInt i = dispatch_id().x;
         UInt4 value = target->read(make_uint2(i % width, i / width));
         vis.id->write(i, value.x);

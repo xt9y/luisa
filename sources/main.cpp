@@ -741,6 +741,19 @@ namespace renderer
                         double(reserve)*mib,double(capacity-used)*mib);
                     ImGui::Text("Unique allocations: %zu | cached roots: %zu",allocations,roots);
                     ImGui::Text("Retiring page ranges: %zu",pages.virtual_lease->retired.size());
+                    const uint root_pressure=arena.root_pressure();
+                    if(root_pressure)ImGui::Text("Incoming root allocation: %.2f MiB",double(root_pressure)*mib);
+                    ImGui::Text("Transition evictions: %llu",(unsigned long long)pages.transition_evictions);
+                }
+                if(pages.scene.basic_virtual_pages) {
+                    ImGui::Text("Page requests: %u | dropped: %u",pages.request_count_readback,pages.request_overflow_readback);
+                    ImGui::Text("Admitted: %llu | fence retries: %llu | stale: %llu",
+                        (unsigned long long)pages.decoded_admitted_pages,
+                        (unsigned long long)pages.decoded_retry_pages,(unsigned long long)pages.decoded_stale_pages);
+                    ImGui::Text("Queued: %zu | deferred decoded: %zu",
+                        pages.pending_page_requests.size(),pages.deferred_decoded.pages.size());
+                    if(!pages.basic_prefetch_source.empty())
+                        ImGui::Text("Predictive page requests: %llu",(unsigned long long)pages.basic_prefetch_requests);
                 }
                 const auto &vis=init::NANITE->renderer->vis;
                 if(vis.basic_stats_valid) {
