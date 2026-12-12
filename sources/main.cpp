@@ -82,6 +82,13 @@ namespace init
     Nanite *NANITE;
     using ChunkWindow = world_chunks::Window;
     using PreparedRenderer = std::unique_ptr<nanite_renderer, decltype(&nanite_destroy)>;
+    struct RetiredRegion {
+        PreparedRenderer renderer{nullptr,nanite_destroy};
+        Shader preview{};
+        luisa::compute::Event event;
+        uint64_t fence{};
+    };
+    std::optional<RetiredRegion> RETIRED_REGION;
     struct PreparedRegion {
         ChunkWindow window;
         std::array<float, 3> spawn;
@@ -1182,9 +1189,29 @@ static Shader create_nanite_preview(nanite_renderer *target)
         });
 }
 
+static bool poll_retired_basic_region()
+{
+    using namespace init;
+    if(!RETIRED_REGION)return true;
+    auto &old=*RETIRED_REGION;
+    if(!old.event.is_completed(old.fence))return false;
+    if(old.renderer&&old.renderer->pages.decode_future.valid()&&
+        old.renderer->pages.decode_future.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+        return false;
+    old.preview.unregister(WINDOW);
+    // All old raster, preview and residency commands precede the fence.
+    // Avoid nanite_destroy's whole-stream synchronization here.
+    delete old.renderer.release();
+    RETIRED_REGION.reset();
+    return true;
+}
+
 static void service_basic_region()
 {
     using namespace init;
+    // Keep at most one retired region. Do not start a third snapshot while
+    // old GPU resources or their asynchronous decoder are still in flight.
+    if(!poll_retired_basic_region())return;
     const auto pos=::renderer::CAMERA->pos;
     const std::array<float,3> wanted{pos.x,pos.y,pos.z};
     const ChunkWindow target=stream_window(wanted);
@@ -1226,11 +1253,15 @@ static void service_basic_region()
                 if(next&&NANITE->renderer)
                     model::check(nanite_migrate_basic_pages(next.get(),NANITE->renderer));
                 auto preview=create_nanite_preview(next.get());
-                STREAM << luisa::compute::synchronize();
-                SHADERS[2].unregister(WINDOW);
+                auto retire_event=GPU.create_event();
+                auto retire_signal=retire_event.signal();
+                const uint64_t retire_fence=retire_signal.fence;
+                STREAM << std::move(retire_signal);
+                RETIRED_REGION.emplace(RetiredRegion{
+                    PreparedRenderer{NANITE->renderer,nanite_destroy},std::move(SHADERS[2]),
+                    std::move(retire_event),retire_fence});
                 SHADERS[2]=std::move(preview);
                 PREVIEW_READY=false;
-                nanite_destroy(NANITE->renderer);
                 NANITE->renderer=next.release();
                 if(NANITE->renderer)nanite_set_lod_pixels(NANITE->renderer,NANITE->config.lod_pixels);
                 NANITE->info=info;
@@ -1242,7 +1273,9 @@ static void service_basic_region()
             } else {
                 // Retain the current complete window; the new cache entries
                 // are durable even if the requested snapshot was superseded.
-                prepared.renderer.reset();
+                // The worker has synchronized the upload stream; this
+                // unpublished renderer has no runtime draws or decode job.
+                delete prepared.renderer.release();
                 REGION_STATUS="Discarded superseded chunk sphere";
             }
         } catch(const world_chunks::Cancelled &) {
@@ -1989,6 +2022,10 @@ int main(int argc, char **argv)
                 init::REGION_CANCEL->store(true, std::memory_order_relaxed);
             // Consume the result while the runtime stream/device are alive.
             try { auto abandoned = init::REGION_JOB.get(); } catch (...) {}
+        }
+        if(init::RETIRED_REGION) {
+            init::RETIRED_REGION->preview.unregister(init::WINDOW);
+            init::RETIRED_REGION.reset(); // shutdown may wait for outstanding decode
         }
         init::SHADERS[2] = Shader{};
         nanite_destroy(init::NANITE->renderer);
