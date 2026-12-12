@@ -25,7 +25,12 @@
         create_hardware_raster_shader(gpu,false,true,voxel_selection,true,pages.packed_geometry,persistent_instances):
         std::shared_ptr<NativeRasterShader>{};
 
-    auto compact_reset=gpu.compile<1>([&](Bool initial) {
+    auto compile_compact=[&](auto &&fn) {
+        using Shader=decltype(gpu.compile<1>(fn));
+        if(compact_enabled)return gpu.compile<1>(fn);
+        return Shader{};
+    };
+    auto compact_reset=compile_compact([&](Bool initial) {
         UInt i=dispatch_id().x;
         if_(i==0u,[&]{
             compact_count->write(0u,0u);
@@ -40,7 +45,7 @@
             compact_histogram->atomic((triangles-1u)/4u).fetch_add(1u);
         });
     };
-    auto compact_emit=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
+    auto compact_emit=compile_compact([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
         Float4 volume_center,Float4 volume_inv,Bool current_hzb,Bool historical,
         Float4 previous_eye,Float4 previous_fwd,Float4 previous_right,Float4 previous_up) {
         set_block_size(64u,1u,1u);
@@ -81,7 +86,7 @@
             }
         }
     });
-    auto compact_prepare=gpu.compile<1>([&](IndirectDispatchBufferVar args,Bool initial) {
+    auto compact_prepare=compile_compact([&](IndirectDispatchBufferVar args,Bool initial) {
         UInt total=compact_count->read(0u);
         Bool overflow=total>compact_capacity;
         if_(initial,[&]{
@@ -105,7 +110,7 @@
         }
         set_indirect_linear64(args,ite(overflow,0u,total));
     });
-    auto compact_scatter=gpu.compile<1>([&] {
+    auto compact_scatter=compile_compact([&] {
         set_block_size(64u,1u,1u);
         UInt j=dispatch_id().x;
         UInt total=compact_count->read(0u);
@@ -116,7 +121,7 @@
         compact_work->write(32u+2u*slot,ref.x);
         compact_work->write(33u+2u*slot,ref.y);
     });
-    auto compact_fallback_args=gpu.compile<1>([&] {
+    auto compact_fallback_args=compile_compact([&] {
         UInt i=dispatch_id().x;
         if_(i>=raster_batch_count,[&]{return_();});
         UInt base=i*4u;
@@ -127,10 +132,10 @@
             compact_fallback->write(base+j,value);
         }
     });
-    auto compact_recovery_args=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
+    auto compact_recovery_args=compile_compact([&](IndirectDispatchBufferVar args) {
         set_indirect_linear64(args,compact_recovery_count->read(0u));
     });
-    auto compact_recover=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+    auto compact_recover=compile_compact([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
         set_block_size(64u,1u,1u);
         UInt i=dispatch_id().x;
         if_(i>=compact_recovery_count->read(0u),[&]{return_();});
