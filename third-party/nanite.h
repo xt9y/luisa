@@ -13068,6 +13068,8 @@ static std::vector<uint4> decode_geometry_page(const Page &p,bool packed) {
     return result;
 }
 
+#include "nanite-basic-page-dependencies.inl"
+
 struct Residency {
     struct Run {
         uint begin;
@@ -13159,6 +13161,8 @@ struct Residency {
     // Keep the decoded payload instead of reading/decompressing it again.
     DecodedBatch deferred_decoded;
     uint64_t decoded_retry_pages{},decoded_stale_pages{},decoded_admitted_pages{},transition_evictions{};
+    BasicPageDependencies basic_dependencies;
+    uint64_t basic_dependency_promotions{};
     std::vector<uint> basic_prefetch_source;
     size_t basic_prefetch_cursor{};
     uint64_t basic_prefetch_frames{},basic_prefetch_requests{};
@@ -13173,6 +13177,45 @@ struct Residency {
     // Raw imports keep all roots pinned as before. Archived worlds start
     // with an empty bounded pool; roots stream and evict just like detail,
     // with higher priority so children never starve their parent cut.
+    uint decode_depth(uint page) const noexcept {
+        return basic_dependencies.nodes.empty()?scene.pages[page].depth:basic_dependencies.depth(page);
+    }
+    uint eviction_depth(uint page) const noexcept {
+        return basic_dependencies.nodes.empty()?scene.pages[page].depth:INVALID-basic_dependencies.depth(page);
+    }
+    bool can_replace(uint page,uint rank) const noexcept {
+        if(evictable_pages.empty())return false;
+        const auto &victim=*evictable_pages.begin();
+        if(victim.priority!=rank)return victim.priority<rank;
+        // Only dependency-aware basic pages may replace equally ranked
+        // finer detail; legacy admission retains its strict priority test.
+        return !basic_dependencies.nodes.empty()&&
+            decode_depth(page)>decode_depth(victim.page);
+    }
+    void initialize_basic_dependencies() {
+        if(!scene.basic_flat||!scene.basic_virtual_pages||
+           !env_enabled("NANITE_BASIC_DEPENDENCY_STREAMING")||scene.basic_dag_groups.empty())return;
+        BasicPageDependencies graph;
+        const auto &groups=scene.basic_dag_groups;
+        for(const auto &g:groups) {
+            require(g.page<scene.pages.size(),"Invalid dependency page");
+            if(!graph.add(g.page,g.depth))return;
+        }
+        for(const auto &g:groups) {
+            require(uint64_t(g.parent_first)+g.parent_count<=scene.basic_dag_parents.size(),
+                "Invalid dependency parent range");
+            for(uint i=0u;i<g.parent_count;++i) {
+                const uint parent=scene.basic_dag_parents[g.parent_first+i];
+                require(parent<groups.size(),"Invalid dependency group");
+                if(!graph.link(g.page,groups[parent].page))return;
+            }
+        }
+        if(!graph.finalize())return; // preserve the ordinary scheduler
+        basic_dependencies=std::move(graph);
+        std::fprintf(stderr,"[basic-stream] %zu dependency pages, %zu links\n",
+            basic_dependencies.nodes.size(),basic_dependencies.links);
+    }
+
     bool pinned(uint page) const noexcept {
         return scene.archive_backing ? scene.pages[page].world_pinned : scene.pages[page].pinned;
     }
@@ -13224,6 +13267,7 @@ struct Residency {
         free{{0, capacity}}
     {
         resident_pages.reserve(std::min<size_t>(s.pages.size(), capacity));
+        initialize_basic_dependencies();
         if(s.basic_flat&&s.basic_virtual_pages&&env_enabled("NANITE_BASIC_PREDICTIVE_PREFETCH")&&
            s.basic_instance_bounds.size()<=1048576u&&
            !env_enabled("NANITE_BASIC_REFERENCE")&&!env_enabled("NANITE_BASIC_NO_LOD")) {
@@ -13424,7 +13468,7 @@ struct Residency {
     {
         if (!pinned(page)) {
             const size_t erased = evictable_pages.erase(EvictionKey{
-                priority[page], scene.pages[page].depth, page});
+                priority[page], eviction_depth(page), page});
             require(erased == 1u,
                     "Resident page is missing from the eviction set");
         }
@@ -13477,7 +13521,7 @@ struct Residency {
             if(count>capacity-virtual_lease->arena->transition_reserve)return false;
         } else for (const auto &run : free)
             if (run.count >= count) return true;
-        return !evictable_pages.empty() && evictable_pages.begin()->priority < rank;
+        return can_replace(page,rank);
     }
 
     void refresh_priority(uint page)
@@ -13487,9 +13531,9 @@ struct Residency {
             next |= 0x80000000u;
         const bool evictable = offsets[page] != INVALID && !pinned(page);
         if (evictable && priority[page] != next) {
-            require(evictable_pages.erase({priority[page], scene.pages[page].depth, page}) == 1u,
+            require(evictable_pages.erase({priority[page], eviction_depth(page), page}) == 1u,
                     "Resident page priority is inconsistent");
-            evictable_pages.emplace(EvictionKey{next, scene.pages[page].depth, page});
+            evictable_pages.emplace(EvictionKey{next, eviction_depth(page), page});
         }
         priority[page] = next;
         if (next != 0u && offsets[page] == INVALID && request_state[page] == 0u &&
@@ -13726,7 +13770,7 @@ struct Residency {
         resident_pages.push_back(page);
         if (!pinned(page)) {
             const bool inserted = evictable_pages.emplace(EvictionKey{
-                priority[page], scene.pages[page].depth, page}).second;
+                priority[page], eviction_depth(page), page}).second;
             require(inserted,
                     "Resident page is already in the eviction set");
         }
@@ -13767,6 +13811,9 @@ struct Residency {
             if (view_priority[page] == 0u) last_view_requests.push_back(page);
             view_priority[page] = std::max(view_priority[page], compact[i].y);
         }
+        // A visible fine-page request keeps its complete ancestor chain
+        // at least equally important. Propagate before eviction bookkeeping.
+        basic_dependency_promotions+=basic_dependencies.propagate(view_priority,last_view_requests);
         // Update only after the new priority set is complete, avoiding
         // transient zero priorities for pages requested in successive frames.
         for (uint page : old) refresh_priority(page);
@@ -13782,8 +13829,8 @@ struct Residency {
             [&](uint a, uint b) {
                 if (priority[a] != priority[b])
                     return priority[a] > priority[b];
-                if(scene.pages[a].depth!=scene.pages[b].depth)
-                    return scene.pages[a].depth > scene.pages[b].depth;
+                if(decode_depth(a)!=decode_depth(b))
+                    return decode_depth(a)>decode_depth(b);
                 return a<b;
             });
 
@@ -13849,8 +13896,8 @@ struct Residency {
         // camera movement, not the ranking from the old decode job.
         std::sort(batch.pages.begin(),batch.pages.end(),[&](const DecodedPage &a,const DecodedPage &b){
             if(priority[a.page]!=priority[b.page])return priority[a.page]>priority[b.page];
-            if(scene.pages[a.page].depth!=scene.pages[b.page].depth)
-                return scene.pages[a.page].depth>scene.pages[b.page].depth;
+            if(decode_depth(a.page)!=decode_depth(b.page))
+                return decode_depth(a.page)>decode_depth(b.page);
             return a.page<b.page;
         });
         std::vector<uint> upload_slots;
@@ -13866,8 +13913,7 @@ struct Residency {
             const uint count = packed_geometry?narrow(decoded.words.size()):scene.pages[page].count;
             if(packed_geometry)encoded_sizes[page]=count;
             uint slot = allocate(count,true);
-            while (slot == INVALID && !evictable_pages.empty() &&
-                   evictable_pages.begin()->priority < decoded.priority) {
+            while (slot == INVALID && can_replace(page,decoded.priority)) {
                 release(evictable_pages.begin()->page);
                 // Shared ranges cannot return to the global free list until
                 // the stream fence completes; retry on subsequent requests.
