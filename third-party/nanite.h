@@ -16644,6 +16644,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         label_basic("BasicClusterBin",compact_scatter.handle());
         label_basic("BasicClusterDraw",compact_shader->handle());
         label_basic("BasicClusterArgs",compact_prepare.handle());
+        label_basic("BasicClusterHZBRecovery",compact_recover.handle());
     }
 #endif
     const bool profile=env_enabled("NANITE_BASIC_PROFILE");
@@ -16783,10 +16784,11 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         };
         auto draw_selected=[&](bool current_hzb) {
             if(compact_enabled) {
-                commands << compact_reset().dispatch(32u);
-                commands << compact_emit(eye,fwd,right,up,volume_center,volume_inv,current_hzb)
+                commands << compact_reset(!current_hzb).dispatch(32u);
+                commands << compact_emit(eye,fwd,right,up,volume_center,volume_inv,current_hzb,
+                    !current_hzb&&occlusion&&history_valid,prev_eye,prev_fwd,prev_right,prev_up)
                     .dispatch(raster_batch_count*64u);
-                commands << compact_prepare(compact_dispatch).dispatch(1u);
+                commands << compact_prepare(compact_dispatch,!current_hzb).dispatch(1u);
                 commands << compact_scatter().dispatch(compact_dispatch,0u,1u);
                 commands << compact_fallback_args().dispatch(raster_batch_count);
                 draw(true);
@@ -16839,6 +16841,18 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         if(occlusion) {
             if(history_valid) {
                 pyramid();
+                if(compact_enabled) {
+                    // Retest clusters hidden by historical depth against the
+                    // current first-pass depth before recovering instances.
+                    // Keep the deferred pass separate so its bounded output
+                    // can never overflow due to unrelated recovery work.
+                    commands << compact_reset(false).dispatch(32u);
+                    commands << compact_recovery_args(compact_recovery_dispatch).dispatch(1u);
+                    commands << compact_recover(eye,fwd,right,up).dispatch(compact_recovery_dispatch,0u,1u);
+                    commands << compact_prepare(compact_dispatch,false).dispatch(1u);
+                    commands << compact_scatter().dispatch(compact_dispatch,0u,1u);
+                    draw(true);
+                }
                 commands << reset_draws().dispatch(draw_count);
                 commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
                 refine_dag();
