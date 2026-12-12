@@ -17220,6 +17220,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (void)hierarchy_programs; // keep the shared executable directory alive
         (void)streaming_programs;
         (void)raster_maintenance_programs;
+        (void)compact_programs;
         ++diagnostic_frame;
         if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
@@ -17331,13 +17332,13 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         };
         auto draw_selected=[&](bool current_hzb) {
             if(compact_enabled) {
-                commands << compact_reset(!current_hzb).dispatch(32u);
+                commands << compact_reset(compact_count,compact_deferred_count,compact_recovery_count,compact_histogram,compact_cursor,!current_hzb).dispatch(32u);
                 commands << compact_emit(eye,fwd,right,up,volume_center,volume_inv,current_hzb,
                     !current_hzb&&occlusion&&history_valid,prev_eye,prev_fwd,prev_right,prev_up)
                     .dispatch(raster_batch_count*64u);
-                commands << compact_prepare(compact_dispatch,!current_hzb).dispatch(1u);
-                commands << compact_scatter().dispatch(compact_dispatch,0u,1u);
-                commands << compact_fallback_args().dispatch(raster_batch_count);
+                commands << compact_prepare(compact_dispatch,compact_count,compact_deferred_count,compact_recovery_count,compact_overflow,compact_histogram,compact_work,compact_cursor,compact_args,compact_capacity,!current_hzb).dispatch(1u);
+                commands << compact_scatter(compact_count,compact_overflow,compact_queue,raster_list,compact_work,compact_cursor).dispatch(compact_dispatch,0u,1u);
+                commands << compact_fallback_args(compact_overflow,raster_args,compact_fallback,raster_batch_count).dispatch(raster_batch_count);
                 draw(true);
             }
             draw(false);
@@ -17394,11 +17395,11 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     // current first-pass depth before recovering instances.
                     // Keep the deferred pass separate so its bounded output
                     // can never overflow due to unrelated recovery work.
-                    commands << compact_reset(false).dispatch(32u);
-                    commands << compact_recovery_args(compact_recovery_dispatch).dispatch(1u);
+                    commands << compact_reset(compact_count,compact_deferred_count,compact_recovery_count,compact_histogram,compact_cursor,false).dispatch(32u);
+                    commands << compact_recovery_args(compact_recovery_dispatch,compact_recovery_count).dispatch(1u);
                     commands << compact_recover(eye,fwd,right,up).dispatch(compact_recovery_dispatch,0u,1u);
-                    commands << compact_prepare(compact_dispatch,false).dispatch(1u);
-                    commands << compact_scatter().dispatch(compact_dispatch,0u,1u);
+                    commands << compact_prepare(compact_dispatch,compact_count,compact_deferred_count,compact_recovery_count,compact_overflow,compact_histogram,compact_work,compact_cursor,compact_args,compact_capacity,false).dispatch(1u);
+                    commands << compact_scatter(compact_count,compact_overflow,compact_queue,raster_list,compact_work,compact_cursor).dispatch(compact_dispatch,0u,1u);
                     draw(true);
                 }
                 commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
@@ -21346,7 +21347,7 @@ int nanite_service(nanite_renderer *renderer)
 {
     using namespace nanite_detail;
     return checked<int>(0, [&] {
-        require(renderer && renderer->generation->rendered, "Render before servicing pages");
+        require(renderer && renderer->generation && renderer->generation->rendered, "Render before servicing pages");
         if (renderer->generation->scene->basic_flat) {
             if(renderer->generation->scene->basic_virtual_pages)renderer->generation->pages.service_async();
             renderer->generation->rendered = false;

@@ -25,19 +25,16 @@
         create_hardware_raster_shader(gpu,false,true,voxel_selection,true,pages.packed_geometry,persistent_instances):
         std::shared_ptr<NativeRasterShader>{};
 
+    auto compact_programs=acquire_basic_compact_programs(gpu,compact_enabled);
+    using CompactPrograms=typename decltype(compact_programs)::element_type;
+    auto [compact_reset,compact_prepare,compact_scatter,compact_fallback_args,compact_recovery_args]=
+        compact_programs?*compact_programs:CompactPrograms{};
     auto compile_compact=[&](auto &&fn) {
         using Shader=decltype(gpu.compile<1>(fn));
         if(compact_enabled)return gpu.compile<1>(fn);
         return Shader{};
     };
-    auto compact_reset=compile_compact([&](Bool initial) {
-        UInt i=dispatch_id().x;
-        if_(i==0u,[&]{
-            compact_count->write(0u,0u);
-            if_(initial,[&]{compact_deferred_count->write(0u,0u);compact_recovery_count->write(0u,0u);});
-        });
-        if_(i<32u,[&]{compact_histogram->write(i,0u);compact_cursor->write(i,0u);});
-    });
+
     auto emit_compact_cluster=[&](UInt cluster,UInt id,UInt triangles) {
         UInt slot=compact_count->atomic(0u).fetch_add(1u);
         if_(slot<compact_capacity,[&]{
@@ -86,55 +83,10 @@
             }
         }
     });
-    auto compact_prepare=compile_compact([&](IndirectDispatchBufferVar args,Bool initial) {
-        UInt total=compact_count->read(0u);
-        Bool overflow=total>compact_capacity;
-        if_(initial,[&]{
-            UInt deferred_count=compact_deferred_count->read(0u);
-            overflow=overflow|(deferred_count>compact_capacity);
-            compact_recovery_count->write(0u,ite(overflow,0u,deferred_count));
-        });
-        compact_overflow->write(0u,cast<uint>(overflow));
-        UInt offset=0u;
-        for(auto b:range(32u)) {
-            UInt count=compact_histogram->read(b);
-            compact_work->write(b,offset);
-            compact_cursor->write(b,0u);
-            compact_args->write(b*4u,(b+1u)*12u);
-            compact_args->write(b*4u+1u,ite(overflow,0u,count));
-            // Encode the bucket number in firstVertex, not firstInstance:
-            // works without indirect base-instance support.
-            compact_args->write(b*4u+2u,b*384u);
-            compact_args->write(b*4u+3u,0u);
-            offset+=count;
-        }
-        set_indirect_linear64(args,ite(overflow,0u,total));
-    });
-    auto compact_scatter=compile_compact([&] {
-        set_block_size(64u,1u,1u);
-        UInt j=dispatch_id().x;
-        UInt total=compact_count->read(0u);
-        if_((compact_overflow->read(0u)!=0u)|(j>=total),[&]{return_();});
-        UInt2 ref=compact_queue->read(j);
-        UInt bucket=(raster_list->read(ref.x).z-1u)/4u;
-        UInt slot=compact_work->read(bucket)+compact_cursor->atomic(bucket).fetch_add(1u);
-        compact_work->write(32u+2u*slot,ref.x);
-        compact_work->write(33u+2u*slot,ref.y);
-    });
-    auto compact_fallback_args=compile_compact([&] {
-        UInt i=dispatch_id().x;
-        if_(i>=raster_batch_count,[&]{return_();});
-        UInt base=i*4u;
-        Bool overflow=compact_overflow->read(0u)!=0u;
-        for(auto j:range(4u)) {
-            UInt value=raster_args->read(base+j);
-            if_(j==1u,[&]{value=ite(overflow,value,0u);});
-            compact_fallback->write(base+j,value);
-        }
-    });
-    auto compact_recovery_args=compile_compact([&](IndirectDispatchBufferVar args) {
-        set_indirect_linear64(args,compact_recovery_count->read(0u));
-    });
+
+
+
+
     auto compact_recover=compile_compact([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
         set_block_size(64u,1u,1u);
         UInt i=dispatch_id().x;

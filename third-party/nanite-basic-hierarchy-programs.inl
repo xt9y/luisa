@@ -204,3 +204,88 @@ static auto acquire_basic_raster_maintenance_programs(lcompute::Device &gpu) {
     cache[&gpu]=programs;
     return programs;
 }
+
+// Region-independent compact queue maintenance. No scene handle or count
+// is captured by the compiled programs.
+static auto acquire_basic_compact_programs(lcompute::Device &gpu,bool enabled) {
+    using namespace lcompute;
+    auto build=[&] {
+        auto compact_reset=gpu.compile<1>([](BufferVar<uint> compact_count,BufferVar<uint> compact_deferred_count,BufferVar<uint> compact_recovery_count,
+                BufferVar<uint> compact_histogram,BufferVar<uint> compact_cursor,Bool initial) {
+            UInt i=dispatch_id().x;
+            if_(i==0u,[&]{
+                compact_count->write(0u,0u);
+                if_(initial,[&]{compact_deferred_count->write(0u,0u);compact_recovery_count->write(0u,0u);});
+            });
+            if_(i<32u,[&]{compact_histogram->write(i,0u);compact_cursor->write(i,0u);});
+        });
+        auto compact_prepare=gpu.compile<1>([](IndirectDispatchBufferVar args,BufferVar<uint> compact_count,BufferVar<uint> compact_deferred_count,
+                BufferVar<uint> compact_recovery_count,BufferVar<uint> compact_overflow,BufferVar<uint> compact_histogram,
+                BufferVar<uint> compact_work,BufferVar<uint> compact_cursor,BufferVar<uint> compact_args,UInt compact_capacity,Bool initial) {
+            UInt total=compact_count->read(0u);
+            Bool overflow=total>compact_capacity;
+            if_(initial,[&]{
+                UInt deferred_count=compact_deferred_count->read(0u);
+                overflow=overflow|(deferred_count>compact_capacity);
+                compact_recovery_count->write(0u,ite(overflow,0u,deferred_count));
+            });
+            compact_overflow->write(0u,cast<uint>(overflow));
+            UInt offset=0u;
+            for(auto b:range(32u)) {
+                UInt count=compact_histogram->read(b);
+                compact_work->write(b,offset);
+                compact_cursor->write(b,0u);
+                compact_args->write(b*4u,(b+1u)*12u);
+                compact_args->write(b*4u+1u,ite(overflow,0u,count));
+                // Encode the bucket number in firstVertex, not firstInstance:
+                // works without indirect base-instance support.
+                compact_args->write(b*4u+2u,b*384u);
+                compact_args->write(b*4u+3u,0u);
+                offset+=count;
+            }
+            set_indirect_linear64(args,ite(overflow,0u,total));
+        });
+        auto compact_scatter=gpu.compile<1>([](BufferVar<uint> compact_count,BufferVar<uint> compact_overflow,BufferVar<uint2> compact_queue,
+                BufferVar<uint4> raster_list,BufferVar<uint> compact_work,BufferVar<uint> compact_cursor) {
+            set_block_size(64u,1u,1u);
+            UInt j=dispatch_id().x;
+            UInt total=compact_count->read(0u);
+            if_((compact_overflow->read(0u)!=0u)|(j>=total),[&]{return_();});
+            UInt2 ref=compact_queue->read(j);
+            UInt bucket=(raster_list->read(ref.x).z-1u)/4u;
+            UInt slot=compact_work->read(bucket)+compact_cursor->atomic(bucket).fetch_add(1u);
+            compact_work->write(32u+2u*slot,ref.x);
+            compact_work->write(33u+2u*slot,ref.y);
+        });
+        auto compact_fallback_args=gpu.compile<1>([](BufferVar<uint> compact_overflow,BufferVar<uint> raster_args,BufferVar<uint> compact_fallback,UInt raster_batch_count) {
+            UInt i=dispatch_id().x;
+            if_(i>=raster_batch_count,[&]{return_();});
+            UInt base=i*4u;
+            Bool overflow=compact_overflow->read(0u)!=0u;
+            for(auto j:range(4u)) {
+                UInt value=raster_args->read(base+j);
+                if_(j==1u,[&]{value=ite(overflow,value,0u);});
+                compact_fallback->write(base+j,value);
+            }
+        });
+        auto compact_recovery_args=gpu.compile<1>([](IndirectDispatchBufferVar args,BufferVar<uint> compact_recovery_count) {
+            set_indirect_linear64(args,compact_recovery_count->read(0u));
+        });
+        return std::tuple{compact_reset,compact_prepare,compact_scatter,compact_fallback_args,compact_recovery_args};
+    };
+    using Programs=decltype(build());
+    static std::mutex mutex;
+    static std::map<lcompute::Device *,std::weak_ptr<Programs>> cache;
+    if(!enabled)return std::shared_ptr<Programs>{};
+    if(!env_enabled("NANITE_BASIC_RETAIN_METADATA")&&!env_enabled("NANITE_BASIC_RETAIN_HIERARCHY_PROGRAMS"))
+        return std::make_shared<Programs>(build());
+    std::lock_guard lock(mutex);
+    for(auto it=cache.begin();it!=cache.end();) {
+        if(it->second.expired())it=cache.erase(it);else ++it;
+    }
+    if(auto it=cache.find(&gpu);it!=cache.end())
+        if(auto programs=it->second.lock())return programs;
+    auto programs=std::make_shared<Programs>(build());
+    cache[&gpu]=programs;
+    return programs;
+}
