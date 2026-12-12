@@ -359,7 +359,9 @@ namespace init
                         const auto delta=world_archive::select_cells(*complete,center,window.radius,window.axes,old_cells,checkpoint);
                         std::fprintf(stderr,"[chunks] cell delta: +%zu -%zu retained=%zu\n",
                             delta.entering.size(),delta.leaving.size(),delta.retained);
-                        if(same_archive&&delta.entering.empty()&&delta.leaving.empty()) {
+                        const auto hlod=world_hlod::select(archive_path,*complete,delta.active,center,window.radius,window.axes,checkpoint);
+                        if(same_archive&&delta.entering.empty()&&delta.leaving.empty()&&
+                            previous->get()->data->basic_hlod_cells==hlod.cells) {
                             // The continuous render ellipsoid is a camera
                             // parameter. No geometry or GPU resource changes
                             // are necessary if the occupied cells agree.
@@ -367,6 +369,10 @@ namespace init
                         } else {
                             std::vector<world_archive::BasicSelection> selection{{complete,{},false}};
                             selection.front().cells.insert(delta.active.begin(),delta.active.end());
+                            if(hlod.proxy) {
+                                selection.front().suppressed=hlod.suppressed;
+                                selection.push_back({hlod.proxy,std::set<world_archive::BasicCell>(hlod.cells.begin(),hlod.cells.end()),false,true,{}});
+                            }
                             auto snapshot=world_archive::extract_basic(selection,center,window.radius,size,config,checkpoint,window.axes);
                             scene=std::make_shared<model::Scene>(complete,
                                 std::move(snapshot.scene),snapshot.placements,snapshot.cells);
@@ -1625,6 +1631,17 @@ int main(int argc, char **argv)
             scene && scene[0] != '\0')
             init::MODEL_PATH = scene;
         init::USD_EXECUTABLE = argv[0];
+        if(argc>1&&std::strcmp(argv[1],"--cook-hlod")==0) {
+            if(argc!=4)throw std::runtime_error("Usage: --cook-hlod BASE_ARCHIVE FACTOR");
+            char *end=nullptr;
+            const auto factor=std::strtoul(argv[3],&end,10);
+            if(end==argv[3]||*end||(factor!=2u&&factor!=4u&&factor!=8u))
+                throw std::runtime_error("HLOD factor must be 2, 4 or 8");
+            world_hlod::cook(argv[2],uint32_t(factor),[]{
+                if(loading::memory_mib()>6144.)throw std::runtime_error("HLOD cook exceeded process memory limit");
+            });
+            return 0;
+        }
         const bool regional_cook=argc>1&&std::strcmp(argv[1],"--cook-region")==0;
         if (regional_cook || (argc > 1 && std::strcmp(argv[1], "--cook-world") == 0)) {
             if (argc != (regional_cook?9:5))

@@ -572,10 +572,18 @@ namespace world_archive {
         }
         return q<=1.+1.e-12;
     }
+    using BasicHlodPlacementKey=std::pair<uint32_t,std::array<uint32_t,12>>;
+    inline BasicHlodPlacementKey basic_hlod_key(const ChunkInstance &p) {
+        BasicHlodPlacementKey result{p.mesh,{}};
+        for(unsigned i=0u;i<12u;++i)result.second[i]=std::bit_cast<uint32_t>(p.transform[i]);
+        return result;
+    }
     struct BasicSelection {
         std::shared_ptr<const BasicArchive> archive;
         std::set<BasicCell> cells; // authoritative cache entries for this batch
         bool complete_world=false; // sparse directory: absent cells are empty
+        bool hlod_proxy=false;
+        std::shared_ptr<const std::set<BasicHlodPlacementKey>> suppressed;
     };
     // These identities belong to the immutable archive mapping, not to an
     // extracted snapshot. Page offsets are unique within that mapping.
@@ -698,7 +706,8 @@ namespace world_archive {
         std::set<std::tuple<uint,std::array<float,12>,uint,std::array<float,4>>> placed;
         for(const auto &selection:selections) {
         const auto &archive=selection.archive;
-        check(archive && archive->chunk_size==chunk_size,"Invalid chunk cache size");
+        check(archive&&(selection.hlod_proxy||archive->chunk_size==chunk_size),"Invalid chunk cache size");
+        if(selection.hlod_proxy)s.basic_hlod_cells.assign(selection.cells.begin(),selection.cells.end());
         owners->push_back(archive);
         std::map<uint,Mesh> meshes;
         auto get_mesh=[&](uint id)->const Mesh& {
@@ -748,7 +757,9 @@ namespace world_archive {
         std::vector<BasicCell> full_selection;
         if(selection.complete_world)
             full_selection=select_cells(*archive,center,radius,axes,{},checkpoint).active;
-        const bool incremental=selections.size()==1u&&env_enabled("NANITE_BASIC_INCREMENTAL_PLACEMENTS");
+        const bool incremental=!selection.hlod_proxy&&
+            (selections.size()==1u||(selections.size()==2u&&selections[1].hlod_proxy))&&
+            env_enabled("NANITE_BASIC_INCREMENTAL_PLACEMENTS");
         auto lookup=[&](const BasicCell &key)->std::span<const ChunkInstance> {
             const auto it=std::lower_bound(archive->cells.begin(),archive->cells.end(),key,
                 [](const BasicCellRecord &record,const BasicCell &cell){return record.cell<cell;});
@@ -756,6 +767,7 @@ namespace world_archive {
             return archive->span<ChunkInstance>(it->offset,it->count);
         };
         auto consume_placement=[&](const ChunkInstance &p) {
+                if(selection.suppressed&&selection.suppressed->count(basic_hlod_key(p)))return;
                 const auto &mesh=get_mesh(p.mesh);
                 // One source placement can be indexed by several cells.
                 // Submit it once; the immutable sphere clips its fragments.
@@ -840,6 +852,11 @@ namespace world_archive {
 
         };
         auto consume_cell=[&](const BasicCell &key) {
+            if(selection.hlod_proxy) {
+                if(checkpoint)checkpoint();
+                for(const auto &p:lookup(key))consume_placement(p);
+                return;
+            }
             if(!stream_cell_intersects(key,center,radius,axes))return;
             const auto records=lookup(key);
             if(records.empty())return;

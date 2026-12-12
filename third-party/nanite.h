@@ -12224,6 +12224,7 @@ struct Scene {
     std::vector<float4> basic_instance_bounds;
     std::vector<float4> basic_local_cluster_bounds;
     std::vector<std::array<int64_t,3>> basic_occupied_cells;
+    std::vector<std::array<int64_t,3>> basic_hlod_cells;
     std::vector<float> basic_instance_scales;
     std::vector<uint> basic_voxel_cluster_base;
     std::vector<uint4> basic_voxel_words;

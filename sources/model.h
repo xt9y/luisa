@@ -23,6 +23,7 @@
 #include "sources/world_spool.h"
 #include "sources/world_mesh_cache.h"
 #include "sources/basic_chunks.h"
+#include "sources/world-hlod.h"
 
 #define OPENUSD_IMPLEMENTATION
 #include <openusd.h>
