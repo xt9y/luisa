@@ -5,8 +5,8 @@
         max_compact_candidates<=uint64_t(INVALID)&&raster_batch_count<=65535u;
     const uint compact_capacity=compact_enabled?
         std::max(1u,std::min(config.visible_cluster_capacity,262144u)):1u;
-    auto compact_ranges=upload(gpu,upload_stream,compact_enabled?raster_batch_ranges_cpu:std::vector<uint2>{});
-    auto compact_bounds=upload(gpu,upload_stream,compact_enabled?scene.basic_local_cluster_bounds:std::vector<float4>{});
+    auto compact_ranges=immutable_upload("compact_ranges",compact_enabled?raster_batch_ranges_cpu:std::vector<uint2>{});
+    auto compact_bounds=immutable_upload("compact_bounds",compact_enabled?scene.basic_local_cluster_bounds:std::vector<float4>{});
     auto compact_count=gpu.create_buffer<uint>(1u);
     auto compact_deferred_count=gpu.create_buffer<uint>(1u);
     auto compact_recovery_count=gpu.create_buffer<uint>(1u);

@@ -14102,8 +14102,12 @@ struct BasicFrameTargets {
     }
 };
 
+#include "nanite-basic-metadata.inl"
+
 // Shared per-pixel visibility data
 struct Visibility {
+    std::shared_ptr<BasicMetadataCache> metadata;
+    std::shared_ptr<const BasicMetadataCache> previous_metadata;
     std::shared_ptr<BasicFrameTargets> basic_frame;
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
@@ -14126,6 +14130,9 @@ struct Visibility {
                uint pixels, uint shared_capacity = 0u,
                uint shared_transform_count = 0u,const Visibility *previous=nullptr,
                uint width=0u,uint height=0u) :
+        metadata(s.basic_flat&&env_enabled("NANITE_BASIC_RETAIN_METADATA")?
+            std::make_shared<BasicMetadataCache>():nullptr),
+        previous_metadata(metadata&&previous?previous->metadata:nullptr),
         basic_frame(s.basic_flat&&width&&height&&
             (env_enabled("NANITE_BASIC_SHARED_FRAME_TARGETS")||env_enabled("NANITE_BASIC_SHARED_VIRTUAL_POOL"))?
             (previous&&previous->basic_frame&&previous->basic_frame->width==width&&previous->basic_frame->height==height?
@@ -16679,6 +16686,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     using namespace lcompute;
     const uint width = config.width, height = config.height;
     const uint pixels = width * height;
+    auto immutable_upload=[&]<class T>(const char *name,const std::vector<T> &values) {
+        return vis.metadata?vis.metadata->get(name,gpu,upload_stream,values,vis.previous_metadata.get()):
+            upload(gpu,upload_stream,values);
+    };
     require(scene.clusters.size() == scene.cluster_info.size(), "Invalid basic raster list");
     require(scene.clusters.size() < size_t(INVALID) / LANES, "Basic visibility ID capacity exceeded");
 
@@ -16867,7 +16878,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             "Basic raster address range exceeded");
     const uint triangle_offset=narrow(instances.size());
     const uint input_count=narrow(source_cpu.size());
-    auto source_instances=upload(gpu,upload_stream,source_cpu);
+    auto source_instances=immutable_upload("source_instances",source_cpu);
     instances.reserve(instances.size()+triangle_runs.size()*2u+size_t(directory_count));
     for(auto run:triangle_runs) {
         instances.push_back(run.x);instances.push_back(run.y);
@@ -16884,13 +16895,13 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (unsigned long long)compact_words,(unsigned long long)triangle_count,
         double(compact_words)*4./1048576.,double(triangle_count)*4./1048576.);
     const uint draw_count=narrow(args.size()/4u);
-    auto raster_list=upload(gpu,upload_stream,records);
+    auto raster_list=immutable_upload("raster_list",records);
     auto instance_ids=upload(gpu,upload_stream,instances);
     auto draw_args=upload(gpu,upload_stream,args);
     auto raster_args=upload(gpu,upload_stream,raster_args_cpu);
-    auto raster_batch_meta=upload(gpu,upload_stream,raster_batch_meta_cpu);
-    auto raster_batch_bounds=upload(gpu,upload_stream,raster_batch_bounds_cpu);
-    auto split_batches=upload(gpu,upload_stream,split_batch_ids);
+    auto raster_batch_meta=immutable_upload("raster_batch_meta",raster_batch_meta_cpu);
+    auto raster_batch_bounds=immutable_upload("raster_batch_bounds",raster_batch_bounds_cpu);
+    auto split_batches=immutable_upload("split_batches",split_batch_ids);
     std::fprintf(stderr,"[basic] %u raster batches (%u spatially culled), %.2f MiB extra instance lists\n",
         raster_batch_count,split_batch_count,double(extra_slots)*sizeof(uint)/1048576.);
     std::fprintf(stderr,"[basic] %u draws in one render pass; %llu source triangles/frame; %llu padded triangles eliminated; %zu unique triangle IDs\n",
@@ -16904,10 +16915,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
 
     const bool voxel_selection=!scene.basic_voxel_words.empty()&&!env_enabled("NANITE_BASIC_NO_VOXELS");
     require(scene.basic_voxel_cluster_base.size()==scene.clusters.size(),"Missing voxel cluster metadata");
-    auto voxel_meta=upload(gpu,upload_stream,scene.basic_voxel_cluster_base);
-    auto voxel_bricks=upload(gpu,upload_stream,scene.basic_voxel_words);
+    auto voxel_meta=immutable_upload("voxel_meta",scene.basic_voxel_cluster_base);
+    auto voxel_bricks=immutable_upload("voxel_bricks",scene.basic_voxel_words);
     const bool persistent_instances=bool(vis.instance_lease);
-    auto transform_slots=upload(gpu,upload_stream,persistent_instances?vis.instance_lease->slots:std::vector<uint>{});
+    auto transform_slots=immutable_upload("transform_slots",persistent_instances?vis.instance_lease->slots:std::vector<uint>{});
     auto physical_instance=[&](UInt id) -> UInt {
         if(persistent_instances)return transform_slots->read(id);
         return id;
@@ -16981,6 +16992,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             event(gpu.create_event()),counts(draws),batches(batches_count),depth(samples) {}
     };
     auto diagnostic=std::make_shared<DiagnosticReadback>(gpu,draw_count,raster_batch_count,sample_side*sample_side);
+    if(vis.metadata) {
+        const auto &m=*vis.metadata;
+        std::fprintf(stderr,"[basic-metadata] retained %zu tables (%.2f MiB), uploaded %.2f MiB, CPU mirror %.2f MiB\n",
+            m.retained_tables,double(m.retained_bytes)/1048576.,double(m.uploaded_bytes)/1048576.,double(m.bytes)/1048576.);
+    }
+    vis.previous_metadata.reset(); // no chain of retired metadata directories
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
             history_valid=false,previous=nanite_camera{},request_epoch=0u,diagnostic_frame=0u]
            (const nanite_camera &camera, float lod_pixels, float, uint32_t, float) mutable {

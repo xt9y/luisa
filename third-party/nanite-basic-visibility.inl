@@ -3,9 +3,9 @@
 // using current-frame occluders before publication.
     const uint block_count=narrow(block_bounds.size());
     require(block_count>0u,"Empty basic visibility hierarchy");
-    auto instance_metadata=upload(gpu,upload_stream,instance_meta);
+    auto instance_metadata=immutable_upload("instance_metadata",instance_meta);
     auto instance_bounds=vis.instance_lease?vis.instance_lease->pool->bounds:
-        upload(gpu,upload_stream,scene.basic_instance_bounds);
+        immutable_upload("instance_bounds",scene.basic_instance_bounds);
     // Bottom-up eight-way spatial BVH. Leaves retain the exact instance
     // ranges; every parent encloses all its children, including affine shear.
     // Morton ordering groups nearby leaves across prototype boundaries.
@@ -100,8 +100,8 @@
         }
         hierarchy_levels.push_back(u2(first_parent,narrow(node_bounds_cpu.size())-first_parent));
     }
-    auto coarse_bounds=upload(gpu,upload_stream,node_bounds_cpu);
-    auto node_meta=upload(gpu,upload_stream,node_meta_cpu);
+    auto coarse_bounds=immutable_upload("coarse_bounds",node_bounds_cpu);
+    auto node_meta=immutable_upload("node_meta",node_meta_cpu);
     // Each level owns a disjoint queue slice exactly as large as its
     // node population. Unique parentage bounds all atomic reservations.
     const uint hierarchy_level_count=narrow(hierarchy_levels.size());
@@ -109,12 +109,12 @@
     auto hierarchy_queue=gpu.create_buffer<uint>(node_bounds_cpu.size());
     auto hierarchy_counts=gpu.create_buffer<uint>(hierarchy_level_count);
     auto hierarchy_dispatch=gpu.create_indirect_dispatch_buffer(1u);
-    auto draw_base=upload(gpu,upload_stream,draw_base_cpu);
-    auto cut_counts=upload(gpu,upload_stream,cut_count_cpu);
-    auto cut_errors=upload(gpu,upload_stream,cut_error_cpu);
-    auto cut_kinds=upload(gpu,upload_stream,cut_kind_cpu);
+    auto draw_base=immutable_upload("draw_base",draw_base_cpu);
+    auto cut_counts=immutable_upload("cut_counts",cut_count_cpu);
+    auto cut_errors=immutable_upload("cut_errors",cut_error_cpu);
+    auto cut_kinds=immutable_upload("cut_kinds",cut_kind_cpu);
     auto instance_scales=vis.instance_lease?vis.instance_lease->pool->scales:
-        upload(gpu,upload_stream,scene.basic_instance_scales);
+        immutable_upload("instance_scales",scene.basic_instance_scales);
     const bool virtual_pages=scene.basic_virtual_pages;
     const uint page_count=narrow(scene.pages.size());
     // Kind 1 is an adaptive source's visibility list, not a raster draw.
@@ -152,15 +152,15 @@
         }
     }
     const uint dag_draw_count=narrow(dag_draw_meta_cpu.size());
-    auto dag_kind=upload(gpu,upload_stream,dag_kind_cpu);
-    auto dag_group_meta=upload(gpu,upload_stream,dag_group_meta_cpu);
-    auto dag_group_bases=upload(gpu,upload_stream,dag_group_bases_cpu);
-    auto dag_group_order=upload(gpu,upload_stream,dag_group_order_cpu);
-    auto dag_group_bounds=upload(gpu,upload_stream,dag_group_bounds_cpu);
-    auto dag_group_errors=upload(gpu,upload_stream,dag_group_errors_cpu);
-    auto dag_parents=upload(gpu,upload_stream,scene.basic_dag_parents);
-    auto dag_draw_meta=upload(gpu,upload_stream,dag_draw_meta_cpu);
-    auto dag_draw_bounds=upload(gpu,upload_stream,dag_draw_bounds_cpu);
+    auto dag_kind=immutable_upload("dag_kind",dag_kind_cpu);
+    auto dag_group_meta=immutable_upload("dag_group_meta",dag_group_meta_cpu);
+    auto dag_group_bases=immutable_upload("dag_group_bases",dag_group_bases_cpu);
+    auto dag_group_order=immutable_upload("dag_group_order",dag_group_order_cpu);
+    auto dag_group_bounds=immutable_upload("dag_group_bounds",dag_group_bounds_cpu);
+    auto dag_group_errors=immutable_upload("dag_group_errors",dag_group_errors_cpu);
+    auto dag_parents=immutable_upload("dag_parents",scene.basic_dag_parents);
+    auto dag_draw_meta=immutable_upload("dag_draw_meta",dag_draw_meta_cpu);
+    auto dag_draw_bounds=immutable_upload("dag_draw_bounds",dag_draw_bounds_cpu);
     auto dag_state=gpu.create_buffer<uint>(std::max(1u,scene.basic_dag_state_count));
     std::vector<uint> cut_pages_cpu;
     std::vector<uint2> cut_ranges_cpu;
@@ -171,8 +171,8 @@
         cut_ranges_cpu.push_back(u2(narrow(cut_pages_cpu.size()),narrow(list.size())));
         cut_pages_cpu.insert(cut_pages_cpu.end(),list.begin(),list.end());
     }
-    auto cut_pages=upload(gpu,upload_stream,cut_pages_cpu);
-    auto cut_ranges=upload(gpu,upload_stream,cut_ranges_cpu);
+    auto cut_pages=immutable_upload("cut_pages",cut_pages_cpu);
+    auto cut_ranges=immutable_upload("cut_ranges",cut_ranges_cpu);
     auto cut_ready=gpu.create_buffer<uint>(draw_count);
     auto cut_priority=gpu.create_buffer<uint>(draw_count);
     auto prepare_cuts=gpu.compile<1>([&] {
@@ -230,7 +230,7 @@
         UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
         if_(i<page_count,[&]{pages.requests->write(i,0u);});
     });
-    auto block_ranges=upload(gpu,upload_stream,block_ranges_cpu);
+    auto block_ranges=immutable_upload("block_ranges",block_ranges_cpu);
     auto active_blocks=gpu.create_buffer<uint>(block_count);
     auto active_block_count=gpu.create_buffer<uint>(1u);
     auto visible_dispatch=gpu.create_indirect_dispatch_buffer(1u);
@@ -262,7 +262,7 @@
         mw=(mw+1u)/2u;mh=(mh+1u)/2u;scale*=2u;
     }
     const uint mip_count=narrow(mip_cpu.size());
-    auto mip_info=vis.basic_frame?vis.basic_frame->mip_info:upload(gpu,upload_stream,mip_cpu);
+    auto mip_info=vis.basic_frame?vis.basic_frame->mip_info:immutable_upload("mip_info",mip_cpu);
     require(!vis.basic_frame||vis.basic_frame->hzb_words==mip_words,"Shared HZB size mismatch");
     auto hzb=vis.basic_frame?vis.basic_frame->hzb:gpu.create_buffer<uint>(mip_words);
     auto hzb_base=vis.basic_frame?vis.basic_frame->hzb_base_shader:gpu.compile<2>([&] {
