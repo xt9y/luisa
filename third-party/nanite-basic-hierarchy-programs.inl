@@ -246,11 +246,13 @@ static auto acquire_basic_compact_programs(lcompute::Device &gpu,bool enabled) {
             set_indirect_linear64(args,ite(overflow,0u,total));
         });
         auto compact_scatter=gpu.compile<1>([](BufferVar<uint> compact_count,BufferVar<uint> compact_overflow,BufferVar<uint2> compact_queue,
-                BufferVar<uint4> raster_list,BufferVar<uint> compact_work,BufferVar<uint> compact_cursor) {
+                BufferVar<uint4> raster_list,BufferVar<uint> compact_work,BufferVar<uint> compact_cursor,
+                BufferVar<uint> hybrid_flags,Bool hybrid_enabled) {
             set_block_size(64u,1u,1u);
             UInt j=dispatch_id().x;
             UInt total=compact_count->read(0u);
             if_((compact_overflow->read(0u)!=0u)|(j>=total),[&]{return_();});
+            if_(hybrid_enabled,[&]{if_(hybrid_flags->read(j)!=0u,[&]{return_();});});
             UInt2 ref=compact_queue->read(j);
             UInt bucket=(raster_list->read(ref.x).z-1u)/4u;
             UInt slot=compact_work->read(bucket)+compact_cursor->atomic(bucket).fetch_add(1u);

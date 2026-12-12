@@ -35,11 +35,22 @@
         return Shader{};
     };
 
-    auto emit_compact_cluster=[&](UInt cluster,UInt id,UInt triangles) {
+    #include "nanite-basic-hybrid.inl"
+    auto emit_compact_cluster=[&](UInt cluster,UInt id,UInt triangles,Float4 bound,Float4 eye,Float4 fwd,Float4 right,Float4 up) {
         UInt slot=compact_count->atomic(0u).fetch_add(1u);
         if_(slot<compact_capacity,[&]{
             compact_queue->write(slot,make_uint2(cluster,id));
-            compact_histogram->atomic((triangles-1u)/4u).fetch_add(1u);
+            Bool software=false;
+            if(hybrid_enabled) {
+                if_(hybrid_eligible(cluster,bound,eye,fwd,right,up)&(hybrid_count->read(0u)<hybrid_capacity),[&]{
+                    UInt offset=hybrid_count->atomic(0u).fetch_add(1u);
+                    if_(offset<hybrid_capacity,[&]{
+                        hybrid_queue->write(offset,make_uint2(cluster,id));software=true;
+                    });
+                });
+                hybrid_flags->write(slot,cast<uint>(software));
+            }
+            if_(!software,[&]{compact_histogram->atomic((triangles-1u)/4u).fetch_add(1u);});
         });
     };
     auto compact_emit=compile_compact([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
@@ -77,7 +88,7 @@
                         if_(defer,[&]{
                             UInt slot=compact_deferred_count->atomic(0u).fetch_add(1u);
                             if_(slot<compact_capacity,[&]{compact_deferred->write(slot,make_uint2(cluster,id));});
-                        }).else_([&]{emit_compact_cluster(cluster,id,record.z);});
+                        }).else_([&]{emit_compact_cluster(cluster,id,record.z,bound,eye,fwd,right,up);});
                     });
                 });
             }
@@ -97,7 +108,7 @@
         if_((bound.w>=0.f)&(bound.w<FLT_MAX),[&]{
             keep=!hidden_by_hzb(bound,eye,fwd,right,up);
         });
-        if_(keep,[&]{emit_compact_cluster(ref.x,ref.y,raster_list->read(ref.x).z);});
+        if_(keep,[&]{emit_compact_cluster(ref.x,ref.y,raster_list->read(ref.x).z,bound,eye,fwd,right,up);});
         // Recovery output cannot overflow: it is a subset of a successfully
         // admitted deferred queue. Initial overflow already drew everything.
     });

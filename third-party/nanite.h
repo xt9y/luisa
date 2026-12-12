@@ -17177,7 +17177,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         UInt i=dispatch_id().x;
         UInt x=min(((i%sample_side)*2u+1u)*width/(2u*sample_side),width-1u);
         UInt y=min(((i/sample_side)*2u+1u)*height/(2u*sample_side),height-1u);
-        sample_depth->write(i,target->read(make_uint2(x,y)).y);
+        sample_depth->write(i,vis.depth->read(y*width+x));
     });
     struct DiagnosticReadback {
         lcompute::Event event;
@@ -17221,6 +17221,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (void)streaming_programs;
         (void)raster_maintenance_programs;
         (void)compact_programs;
+        (void)hybrid_resources;
         ++diagnostic_frame;
         if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
@@ -17257,6 +17258,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         CommandList commands;
         commands << depth.clear(1.f);
         commands << clear().dispatch(pixels);
+        if(hybrid_enabled)commands << hybrid_clear().dispatch(pixels);
         RasterState state{.cull_mode = CullMode::None,
                           .depth_state = DepthState{true, Comparison::Less, true}};
         MeshFormat format;
@@ -17337,7 +17339,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     !current_hzb&&occlusion&&history_valid,prev_eye,prev_fwd,prev_right,prev_up)
                     .dispatch(raster_batch_count*64u);
                 commands << compact_prepare(compact_dispatch,compact_count,compact_deferred_count,compact_recovery_count,compact_overflow,compact_histogram,compact_work,compact_cursor,compact_args,compact_capacity,!current_hzb).dispatch(1u);
-                commands << compact_scatter(compact_count,compact_overflow,compact_queue,raster_list,compact_work,compact_cursor).dispatch(compact_dispatch,0u,1u);
+                commands << compact_scatter(compact_count,compact_overflow,compact_queue,raster_list,compact_work,compact_cursor,hybrid_flags,hybrid_enabled).dispatch(compact_dispatch,0u,1u);
                 commands << compact_fallback_args(compact_overflow,raster_args,compact_fallback,raster_batch_count).dispatch(raster_batch_count);
                 draw(true);
             }
@@ -17399,7 +17401,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     commands << compact_recovery_args(compact_recovery_dispatch,compact_recovery_count).dispatch(1u);
                     commands << compact_recover(eye,fwd,right,up).dispatch(compact_recovery_dispatch,0u,1u);
                     commands << compact_prepare(compact_dispatch,compact_count,compact_deferred_count,compact_recovery_count,compact_overflow,compact_histogram,compact_work,compact_cursor,compact_args,compact_capacity,false).dispatch(1u);
-                    commands << compact_scatter(compact_count,compact_overflow,compact_queue,raster_list,compact_work,compact_cursor).dispatch(compact_dispatch,0u,1u);
+                    commands << compact_scatter(compact_count,compact_overflow,compact_queue,raster_list,compact_work,compact_cursor,hybrid_flags,hybrid_enabled).dispatch(compact_dispatch,0u,1u);
                     draw(true);
                 }
                 commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
@@ -17422,7 +17424,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 commands << clear_overflow_ranks(pages.request_queue_overflow,pages.requests,page_count).dispatch(overflow_rank_dispatch,0u,1u);
             }
         }
-        commands << copy().dispatch(pixels);
+        if(hybrid_enabled) {
+            commands << hybrid_prepare(hybrid_dispatch).dispatch(1u);
+            commands << hybrid_raster(true,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+            commands << hybrid_raster(false,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+            commands << hybrid_resolve().dispatch(pixels);
+        } else commands << copy().dispatch(pixels);
         if(async_measure) {
             diagnostic->camera=camera;
             diagnostic->has_depth=camera.debug_render_cells!=0u;
