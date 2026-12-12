@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
@@ -433,6 +434,21 @@ namespace world_archive {
         float chunk_size{};
         std::span<const BasicAssetRecord> assets;
         std::span<const BasicCellRecord> cells;
+        struct Prototype {
+            std::span<const Cluster> clusters;
+            std::span<const BasicCutRecord> cuts;
+            std::span<const BasicVoxelBrick> voxels;
+            std::span<const BasicPageRecord> pages;
+            std::array<double,3> lo{},hi{};
+            uint64_t geometry_hash{};
+        };
+        // Immutable archive metadata is independent of the extracted scene.
+        // Bounded cache: retain no decoded geometry, placement arrays or GPU
+        // resources here. Cache lifetime is the lifetime of the mapping.
+        static constexpr size_t prototype_cache_limit=16384u;
+        mutable std::mutex prototype_mutex;
+        mutable std::map<uint,Prototype> prototype_cache;
+        mutable size_t prototype_hits{},prototype_misses{};
         template<class T> std::span<const T> span(uint64_t offset,uint64_t count) const {
             check(offset<=payload_limit && offset%alignof(T)==0u &&
                   count<=(payload_limit-size_t(offset))/sizeof(T),
@@ -443,6 +459,55 @@ namespace world_archive {
             check(offset<=payload_limit&&count<=payload_limit-size_t(offset),
                   "Invalid basic page range");
             return mapping.data+size_t(offset);
+        }
+        Prototype prototype(uint id,const std::function<void()> &checkpoint={}) const {
+            {
+                std::lock_guard lock(prototype_mutex);
+                if(auto it=prototype_cache.find(id);it!=prototype_cache.end()) {
+                    ++prototype_hits;
+                    return it->second;
+                }
+            }
+            check(id<assets.size(),"Invalid basic mesh ID");
+            const auto &a=assets[id];
+            Prototype p;
+            p.clusters=span<Cluster>(a.cluster_offset,a.cluster_count);
+            p.cuts=span<BasicCutRecord>(a.cut_offset,a.cut_count);
+            p.voxels=span<BasicVoxelBrick>(a.voxel_offset,a.voxel_count);
+            p.pages=span<BasicPageRecord>(a.page_offset,a.page_count);
+            check(!p.clusters.empty()&&!p.pages.empty()&&!p.cuts.empty(),"Missing hierarchy data");
+            p.lo.fill(std::numeric_limits<double>::infinity());
+            p.hi.fill(-std::numeric_limits<double>::infinity());
+            size_t visited=0u;
+            for(const auto &c:p.clusters) {
+                if(checkpoint&&(visited++&4095u)==0u)checkpoint();
+                check(std::isfinite(c.bounds.radius)&&c.bounds.radius>=0.f,"Invalid prototype bounds");
+                for(unsigned k=0;k<3;++k) {
+                    check(std::isfinite(c.bounds.center[k]),"Invalid prototype center");
+                    p.lo[k]=std::min(p.lo[k],double(c.bounds.center[k])-c.bounds.radius);
+                    p.hi[k]=std::max(p.hi[k],double(c.bounds.center[k])+c.bounds.radius);
+                }
+            }
+            uint64_t hash=14695981039346656037ull;
+            auto mix=[&](uint64_t v){hash=(hash^v)*1099511628211ull;};
+            mix(p.clusters.size());mix(p.pages.size());
+            visited=0u;
+            for(const auto &page:p.pages) {
+                if(checkpoint&&(visited++&255u)==0u)checkpoint();
+                check(page.count>0u&&page.size>0u,"Invalid basic page");
+                const auto *data=bytes(page.offset,page.size);
+                mix(page.count);mix(page.size);
+                const auto n=std::min<uint64_t>(page.size,64u);
+                for(uint64_t j=0;j<n;++j){mix(data[j]);mix(data[page.size-1u-j]);}
+            }
+            p.geometry_hash=hash;
+            std::lock_guard lock(prototype_mutex);
+            ++prototype_misses;
+            // Do not grow with the full world. Once the cap is reached,
+            // uncached prototypes remain accessible directly from disk.
+            if(prototype_cache.size()<prototype_cache_limit)
+                prototype_cache.try_emplace(id,p);
+            return p;
         }
     };
     inline std::shared_ptr<const BasicArchive> open_basic(const std::string &path) {
@@ -601,33 +666,13 @@ namespace world_archive {
             if(found!=meshes.end())return found->second;
             check(id<archive->assets.size(),"Invalid basic mesh ID");
             const auto &a=archive->assets[id];
-            Mesh mesh{narrow(s.pages.size()),
-                archive->span<Cluster>(a.cluster_offset,a.cluster_count),a.material,a.color};
-            mesh.cuts=archive->span<BasicCutRecord>(a.cut_offset,a.cut_count);
-            mesh.voxels=archive->span<BasicVoxelBrick>(a.voxel_offset,a.voxel_count);
-            check(!mesh.clusters.empty()&&a.page_count&&!mesh.cuts.empty(),"Missing hierarchy data");
-            mesh.lo.fill(std::numeric_limits<double>::infinity());
-            mesh.hi.fill(-std::numeric_limits<double>::infinity());
-            for(const auto &c:mesh.clusters) {
-                check(std::isfinite(c.bounds.radius)&&c.bounds.radius>=0.f,"Invalid prototype bounds");
-                for(unsigned k=0;k<3;++k) {
-                    check(std::isfinite(c.bounds.center[k]),"Invalid prototype center");
-                    mesh.lo[k]=std::min(mesh.lo[k],double(c.bounds.center[k])-c.bounds.radius);
-                    mesh.hi[k]=std::max(mesh.hi[k],double(c.bounds.center[k])+c.bounds.radius);
-                }
-            }
-            const auto records=archive->span<BasicPageRecord>(a.page_offset,a.page_count);
-            uint64_t hash=14695981039346656037ull;
-            auto mix=[&](uint64_t v){hash=(hash^v)*1099511628211ull;};
-            mix(mesh.clusters.size());mix(records.size());
-            for(const auto &p:records) {
-                check(p.count>0u&&p.size>0u,"Invalid basic page");
-                const auto *bytes=archive->bytes(p.offset,p.size);
-                mix(p.count);mix(p.size);
-                const auto n=std::min<uint64_t>(p.size,64u);
-                for(uint64_t j=0;j<n;++j){mix(bytes[j]);mix(bytes[p.size-1u-j]);}
-            }
-            auto &candidates=geometry_cache[hash];
+            const auto p=archive->prototype(id,checkpoint);
+            Mesh mesh{narrow(s.pages.size()),p.clusters,a.material,a.color};
+            mesh.cuts=p.cuts;
+            mesh.voxels=p.voxels;
+            mesh.lo=p.lo;mesh.hi=p.hi;
+            const auto records=p.pages;
+            auto &candidates=geometry_cache[p.geometry_hash];
             for(const auto &g:candidates) {
                 if(g.page_count!=records.size()||g.clusters.size()!=mesh.clusters.size())continue;
                 bool same=std::equal(g.clusters.begin(),g.clusters.end(),mesh.clusters.begin(),
@@ -637,7 +682,8 @@ namespace world_archive {
                 for(size_t j=0;same&&j<records.size();++j) {
                     const auto &p=records[j];const auto &old=s.pages[g.page_base+j];
                     same=old.count==p.count&&old.bytes_size()==p.size&&
-                         std::memcmp(old.bytes_data(),archive->bytes(p.offset,p.size),size_t(p.size))==0;
+                         (old.bytes_data()==archive->bytes(p.offset,p.size)||
+                          std::memcmp(old.bytes_data(),archive->bytes(p.offset,p.size),size_t(p.size))==0);
                 }
                 if(same) {
                     mesh.page_base=g.page_base;
@@ -762,6 +808,12 @@ namespace world_archive {
         };
         if(selection.complete_world)for(const auto &cell:full_selection)consume_cell(cell);
         else for(const auto &cell:selection.cells)consume_cell(cell);
+        {
+            std::lock_guard lock(archive->prototype_mutex);
+            std::fprintf(stderr,"[chunks] archive %llu prototype cache: %zu entries, %zu hits / %zu misses\n",
+                (unsigned long long)archive->identity,archive->prototype_cache.size(),
+                archive->prototype_hits,archive->prototype_misses);
+        }
         }
         std::sort(s.basic_occupied_cells.begin(),s.basic_occupied_cells.end());
         s.basic_occupied_cells.erase(std::unique(s.basic_occupied_cells.begin(),s.basic_occupied_cells.end()),s.basic_occupied_cells.end());
