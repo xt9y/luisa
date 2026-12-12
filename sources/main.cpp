@@ -303,9 +303,19 @@ namespace init
              reader = REGION_READER, previous = ACTIVE_SOURCE,
              previous_gpu = ARCHIVE_MODE?NANITE->active_renderer():nullptr,
              world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL, progress = LOAD_PROGRESS]() mutable {
-                auto checkpoint = [cancelled] {
+                const uint64_t process_budget=archive_path.empty()?0u:
+                    nanite_detail::basic_budget_bytes("NANITE_BASIC_PROCESS_BUDGET_MIB");
+                auto last_memory_check=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+                auto checkpoint = [cancelled,process_budget,&last_memory_check] {
                     if (cancelled->load(std::memory_order_relaxed))
                         throw world_chunks::Cancelled{};
+                    const auto now=std::chrono::steady_clock::now();
+                    if(process_budget&&now-last_memory_check>=std::chrono::milliseconds(100)) {
+                        last_memory_check=now;
+                        const double footprint=loading::memory_mib();
+                        if(footprint>0.&&footprint*1048576.>=double(process_budget))
+                            throw std::runtime_error("Regional load exceeded NANITE_BASIC_PROCESS_BUDGET_MIB");
+                    }
                 };
                 const auto begin = std::chrono::steady_clock::now();
                 if(!archive_path.empty())
@@ -467,6 +477,9 @@ namespace init
                     result.gpu_milliseconds = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - gpu_begin).count();
                 }
+                checkpoint();
+                if(process_budget&&loading::memory_mib()*1048576.>=double(process_budget))
+                    throw std::runtime_error("Prepared region exceeded NANITE_BASIC_PROCESS_BUDGET_MIB");
                 progress->report("Waiting to publish scene", 1u, 1u);
                 return result;
             });
@@ -783,6 +796,8 @@ namespace renderer
                 ImGui::TextDisabled("Excludes driver, preview, CPU, in-flight staging and indirect storage.");
                 if(const auto budget=nanite_detail::basic_gpu_budget_bytes())
                     ImGui::Text("Nominal transition budget: %.1f MiB",double(budget)*gpu_mib);
+                if(const auto budget=nanite_detail::basic_budget_bytes("NANITE_BASIC_PROCESS_BUDGET_MIB"))
+                    ImGui::Text("Process footprint: %.1f / %.1f MiB",loading::memory_mib(),double(budget)*gpu_mib);
                 if(vis.scratch) {
                     const auto &scratch=*vis.scratch;
                     ImGui::Text("Scratch reused: %.2f MiB | new: %.2f MiB | spare: %.2f MiB",

@@ -20960,6 +20960,25 @@ nanite_renderer *nanite_create_reusing(nanite_scene *scene, void *device,
         if(!packed_basic)c.page_pool_mib = std::max(c.page_pool_mib,
             static_cast<uint32_t>(std::min<size_t>(4096u, root_pool_mib + headroom)));
         if(previous&&!previous->generation)previous=nullptr;
+        if(scene->data->basic_flat) {
+            const uint64_t budget=basic_gpu_budget_bytes();
+            if(budget) {
+                const auto *old=previous&&previous->generation->scene->basic_flat?previous->generation.get():nullptr;
+                const auto &s=*scene->data;
+                const bool pool=old&&old->config.page_pool_mib==c.page_pool_mib&&
+                    ((!s.basic_virtual_pages&&bool(old->pages.basic_lease))||
+                    (packed_basic&&env_enabled("NANITE_BASIC_SHARED_VIRTUAL_POOL")&&bool(old->pages.virtual_lease)));
+                const bool frame=old&&old->vis.basic_frame&&old->config.width==c.width&&old->config.height==c.height&&
+                    (env_enabled("NANITE_BASIC_SHARED_FRAME_TARGETS")||env_enabled("NANITE_BASIC_SHARED_VIRTUAL_POOL"));
+                const bool instances=old&&old->vis.instance_lease&&env_enabled("NANITE_BASIC_PERSISTENT_INSTANCES");
+                const bool visibility=old&&old->vis.metadata&&env_enabled("NANITE_BASIC_RETAIN_VISIBILITY_TABLES")&&
+                    (env_enabled("NANITE_BASIC_RETAIN_METADATA")||env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"));
+                const uint64_t occupied=old?old->vis.inventory.total:0u;
+                const uint64_t minimum=basic_gpu_minimum_new_bytes(s,c,pool,frame,instances,visibility);
+                require(occupied<=budget&&minimum<=budget-occupied,
+                    "Region cannot fit nominal GPU budget even with maximal sharing");
+            }
+        }
         auto r = std::make_unique<nanite_renderer>();
         r->generation = std::make_unique<nanite_generation>(scene->data,
             *static_cast<lcompute::Device *>(device),
