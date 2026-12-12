@@ -246,6 +246,9 @@ void nanite_destroy(nanite_renderer *renderer);
 /* Copy already resident pages for byte-identical reused compiled meshes. */
 int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer *source,
                             const uint32_t *mesh_remap, size_t mesh_count);
+/* Must be called on the render thread, at snapshot publication. The old
+ * renderer must stay alive until the queued same-stream transfers complete. */
+int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_renderer *source);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 void nanite_set_world_chunk_radius(nanite_renderer *renderer, uint32_t radius);
@@ -11786,6 +11789,8 @@ struct Page {
     // The owning Scene retains the mapping for every asynchronous decode.
     const unsigned char *mapped_bytes{};
     size_t mapped_size{};
+    // Immutable source identity, independent of renderer-local page slots.
+    uint64_t archive_id{},archive_offset{};
     const unsigned char *bytes_data() const noexcept {
         return mapped_bytes ? mapped_bytes : compressed.data();
     }
@@ -20420,6 +20425,66 @@ int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer
         destination->stream << std::move(commands.commit()) << luisa::compute::synchronize();
         ++dst.revision;
         std::fprintf(stderr, "[nanite] preserved %zu resident geometry pages across region publication\n", copies.size());
+        return 1;
+    });
+}
+
+int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_renderer *source)
+{
+    using namespace nanite_detail;
+    return checked<int>(0,[&]{
+        require(destination&&source&&destination!=source&&
+            destination->scene->basic_flat&&source->scene->basic_flat&&
+            &destination->stream==&source->stream,"Invalid basic page migration");
+        auto &dst=destination->pages;const auto &src=source->pages;
+        if(!dst.scene.basic_virtual_pages||dst.packed_geometry!=src.packed_geometry)return 1;
+        using Key=std::pair<uint64_t,uint64_t>;
+        std::map<Key,uint> lookup;
+        for(uint i=0u;i<dst.scene.pages.size();++i) {
+            const auto &p=dst.scene.pages[i];
+            if(p.archive_id)lookup.emplace(Key{p.archive_id,p.archive_offset},i);
+        }
+        auto residents=src.resident_pages;
+        std::sort(residents.begin(),residents.end(),[&](uint a,uint b){
+            return src.priority[a]==src.priority[b]?a<b:src.priority[a]>src.priority[b];
+        });
+        struct Copy {uint from,to,units;};
+        std::vector<Copy> copies;
+        for(uint old:residents) {
+            const auto &p=src.scene.pages[old];
+            if(!p.archive_id)continue;
+            const auto found=lookup.find(Key{p.archive_id,p.archive_offset});
+            if(found==lookup.end())continue;
+            const uint page=found->second;
+            if(dst.offsets[page]!=INVALID)continue;
+            const auto &next=dst.scene.pages[page];
+            if(next.count!=p.count||next.bytes_size()!=p.bytes_size()||
+                (next.bytes_data()!=p.bytes_data()&&
+                 std::memcmp(next.bytes_data(),p.bytes_data(),p.bytes_size())!=0))continue;
+            const uint units=src.resident_sizes[old];
+            if(!units)continue;
+            const uint slot=dst.allocate(units);
+            if(slot==INVALID)continue;
+            // Do not copy stale view priorities. The new view's requests
+            // will reprioritize retained detail or evict it as appropriate.
+            dst.mark_resident(page,slot,units);
+            copies.push_back({src.offsets[old],slot,units});
+        }
+        if(copies.empty())return 1;
+        lcompute::CommandList commands;
+        commands.reserve(copies.size()+1u,0u);
+        uint64_t words=0u;
+        for(const auto &c:copies) {
+            const size_t count=size_t(c.units)*dst.slot_words();
+            commands << dst.pool.view(size_t(c.to)*dst.slot_words(),count)
+                .copy_from(src.pool.view(size_t(c.from)*src.slot_words(),count));
+            words+=count;
+        }
+        commands << dst.table.copy_from(dst.offsets.data());
+        destination->stream << std::move(commands.commit());
+        ++dst.revision;
+        std::fprintf(stderr,"[basic-pool] retained %zu detail pages (%.2f MiB) across region update\n",
+            copies.size(),double(words)*sizeof(uint4)/1048576.);
         return 1;
     });
 }
