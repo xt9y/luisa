@@ -14048,7 +14048,7 @@ static_assert(sizeof(BasicRasterCameraConstants)==112u);
 
 static std::shared_ptr<lcompute::NativeRasterShader>
 create_hardware_raster_shader(
-    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false,bool compact_basic=false)
+    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false,bool compact_basic=false,bool packed_basic=false)
 {
     using namespace lcompute;
     std::string vertex_source = "#version 450\n#define NANITE_INDIRECT_BASE_INSTANCE ";
@@ -14056,6 +14056,7 @@ create_hardware_raster_shader(
     vertex_source += basic_cells ? "#define NANITE_BASIC_CELLS 1\n" : "#define NANITE_BASIC_CELLS 0\n";
     vertex_source += basic_voxels ? "#define NANITE_BASIC_VOXELS 1\n" : "#define NANITE_BASIC_VOXELS 0\n";
     vertex_source += compact_basic ? "#define NANITE_COMPACT_BASIC 1\n" : "#define NANITE_COMPACT_BASIC 0\n";
+    vertex_source += packed_basic ? "#define NANITE_PACKED_BASIC 1\n" : "#define NANITE_PACKED_BASIC 0\n";
     vertex_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -14092,6 +14093,26 @@ layout(location=5) out vec3 brick_point;
 layout(location=6) flat out uint brick_transform;
 #endif
 
+#if NANITE_PACKED_BASIC
+uint pool_word(uint address) {
+    return page_pool.values[address >> 2u][address & 3u];
+}
+uint cluster_channel(uint start,uint channel,uint index) {
+    if(pool_word(start)==0u)
+        return pool_word(start+1u+(channel/4u*128u+index)*4u+channel%4u);
+    uint header=start+1u+channel*3u;
+    uint base=pool_word(header);
+    uint width=pool_word(header+1u);
+    if(width==0u)return base;
+    uint bit=index*width;
+    uint address=start+pool_word(header+2u)+(bit>>5u);
+    uint shift=bit&31u;
+    uint v=pool_word(address)>>shift;
+    if(shift+width>32u)v|=pool_word(address+1u)<<(32u-shift);
+    if(width<32u)v&=(1u<<width)-1u;
+    return base+v;
+}
+#endif
 void main() {
     uint triangle = uint(gl_VertexIndex) / 3u;
     uint corner = uint(gl_VertexIndex) % 3u;
@@ -14137,7 +14158,11 @@ void main() {
 #endif
 #if NANITE_BASIC_CELLS
     uint page_slot = basic_pages.values[raster_cluster.x];
+#if NANITE_PACKED_BASIC
+    uint page_address = page_slot * 4u;
+#else
     uint page_address = (page_slot + raster_cluster.w) * 256u;
+#endif
     bool missing = page_slot == 0xffffffffu;
 #else
     uint page_address = raster_cluster.x;
@@ -14155,10 +14180,20 @@ void main() {
 #endif
         return;
     }
+#if NANITE_PACKED_BASIC
+    uint cluster_address=page_address+pool_word(page_address+1u+raster_cluster.w);
+    uint packed=cluster_channel(cluster_address,3u,triangle);
+    uint vertex_index=(packed>>(corner*8u))&255u;
+    vec3 local_position=uintBitsToFloat(uvec3(
+        cluster_channel(cluster_address,0u,vertex_index),
+        cluster_channel(cluster_address,1u,vertex_index),
+        cluster_channel(cluster_address,2u,vertex_index)));
+#else
     uint packed = page_pool.values[page_address + triangle].w;
     uint vertex_index = (packed >> (corner * 8u)) & 255u;
     vec3 local_position = uintBitsToFloat(
         page_pool.values[page_address + vertex_index].xyz);
+#endif
     vec4 r0 = transforms.values[transform_index * 3u + 0u];
     vec4 r1 = transforms.values[transform_index * 3u + 1u];
     vec4 r2 = transforms.values[transform_index * 3u + 2u];
@@ -14176,7 +14211,11 @@ void main() {
     brick_point=local_position;
     brick_transform=transform_index;
     if(brick_base!=0xffffffffu) {
+#if NANITE_PACKED_BASIC
+        brick_id=brick_base+uint(uintBitsToFloat(cluster_channel(cluster_address,5u,vertex_index)));
+#else
         brick_id=brick_base+uint(uintBitsToFloat(page_pool.values[page_address+128u+vertex_index].y));
+#endif
         mat3 linear=transpose(mat3(r0.xyz,r1.xyz,r2.xyz));
         brick_eye=inverse(linear)*(camera.eye.xyz-vec3(r0.w,r1.w,r2.w));
     }
@@ -16531,7 +16570,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     require(scene.basic_voxel_cluster_base.size()==scene.clusters.size(),"Missing voxel cluster metadata");
     auto voxel_meta=upload(gpu,upload_stream,scene.basic_voxel_cluster_base);
     auto voxel_bricks=upload(gpu,upload_stream,scene.basic_voxel_words);
-    auto raster_shader = create_hardware_raster_shader(gpu, false, true,voxel_selection);
+    auto raster_shader = create_hardware_raster_shader(gpu,false,true,voxel_selection,false,pages.packed_geometry);
     const auto cell_center_radius=scene.basic_cell_center_radius;
     const float chunk_size=scene.spatial_chunk_size;
     auto target = gpu.create_image<uint>(PixelStorage::INT2, make_uint2(width,height), 1u, false, true);
