@@ -20393,7 +20393,7 @@ struct nanite_scene {
     bool prepared = false;
 };
 
-struct nanite_renderer {
+struct nanite_generation {
     std::shared_ptr<nanite_detail::Scene> scene;
     luisa::compute::Stream &stream;
     nanite_config config;
@@ -20418,10 +20418,10 @@ struct nanite_renderer {
     bool near_cell_valid = false;
     double near_x{}, near_y{}, near_z{};
 
-    nanite_renderer(std::shared_ptr<nanite_detail::Scene> s,
+    nanite_generation(std::shared_ptr<nanite_detail::Scene> s,
                     luisa::compute::Device &gpu, luisa::compute::Stream &st,
                     luisa::compute::Stream &upload_stream, nanite_config c, bool shared,
-                    const nanite_renderer *previous=nullptr)
+                    const nanite_generation *previous=nullptr)
         : scene(std::move(s)), stream(st), config(c),
           pages(*scene, gpu, st, upload_stream, c.page_pool_mib,previous?&previous->pages:nullptr),
           vis(*scene, gpu, upload_stream, c.width * c.height,
@@ -20458,6 +20458,12 @@ struct nanite_renderer {
         }
 #endif
     }
+};
+
+// Keep the public handle stable while the address-sensitive generation
+// remains at a fixed heap address through asynchronous GPU retirement.
+struct nanite_renderer {
+    std::unique_ptr<nanite_generation> generation;
 };
 
 extern "C" {
@@ -20952,17 +20958,19 @@ nanite_renderer *nanite_create_reusing(nanite_scene *scene, void *device,
         const size_t headroom = !scene->data->basic_flat && c.world_chunk_size > 0.f ? std::min<size_t>(32u, c.page_pool_mib / 2u) : 0u;
         if(!packed_basic)c.page_pool_mib = std::max(c.page_pool_mib,
             static_cast<uint32_t>(std::min<size_t>(4096u, root_pool_mib + headroom)));
-        auto r = std::make_unique<nanite_renderer>(scene->data,
+        if(previous&&!previous->generation)previous=nullptr;
+        auto r = std::make_unique<nanite_renderer>();
+        r->generation = std::make_unique<nanite_generation>(scene->data,
             *static_cast<lcompute::Device *>(device),
             *static_cast<lcompute::Stream *>(stream),
             *static_cast<lcompute::Stream *>(upload_stream), c, shared,
-            scene->data->basic_flat&&previous&&previous->scene->basic_flat?previous:nullptr);
+            scene->data->basic_flat&&previous&&previous->generation->scene->basic_flat?previous->generation.get():nullptr);
         *static_cast<lcompute::Stream *>(upload_stream) << lcompute::synchronize();
         if(scene->data->basic_flat) {
             const uint64_t budget=basic_gpu_budget_bytes();
             if(budget) {
-                const uint64_t transition=previous&&previous->scene->basic_flat?
-                    r->vis.inventory.union_bytes(previous->vis.inventory):r->vis.inventory.total;
+                const uint64_t transition=previous&&previous->generation->scene->basic_flat?
+                    r->generation->vis.inventory.union_bytes(previous->generation->vis.inventory):r->generation->vis.inventory.total;
                 require(transition<=budget,"Nominal GPU region transition exceeds NANITE_BASIC_GPU_BUDGET_MIB");
             }
         }
@@ -20979,16 +20987,16 @@ int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer
 {
     using namespace nanite_detail;
     return checked<int>(0, [&] {
-        require(destination && source && destination != source && mesh_remap &&
-                &destination->stream == &source->stream, "Invalid residency migration");
-        auto &dst = destination->pages;
-        const auto &src = source->pages;
-        require(mesh_count == source->scene->assets.size(), "Invalid mesh remap size");
+        require(destination && destination->generation && source && source->generation && destination != source && mesh_remap &&
+                &destination->generation->stream == &source->generation->stream, "Invalid residency migration");
+        auto &dst = destination->generation->pages;
+        const auto &src = source->generation->pages;
+        require(mesh_count == source->generation->scene->assets.size(), "Invalid mesh remap size");
         std::vector<uint> page_remap(src.scene.pages.size(), INVALID);
         for (size_t mesh = 0; mesh < mesh_count; ++mesh) {
             if (mesh_remap[mesh] == INVALID) continue;
-            const auto &old = source->scene->assets[mesh];
-            const auto &next = destination->scene->assets.at(mesh_remap[mesh]);
+            const auto &old = source->generation->scene->assets[mesh];
+            const auto &next = destination->generation->scene->assets.at(mesh_remap[mesh]);
             require(old.groups.size() == next.groups.size(), "Reused mesh hierarchy mismatch");
             for (size_t i = 0; i < old.groups.size(); ++i)
                 page_remap[old.page_base + i] = next.page_base + uint(i);
@@ -21026,7 +21034,7 @@ int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer
                 .copy_from(src.pool.view(size_t(copy.from) * WORDS_PER_CLUSTER, words));
         }
         commands << dst.table.copy_from(dst.offsets.data());
-        destination->stream << std::move(commands.commit()) << luisa::compute::synchronize();
+        destination->generation->stream << std::move(commands.commit()) << luisa::compute::synchronize();
         ++dst.revision;
         std::fprintf(stderr, "[nanite] preserved %zu resident geometry pages across region publication\n", copies.size());
         return 1;
@@ -21037,10 +21045,10 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
 {
     using namespace nanite_detail;
     return checked<int>(0,[&]{
-        require(destination&&source&&destination!=source&&
-            destination->scene->basic_flat&&source->scene->basic_flat&&
-            &destination->stream==&source->stream,"Invalid basic page migration");
-        auto &dst=destination->pages;const auto &src=source->pages;
+        require(destination&&destination->generation&&source&&source->generation&&destination!=source&&
+            destination->generation->scene->basic_flat&&source->generation->scene->basic_flat&&
+            &destination->generation->stream==&source->generation->stream,"Invalid basic page migration");
+        auto &dst=destination->generation->pages;const auto &src=source->generation->pages;
         if(!dst.scene.basic_virtual_pages||dst.packed_geometry!=src.packed_geometry)return 1;
         using Key=std::pair<uint64_t,uint64_t>;
         std::map<Key,uint> lookup;
@@ -21096,7 +21104,7 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
             words+=count;
         }
         commands << dst.table.copy_from(dst.offsets.data());
-        destination->stream << std::move(commands.commit());
+        destination->generation->stream << std::move(commands.commit());
         ++dst.revision;
         std::fprintf(stderr,"[basic-pool] retained %zu detail pages without copies; copied %zu (%.2f MiB) across region update\n",
             retained,copies.size(),double(words)*sizeof(uint4)/1048576.);
@@ -21108,14 +21116,14 @@ int nanite_publish_basic_metadata(nanite_renderer *destination,nanite_renderer *
 {
     using namespace nanite_detail;
     return checked<int>(0,[&] {
-        require(destination,"Missing destination for metadata publication");
-        auto &next=destination->vis.metadata;
+        require(destination&&destination->generation,"Missing destination for metadata publication");
+        auto &next=destination->generation->vis.metadata;
         if(!next||next->pending.empty())return 1;
-        require(source&&source!=destination&& &source->stream==&destination->stream&&
-            !source->basic_metadata_superseded&&source->vis.metadata,
+        require(source&&source->generation&&source!=destination&& &source->generation->stream==&destination->generation->stream&&
+            !source->generation->basic_metadata_superseded&&source->generation->vis.metadata,
             "Invalid metadata publication source");
-        next->publish(destination->stream,source->vis.metadata.get());
-        source->basic_metadata_superseded=true;
+        next->publish(destination->generation->stream,source->generation->vis.metadata.get());
+        source->generation->basic_metadata_superseded=true;
         return 1;
     });
 }
@@ -21123,111 +21131,111 @@ int nanite_publish_basic_metadata(nanite_renderer *destination,nanite_renderer *
 void nanite_destroy(nanite_renderer *renderer)
 {
     if (renderer) {
-        renderer->stream << luisa::compute::synchronize();
+        if(renderer->generation)renderer->generation->stream << luisa::compute::synchronize();
         delete renderer;
     }
 }
 
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels)
 {
-    if (renderer && std::isfinite(pixels) && pixels > 0.f)
-        renderer->config.lod_pixels = pixels;
+    if (renderer && renderer->generation && std::isfinite(pixels) && pixels > 0.f)
+        renderer->generation->config.lod_pixels = pixels;
 }
 
 void nanite_set_world_chunk_radius(nanite_renderer *renderer, uint32_t radius)
 {
-    if (renderer) renderer->config.world_chunk_radius = radius;
+    if (renderer&&renderer->generation) renderer->generation->config.world_chunk_radius = radius;
 }
 
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius)
 {
-    if (renderer && std::isfinite(radius) && radius >= 0.f) {
-        renderer->config.streaming_radius = radius;
-        renderer->effective_streaming_radius = radius;
-        renderer->radius_recovery_frames = 0u;
-        renderer->capacity_view_valid = false;
+    if (renderer && renderer->generation && std::isfinite(radius) && radius >= 0.f) {
+        renderer->generation->config.streaming_radius = radius;
+        renderer->generation->effective_streaming_radius = radius;
+        renderer->generation->radius_recovery_frames = 0u;
+        renderer->generation->capacity_view_valid = false;
     }
 }
 
 float nanite_get_effective_streaming_radius(const nanite_renderer *renderer)
 {
-    return renderer ? renderer->effective_streaming_radius : 0.f;
+    return renderer&&renderer->generation ? renderer->generation->effective_streaming_radius : 0.f;
 }
 
 void nanite_set_capacity_radius_fallback(nanite_renderer *renderer, int enabled)
 {
-    if (!renderer) return;
-    renderer->capacity_radius_fallback = enabled != 0;
-    renderer->effective_streaming_radius = renderer->config.streaming_radius;
-    renderer->radius_recovery_frames = 0u;
-    renderer->capacity_view_valid = false;
+    if (!renderer||!renderer->generation) return;
+    renderer->generation->capacity_radius_fallback = enabled != 0;
+    renderer->generation->effective_streaming_radius = renderer->generation->config.streaming_radius;
+    renderer->generation->radius_recovery_frames = 0u;
+    renderer->generation->capacity_view_valid = false;
 }
 
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
 {
     using namespace nanite_detail;
     return checked<int>(0, [&] {
-        require(renderer && camera, "Invalid renderer or camera");
-        require(!renderer->basic_metadata_superseded&&
-            (!renderer->vis.metadata||renderer->vis.metadata->pending.empty()),
+        require(renderer && renderer->generation && camera, "Invalid renderer or camera");
+        require(!renderer->generation->basic_metadata_superseded&&
+            (!renderer->generation->vis.metadata||renderer->generation->vis.metadata->pending.empty()),
             "Render attempted before metadata publication or after supersession");
 #if NANITE_DEBUG_TIMING
         const auto render_begin = debug_clock::now();
-        const auto previous_timings = renderer->debug_timings;
-        const uint64_t frame = renderer->debug_timings.frame + 1u;
-        renderer->debug_timings = {};
-        renderer->debug_timings.frame = frame;
-        renderer->debug_timings.selected_clusters = previous_timings.selected_clusters;
-        renderer->debug_timings.groups_visited = previous_timings.groups_visited;
-        renderer->debug_timings.group_cluster_candidates =
+        const auto previous_timings = renderer->generation->debug_timings;
+        const uint64_t frame = renderer->generation->debug_timings.frame + 1u;
+        renderer->generation->debug_timings = {};
+        renderer->generation->debug_timings.frame = frame;
+        renderer->generation->debug_timings.selected_clusters = previous_timings.selected_clusters;
+        renderer->generation->debug_timings.groups_visited = previous_timings.groups_visited;
+        renderer->generation->debug_timings.group_cluster_candidates =
             previous_timings.group_cluster_candidates;
-        renderer->debug_timings.group_queue_overflows =
+        renderer->generation->debug_timings.group_queue_overflows =
             previous_timings.group_queue_overflows;
-        renderer->debug_timings.root_queue_overflows =
+        renderer->generation->debug_timings.root_queue_overflows =
             previous_timings.root_queue_overflows;
-        renderer->debug_timings.visible_instances =
+        renderer->generation->debug_timings.visible_instances =
             previous_timings.visible_instances;
-        renderer->debug_timings.visible_assemblies =
+        renderer->generation->debug_timings.visible_assemblies =
             previous_timings.visible_assemblies;
-        renderer->debug_timings.early_hzb_culled_assemblies =
+        renderer->generation->debug_timings.early_hzb_culled_assemblies =
             previous_timings.early_hzb_culled_assemblies;
-        renderer->debug_timings.groups_active = previous_timings.groups_active;
-        renderer->debug_timings.groups_refined = previous_timings.groups_refined;
-        renderer->debug_timings.groups_lod_stopped =
+        renderer->generation->debug_timings.groups_active = previous_timings.groups_active;
+        renderer->generation->debug_timings.groups_refined = previous_timings.groups_refined;
+        renderer->generation->debug_timings.groups_lod_stopped =
             previous_timings.groups_lod_stopped;
-        renderer->debug_timings.groups_page_wait = previous_timings.groups_page_wait;
-        renderer->debug_timings.root_groups_visited =
+        renderer->generation->debug_timings.groups_page_wait = previous_timings.groups_page_wait;
+        renderer->generation->debug_timings.root_groups_visited =
             previous_timings.root_groups_visited;
-        renderer->debug_timings.groups_terminal = previous_timings.groups_terminal;
-        renderer->debug_timings.visible_instance_overflow =
+        renderer->generation->debug_timings.groups_terminal = previous_timings.groups_terminal;
+        renderer->generation->debug_timings.visible_instance_overflow =
             previous_timings.visible_instance_overflow;
-        renderer->debug_timings.selected_triangles =
+        renderer->generation->debug_timings.selected_triangles =
             previous_timings.selected_triangles;
-        renderer->debug_timings.visible_triangles =
+        renderer->generation->debug_timings.visible_triangles =
             previous_timings.visible_triangles;
-        renderer->debug_timings.recovered_triangles =
+        renderer->generation->debug_timings.recovered_triangles =
             previous_timings.recovered_triangles;
-        renderer->debug_timings.submitted_vertex_invocations =
+        renderer->generation->debug_timings.submitted_vertex_invocations =
             previous_timings.submitted_vertex_invocations;
-        renderer->debug_timings.initial_visible_clusters =
+        renderer->generation->debug_timings.initial_visible_clusters =
             previous_timings.initial_visible_clusters;
-        renderer->debug_timings.recovered_clusters =
+        renderer->generation->debug_timings.recovered_clusters =
             previous_timings.recovered_clusters;
-        renderer->debug_timings.cluster_overflow =
+        renderer->generation->debug_timings.cluster_overflow =
             previous_timings.cluster_overflow;
-        renderer->debug_timings.requested_pages = previous_timings.requested_pages;
-        renderer->debug_timings.page_request_queue_overflows =
+        renderer->generation->debug_timings.requested_pages = previous_timings.requested_pages;
+        renderer->generation->debug_timings.page_request_queue_overflows =
             previous_timings.page_request_queue_overflows;
-        renderer->debug_timings.assembly_proxy_selected =
+        renderer->generation->debug_timings.assembly_proxy_selected =
             previous_timings.assembly_proxy_selected;
-        renderer->debug_timings.assembly_proxy_available_but_rejected =
+        renderer->generation->debug_timings.assembly_proxy_available_but_rejected =
             previous_timings.assembly_proxy_available_but_rejected;
         std::copy_n(previous_timings.assembly_proxy_error_bins, 8u,
-                    renderer->debug_timings.assembly_proxy_error_bins);
-        renderer->debug_timings.indexed_reference_draws =
-            renderer->indexed_reference_draws;
-        renderer->debug_timings.indexed_reference_triangles =
-            renderer->indexed_reference_triangles;
+                    renderer->generation->debug_timings.assembly_proxy_error_bins);
+        renderer->generation->debug_timings.indexed_reference_draws =
+            renderer->generation->indexed_reference_draws;
+        renderer->generation->debug_timings.indexed_reference_triangles =
+            renderer->generation->indexed_reference_triangles;
 #endif
         require(std::isfinite(camera->near_plane) && camera->near_plane > 0.f &&
                 std::isfinite(camera->tan_half_fov_y) && camera->tan_half_fov_y > 0.f,
@@ -21235,68 +21243,68 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
         for (int i = 0; i < 3; ++i)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
-        if (renderer->scene->basic_flat) {
-            renderer->pages.prefetch_basic(*camera);
-            renderer->dispatch(*camera, renderer->config.lod_pixels, 0.f, 0u, 1.f);
-            renderer->rendered = true;
+        if (renderer->generation->scene->basic_flat) {
+            renderer->generation->pages.prefetch_basic(*camera);
+            renderer->generation->dispatch(*camera, renderer->generation->config.lod_pixels, 0.f, 0u, 1.f);
+            renderer->generation->rendered = true;
             return 1;
         }
-        if (renderer->config.world_chunk_size > 0.f) {
+        if (renderer->generation->config.world_chunk_size > 0.f) {
             const double size = 8.; // metric LOD prefetch, independent of chunk size
             const double x = camera->position[0], y = camera->position[1], z = camera->position[2];
-            const double dx = x-renderer->near_x, dy = y-renderer->near_y, dz = z-renderer->near_z;
-            if (!renderer->near_cell_valid || dx*dx+dy*dy+dz*dz >= size*size*.0625) {
-                renderer->pages.prefetch_near(x, y, z, float(size));
-                renderer->near_x = x; renderer->near_y = y; renderer->near_z = z;
-                renderer->near_cell_valid = true;
+            const double dx = x-renderer->generation->near_x, dy = y-renderer->generation->near_y, dz = z-renderer->generation->near_z;
+            if (!renderer->generation->near_cell_valid || dx*dx+dy*dy+dz*dz >= size*size*.0625) {
+                renderer->generation->pages.prefetch_near(x, y, z, float(size));
+                renderer->generation->near_x = x; renderer->generation->near_y = y; renderer->generation->near_z = z;
+                renderer->generation->near_cell_valid = true;
             }
         }
         // A preflight capacity failure occurs before any commands are
         // submitted. Retry with a bounded radius rather than aborting the
         // application. Never hide this degraded mode: expose the radius
         // and periodically probe for recovery. Strict tests opt out.
-        const bool allow_fallback = renderer->capacity_radius_fallback &&
+        const bool allow_fallback = renderer->generation->capacity_radius_fallback &&
             !env_enabled("NANITE_STRICT_LOD") &&
             !env_enabled("NANITE_DISABLE_CAPACITY_FALLBACK") &&
             !env_enabled("NANITE_BENCHMARK_FRAMES");
-        const float requested_radius = renderer->config.streaming_radius;
-        const float previous_radius = renderer->effective_streaming_radius;
+        const float requested_radius = renderer->generation->config.streaming_radius;
+        const float previous_radius = renderer->generation->effective_streaming_radius;
         // Capacity also changes as requested root pages become resident.
         // Probe periodically at a stationary camera so an initial degraded
         // radius or HLOD cut cannot become permanent.
         auto same3 = [](const float *a, const float *b) {
             return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
         };
-        const auto &last = renderer->capacity_camera;
-        const bool changed = !renderer->capacity_view_valid ||
+        const auto &last = renderer->generation->capacity_camera;
+        const bool changed = !renderer->generation->capacity_view_valid ||
             !same3(camera->position, last.position) ||
             !same3(camera->forward, last.forward) ||
             !same3(camera->right, last.right) ||
             !same3(camera->up, last.up) ||
             camera->near_plane != last.near_plane ||
             camera->tan_half_fov_y != last.tan_half_fov_y ||
-            renderer->config.lod_pixels != renderer->capacity_lod ||
-            renderer->config.world_chunk_radius != renderer->capacity_chunk_radius;
+            renderer->generation->config.lod_pixels != renderer->generation->capacity_lod ||
+            renderer->generation->config.world_chunk_radius != renderer->generation->capacity_chunk_radius;
         const bool degraded = previous_radius != requested_radius ||
-            renderer->capacity_world_lod_scale > 1.f;
+            renderer->generation->capacity_world_lod_scale > 1.f;
         if (changed || !degraded || !allow_fallback)
-            renderer->radius_recovery_frames = 0u;
+            renderer->generation->radius_recovery_frames = 0u;
         const bool retry_full_cut = allow_fallback && degraded && !changed &&
-            ++renderer->radius_recovery_frames >= 120u;
-        if (retry_full_cut) renderer->radius_recovery_frames = 0u;
+            ++renderer->generation->radius_recovery_frames >= 120u;
+        if (retry_full_cut) renderer->generation->radius_recovery_frames = 0u;
         const bool reuse_cut = allow_fallback && !changed && !retry_full_cut;
         float radius = reuse_cut ? previous_radius : requested_radius;
         float world_lod_scale = reuse_cut ?
-            renderer->capacity_world_lod_scale : 1.f;
+            renderer->generation->capacity_world_lod_scale : 1.f;
         for (;;) {
             try {
-                renderer->dispatch(*camera, renderer->config.lod_pixels, radius,
-                                   renderer->config.world_chunk_radius, world_lod_scale);
+                renderer->generation->dispatch(*camera, renderer->generation->config.lod_pixels, radius,
+                                   renderer->generation->config.world_chunk_radius, world_lod_scale);
                 break;
             } catch (const CapacityExceeded &error) {
                 if (!allow_fallback || (radius > 0.f && radius <= .5f))
                     throw;
-                if (!renderer->scene->world_roots.empty() && world_lod_scale < 256.f) {
+                if (!renderer->generation->scene->world_roots.empty() && world_lod_scale < 256.f) {
                     // Try intermediate error budgets before selecting a much
                     // coarser world cut. Distance is already in projected error.
                     world_lod_scale *= 2.f;
@@ -21304,32 +21312,32 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
                 }
                 if (radius == requested_radius)
                     std::fprintf(stderr, "[nanite] %s\n", error.what());
-                const float initial = renderer->config.world_chunk_size > 0.f &&
-                    renderer->config.world_chunk_radius > 0u ?
-                    (float(renderer->config.world_chunk_radius) + .5f) *
-                        renderer->config.world_chunk_size * 1.414214f : 128.f;
+                const float initial = renderer->generation->config.world_chunk_size > 0.f &&
+                    renderer->generation->config.world_chunk_radius > 0u ?
+                    (float(renderer->generation->config.world_chunk_radius) + .5f) *
+                        renderer->generation->config.world_chunk_size * 1.414214f : 128.f;
                 radius = radius == 0.f ? initial : std::max(.5f, radius * .8f);
             }
         }
         if (changed || radius != previous_radius)
-            renderer->pages.reset_view_priorities = true;
-        if (world_lod_scale != renderer->capacity_world_lod_scale && world_lod_scale > 1.f)
+            renderer->generation->pages.reset_view_priorities = true;
+        if (world_lod_scale != renderer->generation->capacity_world_lod_scale && world_lod_scale > 1.f)
             std::fprintf(stderr, "[world] HLOD capacity scale %.1f (radius %.2f)\n", world_lod_scale, radius);
-        renderer->capacity_world_lod_scale = world_lod_scale;
-        renderer->capacity_camera = *camera;
-        renderer->capacity_lod = renderer->config.lod_pixels;
-        renderer->capacity_chunk_radius = renderer->config.world_chunk_radius;
-        renderer->capacity_view_valid = true;
-        renderer->effective_streaming_radius = radius;
+        renderer->generation->capacity_world_lod_scale = world_lod_scale;
+        renderer->generation->capacity_camera = *camera;
+        renderer->generation->capacity_lod = renderer->generation->config.lod_pixels;
+        renderer->generation->capacity_chunk_radius = renderer->generation->config.world_chunk_radius;
+        renderer->generation->capacity_view_valid = true;
+        renderer->generation->effective_streaming_radius = radius;
         if (radius != previous_radius)
             std::fprintf(stderr,
                 "[nanite] capacity-adjusted render radius %.2f (requested %.2f; zero = unlimited)\n",
                 radius, requested_radius);
 #if NANITE_DEBUG_TIMING
-        renderer->debug_timings.cpu_render_api_ms =
+        renderer->generation->debug_timings.cpu_render_api_ms =
             debug_elapsed_ms(render_begin);
 #endif
-        renderer->rendered = true;
+        renderer->generation->rendered = true;
         return 1;
     });
 }
@@ -21338,100 +21346,100 @@ int nanite_service(nanite_renderer *renderer)
 {
     using namespace nanite_detail;
     return checked<int>(0, [&] {
-        require(renderer && renderer->rendered, "Render before servicing pages");
-        if (renderer->scene->basic_flat) {
-            if(renderer->scene->basic_virtual_pages)renderer->pages.service_async();
-            renderer->rendered = false;
+        require(renderer && renderer->generation->rendered, "Render before servicing pages");
+        if (renderer->generation->scene->basic_flat) {
+            if(renderer->generation->scene->basic_virtual_pages)renderer->generation->pages.service_async();
+            renderer->generation->rendered = false;
             return 1;
         }
 #if NANITE_DEBUG_TIMING
         const auto service_begin = debug_clock::now();
         PageServiceCpuTimings page_service_timings;
-        const bool readback_ready = renderer->pages.service_async(
-            &renderer->vis.counts, &renderer->vis.debug_counts,
+        const bool readback_ready = renderer->generation->pages.service_async(
+            &renderer->generation->vis.counts, &renderer->generation->vis.debug_counts,
             &page_service_timings,
-            renderer->debug_timings.frame);
-        renderer->debug_timings.cpu_page_service_event_poll_ms =
+            renderer->generation->debug_timings.frame);
+        renderer->generation->debug_timings.cpu_page_service_event_poll_ms =
             page_service_timings.event_poll_ms;
-        renderer->debug_timings.cpu_page_service_upload_ms =
+        renderer->generation->debug_timings.cpu_page_service_upload_ms =
             page_service_timings.upload_ms;
-        renderer->debug_timings.cpu_page_service_request_ms =
+        renderer->generation->debug_timings.cpu_page_service_request_ms =
             page_service_timings.request_ms;
-        renderer->debug_timings.cpu_page_service_decode_ms =
+        renderer->generation->debug_timings.cpu_page_service_decode_ms =
             page_service_timings.decode_ms;
-        renderer->debug_timings.cpu_page_service_submit_ms =
+        renderer->generation->debug_timings.cpu_page_service_submit_ms =
             page_service_timings.submit_ms;
-        renderer->debug_timings.gpu_counters_valid =
+        renderer->generation->debug_timings.gpu_counters_valid =
             uint32_t(readback_ready);
         if (readback_ready) {
-            renderer->debug_timings.gpu_counters_frame =
-                renderer->pages.debug_count_readback_frame;
-            const auto &gpu_counts = renderer->pages.debug_count_readback;
+            renderer->generation->debug_timings.gpu_counters_frame =
+                renderer->generation->pages.debug_count_readback_frame;
+            const auto &gpu_counts = renderer->generation->pages.debug_count_readback;
             const auto &group_gpu_counts =
-                renderer->pages.group_debug_count_readback;
-            renderer->debug_timings.selected_clusters = std::min(
-                gpu_counts[0], renderer->vis.capacity);
-            renderer->debug_timings.groups_visited = group_gpu_counts[0];
-            renderer->debug_timings.group_cluster_candidates =
+                renderer->generation->pages.group_debug_count_readback;
+            renderer->generation->debug_timings.selected_clusters = std::min(
+                gpu_counts[0], renderer->generation->vis.capacity);
+            renderer->generation->debug_timings.groups_visited = group_gpu_counts[0];
+            renderer->generation->debug_timings.group_cluster_candidates =
                 group_gpu_counts[1];
-            renderer->debug_timings.group_queue_overflows = group_gpu_counts[2];
-            renderer->debug_timings.root_queue_overflows = group_gpu_counts[33];
-            renderer->debug_timings.groups_active = group_gpu_counts[3];
-            renderer->debug_timings.groups_refined = group_gpu_counts[4];
-            renderer->debug_timings.groups_lod_stopped = group_gpu_counts[5];
-            renderer->debug_timings.groups_page_wait = group_gpu_counts[6];
-            renderer->debug_timings.root_groups_visited = group_gpu_counts[7];
-            renderer->debug_timings.groups_terminal = group_gpu_counts[8];
-            renderer->debug_timings.visible_assemblies = group_gpu_counts[22];
-            renderer->debug_timings.visible_instance_overflow =
+            renderer->generation->debug_timings.group_queue_overflows = group_gpu_counts[2];
+            renderer->generation->debug_timings.root_queue_overflows = group_gpu_counts[33];
+            renderer->generation->debug_timings.groups_active = group_gpu_counts[3];
+            renderer->generation->debug_timings.groups_refined = group_gpu_counts[4];
+            renderer->generation->debug_timings.groups_lod_stopped = group_gpu_counts[5];
+            renderer->generation->debug_timings.groups_page_wait = group_gpu_counts[6];
+            renderer->generation->debug_timings.root_groups_visited = group_gpu_counts[7];
+            renderer->generation->debug_timings.groups_terminal = group_gpu_counts[8];
+            renderer->generation->debug_timings.visible_assemblies = group_gpu_counts[22];
+            renderer->generation->debug_timings.visible_instance_overflow =
                 group_gpu_counts[23];
-            renderer->debug_timings.visible_instances = group_gpu_counts[24];
-            renderer->debug_timings.early_hzb_culled_assemblies =
+            renderer->generation->debug_timings.visible_instances = group_gpu_counts[24];
+            renderer->generation->debug_timings.early_hzb_culled_assemblies =
                 group_gpu_counts[34];
-            renderer->debug_timings.early_hzb_culled_candidate_blocks =
+            renderer->generation->debug_timings.early_hzb_culled_candidate_blocks =
                 group_gpu_counts[35];
-            renderer->debug_timings.candidate_blocks_queued =
+            renderer->generation->debug_timings.candidate_blocks_queued =
                 group_gpu_counts[36];
-            renderer->debug_timings.candidate_block_queue_overflows =
+            renderer->generation->debug_timings.candidate_block_queue_overflows =
                 group_gpu_counts[37];
             std::copy_n(group_gpu_counts.begin() + 13, 7,
-                        renderer->debug_timings.group_lod_error_bins);
-            renderer->debug_timings.selected_triangles = group_gpu_counts[9];
-            renderer->debug_timings.visible_triangles = group_gpu_counts[10];
-            renderer->debug_timings.recovered_triangles = group_gpu_counts[11];
-            renderer->debug_timings.submitted_vertex_invocations =
+                        renderer->generation->debug_timings.group_lod_error_bins);
+            renderer->generation->debug_timings.selected_triangles = group_gpu_counts[9];
+            renderer->generation->debug_timings.visible_triangles = group_gpu_counts[10];
+            renderer->generation->debug_timings.recovered_triangles = group_gpu_counts[11];
+            renderer->generation->debug_timings.submitted_vertex_invocations =
                 group_gpu_counts[12];
-            renderer->debug_timings.initial_visible_clusters = gpu_counts[1];
-            renderer->debug_timings.recovered_clusters = gpu_counts[2];
-            renderer->debug_timings.cluster_overflow = gpu_counts[3];
-            renderer->debug_timings.requested_pages =
-                renderer->pages.request_count_readback;
-            renderer->debug_timings.page_request_queue_overflows =
-                renderer->pages.request_overflow_readback;
-            renderer->debug_timings.assembly_proxy_selected =
+            renderer->generation->debug_timings.initial_visible_clusters = gpu_counts[1];
+            renderer->generation->debug_timings.recovered_clusters = gpu_counts[2];
+            renderer->generation->debug_timings.cluster_overflow = gpu_counts[3];
+            renderer->generation->debug_timings.requested_pages =
+                renderer->generation->pages.request_count_readback;
+            renderer->generation->debug_timings.page_request_queue_overflows =
+                renderer->generation->pages.request_overflow_readback;
+            renderer->generation->debug_timings.assembly_proxy_selected =
                 group_gpu_counts[20];
-            renderer->debug_timings.assembly_proxy_available_but_rejected =
+            renderer->generation->debug_timings.assembly_proxy_available_but_rejected =
                 group_gpu_counts[21];
             std::copy_n(group_gpu_counts.begin() + 25, 8u,
-                        renderer->debug_timings.assembly_proxy_error_bins);
+                        renderer->generation->debug_timings.assembly_proxy_error_bins);
         }
-        renderer->debug_timings.cpu_page_service_ms =
+        renderer->generation->debug_timings.cpu_page_service_ms =
             debug_elapsed_ms(service_begin);
 #else
-        renderer->pages.service_async();
+        renderer->generation->pages.service_async();
 #endif
-        renderer->rendered = false;
+        renderer->generation->rendered = false;
         return 1;
     });
 }
 
 nanite_buffers nanite_get_buffers(nanite_renderer *r)
 {
-    if (!r) return {};
-    return {&r->vis.depth, &r->vis.id, &r->vis.clusters, &r->vis.cluster_info,
-            &r->vis.transforms, &r->vis.colors, &r->pages.pool, &r->pages.table,
-            r->config.width, r->config.height, &r->vis.counts,
-            uint32_t(nanite_detail::has_shared_instances(*r->scene)),uint32_t(r->pages.packed_geometry)};
+    if (!r||!r->generation) return {};
+    return {&r->generation->vis.depth, &r->generation->vis.id, &r->generation->vis.clusters, &r->generation->vis.cluster_info,
+            &r->generation->vis.transforms, &r->generation->vis.colors, &r->generation->pages.pool, &r->generation->pages.table,
+            r->generation->config.width, r->generation->config.height, &r->generation->vis.counts,
+            uint32_t(nanite_detail::has_shared_instances(*r->generation->scene)),uint32_t(r->generation->pages.packed_geometry)};
 }
 
 #if NANITE_DEBUG_TIMING
@@ -21440,8 +21448,8 @@ int nanite_get_debug_timings(const nanite_renderer *renderer,
 {
     using namespace nanite_detail;
     return checked<int>(0, [&] {
-        require(renderer && timings, "Invalid renderer or timing output");
-        *timings = renderer->debug_timings;
+        require(renderer && renderer->generation && timings, "Invalid renderer or timing output");
+        *timings = renderer->generation->debug_timings;
         return 1;
     });
 }

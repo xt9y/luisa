@@ -70,6 +70,9 @@ typedef struct Nanite {
     nanite_scene_info info{};
     nanite_config config;
     nanite_renderer *renderer{};
+    nanite_renderer *active_renderer() const noexcept {
+        return renderer&&renderer->generation?renderer:nullptr;
+    }
 
 } Nanite;
 
@@ -298,7 +301,7 @@ namespace init
         REGION_JOB = std::async(std::launch::async,
             [window, spawn, path, archive_path, infer_spawn, chunk_mode, size, full_world, config, async_gpu,
              reader = REGION_READER, previous = ACTIVE_SOURCE,
-             previous_gpu = ARCHIVE_MODE?NANITE->renderer:nullptr,
+             previous_gpu = ARCHIVE_MODE?NANITE->active_renderer():nullptr,
              world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL, progress = LOAD_PROGRESS]() mutable {
                 auto checkpoint = [cancelled] {
                     if (cancelled->load(std::memory_order_relaxed))
@@ -719,13 +722,13 @@ namespace renderer
             ImGui::Checkbox("Streamed chunks debug",&init::SHOW_STREAM_CHUNKS);
             ImGui::Text("State: %s",init::REGION_STATUS.c_str());
             if(ImGui::SliderFloat("Projected error (px)",&init::NANITE->config.lod_pixels,.25f,4.f,"%.2f"))
-                if(init::NANITE->renderer)nanite_set_lod_pixels(init::NANITE->renderer,init::NANITE->config.lod_pixels);
+                if(init::NANITE->active_renderer())nanite_set_lod_pixels(init::NANITE->active_renderer(),init::NANITE->config.lod_pixels);
             if(init::BASIC_REGION_READY&&init::ACTIVE_SOURCE) {
                 ImGui::Text("Resident occupied cells: %zu",init::ACTIVE_SOURCE->loaded_cells());
                 ImGui::Text("Original triangles: %zu",init::NANITE->info.source_triangles);
             }
-            if(init::NANITE->renderer) {
-                const auto &pages=init::NANITE->renderer->pages;
+            if(init::NANITE->active_renderer()) {
+                const auto &pages=init::NANITE->active_renderer()->generation->pages;
                 ImGui::Text("Resident pages: %zu / %zu",pages.resident_pages.size(),pages.scene.pages.size());
                 if(pages.virtual_lease) {
                     const auto &arena=*pages.virtual_lease->arena;
@@ -766,7 +769,7 @@ namespace renderer
                     if(!pages.basic_dependencies.nodes.empty())
                         ImGui::Text("Dependency promotions: %llu",(unsigned long long)pages.basic_dependency_promotions);
                 }
-                const auto &vis=init::NANITE->renderer->vis;
+                const auto &vis=init::NANITE->active_renderer()->generation->vis;
                 using MemoryClass=nanite_detail::BasicGpuInventory::Class;
                 constexpr double gpu_mib=1./1048576.;
                 const auto &inventory=vis.inventory;
@@ -829,8 +832,8 @@ namespace renderer
             if (init::world_fully_covered(init::ACTIVE_WINDOW)) ImGui::TextUnformatted("Authored world covered");
             }
             if (init::ARCHIVE_MODE) {
-                if (init::NANITE->renderer) {
-                    const auto &pages = init::NANITE->renderer->pages;
+                if (init::NANITE->active_renderer()) {
+                    const auto &pages = init::NANITE->active_renderer()->generation->pages;
                     ImGui::Text("GPU resident pages: %zu / %zu | queued: %zu",
                         pages.resident_pages.size(), pages.scene.pages.size(),
                         pages.pending_page_requests.size());
@@ -862,17 +865,17 @@ namespace renderer
         }
         if (!init::RENDER_FAILURE.empty())
             ImGui::TextWrapped("%s", init::RENDER_FAILURE.c_str());
-        const float actual_radius = init::NANITE->renderer ?
-            nanite_get_effective_streaming_radius(init::NANITE->renderer) : 0.f;
-        if (init::NANITE->renderer && actual_radius != init::NANITE->config.streaming_radius)
+        const float actual_radius = init::NANITE->active_renderer() ?
+            nanite_get_effective_streaming_radius(init::NANITE->active_renderer()) : 0.f;
+        if (init::NANITE->active_renderer() && actual_radius != init::NANITE->config.streaming_radius)
             ImGui::Text("Capacity-limited render radius: %.1f m", actual_radius);
         ImGui::Text("Voxel LOD: %zu proxy meshes | %zu stored triangles",
             init::NANITE->info.voxel_proxy_meshes, init::NANITE->info.voxel_proxy_triangles);
         ImGui::TextDisabled("LOD uses 3D distance and screen error");
         if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
         {
-            if (init::NANITE->renderer)
-                nanite_set_lod_pixels(init::NANITE->renderer, init::NANITE->config.lod_pixels);
+            if (init::NANITE->active_renderer())
+                nanite_set_lod_pixels(init::NANITE->active_renderer(), init::NANITE->config.lod_pixels);
         }
         ImGui::End();
     }
@@ -1122,18 +1125,18 @@ namespace init
             if (prepared.renderer) init::NANITE->renderer = prepared.renderer.release();
             else init::NANITE->renderer = nanite_create(
                 prepared.scene->get(), &init::GPU, &init::STREAM, &init::NANITE->config);
-            model::check(bool(init::NANITE->renderer));
-            nanite_set_capacity_radius_fallback(init::NANITE->renderer, true);
+            model::check(bool(init::NANITE->active_renderer()));
+            nanite_set_capacity_radius_fallback(init::NANITE->active_renderer(), true);
         }
 #if NANITE_DEBUG_TIMING
         if (debug_lod_pixels > 0.f) {
             init::NANITE->config.lod_pixels = debug_lod_pixels;
-            nanite_set_lod_pixels(init::NANITE->renderer, debug_lod_pixels);
+            nanite_set_lod_pixels(init::NANITE->active_renderer(), debug_lod_pixels);
         }
         if (!CHUNK_MODE && debug_streaming_radius >= 0.f) {
             init::NANITE->config.streaming_radius = debug_streaming_radius;
             nanite_set_streaming_radius(
-                init::NANITE->renderer, debug_streaming_radius);
+                init::NANITE->active_renderer(), debug_streaming_radius);
         }
 #endif
         std::fprintf(stderr, "[nanite] initial GPU setup %.1f ms\n",
@@ -1314,8 +1317,8 @@ static bool poll_retired_basic_region()
     if(!RETIRED_REGION)return true;
     auto &old=*RETIRED_REGION;
     if(!old.event.is_completed(old.fence))return false;
-    if(old.renderer&&old.renderer->pages.decode_future.valid()&&
-        old.renderer->pages.decode_future.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+    if(old.renderer&&old.renderer->generation&&old.renderer->generation->pages.decode_future.valid()&&
+        old.renderer->generation->pages.decode_future.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
         return false;
     old.preview.unregister(WINDOW);
     // All old raster, preview and residency commands precede the fence.
@@ -1366,39 +1369,53 @@ static void service_basic_region()
                     model::check(nanite_get_scene_info(prepared.scene->get(),&info));
                     if(prepared.renderer)next=std::move(prepared.renderer);
                     else next.reset(nanite_create_reusing(prepared.scene->get(),&GPU,&STREAM,&STREAM,
-                        &NANITE->config,NANITE->renderer));
+                        &NANITE->config,NANITE->active_renderer()));
                     model::check(bool(next));
                 }
-                if(next&&NANITE->renderer)
-                    model::check(nanite_migrate_basic_pages(next.get(),NANITE->renderer));
+                if(next&&NANITE->active_renderer())
+                    model::check(nanite_migrate_basic_pages(next.get(),NANITE->active_renderer()));
                 if(next) {
-                    const auto &new_memory=next->vis.inventory;
-                    BASIC_LAST_TRANSITION_GPU_BYTES=NANITE->renderer?
-                        new_memory.union_bytes(NANITE->renderer->vis.inventory):new_memory.total;
+                    const auto &new_memory=next->generation->vis.inventory;
+                    BASIC_LAST_TRANSITION_GPU_BYTES=NANITE->active_renderer()?
+                        new_memory.union_bytes(NANITE->active_renderer()->generation->vis.inventory):new_memory.total;
                     BASIC_PEAK_TRANSITION_GPU_BYTES=std::max(BASIC_PEAK_TRANSITION_GPU_BYTES,BASIC_LAST_TRANSITION_GPU_BYTES);
                     std::fprintf(stderr,"[basic-memory] candidate %.2f MiB; unique old + new %.2f MiB\n",
                         double(new_memory.total)/1048576.,double(BASIC_LAST_TRANSITION_GPU_BYTES)/1048576.);
                 }
                 auto preview=create_nanite_preview(next.get(),&SHADERS[2]);
+                // A vacant candidate permits the stable handle to survive
+                // an empty region without exposing a fake active renderer.
+                const bool keep_handle=NANITE->renderer&&
+                    nanite_detail::env_enabled("NANITE_BASIC_PERMANENT_RENDERER");
+                if(keep_handle&&!next)next=PreparedRenderer{new nanite_renderer,nanite_destroy};
                 auto retire_event=GPU.create_event();
                 auto retire_signal=retire_event.signal();
                 const uint64_t retire_fence=retire_signal.fence;
                 // All old frame commands have already been submitted on
                 // STREAM. Patch shared table ranges only here, never from
                 // the worker's upload stream. Discarded jobs remain read-only.
-                if(next)model::check(nanite_publish_basic_metadata(next.get(),NANITE->renderer));
+                if(next&&next->generation)model::check(nanite_publish_basic_metadata(next.get(),NANITE->active_renderer()));
                 STREAM << std::move(retire_signal);
                 // The texture registration belongs to the new preview
                 // if both generations use the same persistent image.
                 if(preview.viewport_texture==SHADERS[2].viewport_texture)
                     SHADERS[2].viewport_texture=0u;
+                PreparedRenderer retired{nullptr,nanite_destroy};
+                if(keep_handle) {
+                    // Neither generation is relocated: callbacks and CPU
+                    // readbacks remain valid until the retirement fence.
+                    NANITE->renderer->generation.swap(next->generation);
+                    retired=std::move(next);
+                } else {
+                    retired.reset(NANITE->renderer);
+                    NANITE->renderer=next.release();
+                }
                 RETIRED_REGION.emplace(RetiredRegion{
-                    PreparedRenderer{NANITE->renderer,nanite_destroy},std::move(SHADERS[2]),
+                    std::move(retired),std::move(SHADERS[2]),
                     std::move(retire_event),retire_fence});
                 SHADERS[2]=std::move(preview);
                 PREVIEW_READY=false;
-                NANITE->renderer=next.release();
-                if(NANITE->renderer)nanite_set_lod_pixels(NANITE->renderer,NANITE->config.lod_pixels);
+                if(NANITE->active_renderer())nanite_set_lod_pixels(NANITE->active_renderer(),NANITE->config.lod_pixels);
                 NANITE->info=info;
                 ACTIVE_SOURCE=std::move(prepared.scene);
                 ACTIVE_WINDOW=prepared.window;
@@ -1485,8 +1502,8 @@ static void service_world_region()
                         // bounded transient queues. Strict benchmark modes still disable fallback.
                         nanite_set_capacity_radius_fallback(next.get(), true);
                         const auto &remap = prepared.scene->previous_mesh_remap();
-                        if (NANITE->renderer && !remap.empty())
-                            model::check(nanite_migrate_residency(next.get(), NANITE->renderer,
+                        if (NANITE->active_renderer() && !remap.empty())
+                            model::check(nanite_migrate_residency(next.get(), NANITE->active_renderer(),
                                 remap.data(), remap.size()));
                         // Transactional handoff: the new scene must render
                         // successfully before the old renderer is released.
@@ -1828,7 +1845,7 @@ int main(int argc, char **argv)
         init::timeline_label("FrameClear", init::SHADERS[0].viewport_shader.handle());
 #endif
 
-        init::SHADERS[2] = create_nanite_preview(init::NANITE->renderer);
+        init::SHADERS[2] = create_nanite_preview(init::NANITE->active_renderer());
 #if NANITE_DEBUG_TIMING
         init::timeline_label("NanitePreview", init::SHADERS[2].handle());
         init::TIMING_CSV.open("build/nanite-frame-timing.csv", std::ios::out | std::ios::trunc);
@@ -1960,7 +1977,7 @@ int main(int argc, char **argv)
                     frame / frames_per_lod, benchmark_lod_sweep.size() - 1u);
                 const float pixels = benchmark_lod_sweep[lod_index];
                 init::NANITE->config.lod_pixels = pixels;
-                nanite_set_lod_pixels(init::NANITE->renderer, pixels);
+                nanite_set_lod_pixels(init::NANITE->active_renderer(), pixels);
             }
 #endif
             const auto pos=renderer::CAMERA->pos;
@@ -1974,9 +1991,9 @@ int main(int argc, char **argv)
             }
             init::FRAME_RENDERED = !init::ARCHIVE_MODE || init::BASIC_REGION_READY;
             if(!init::FRAME_RENDERED)init::PREVIEW_READY=false;
-            if (!init::ARCHIVE_MODE && init::NANITE->renderer && init::CHUNK_MODE && !init::FULL_WORLD_MODE)
-                nanite_set_world_chunk_radius(init::NANITE->renderer, init::CHUNK_RADIUS);
-            if (init::FRAME_RENDERED && init::NANITE->renderer && !nanite_render(init::NANITE->renderer, &view)) {
+            if (!init::ARCHIVE_MODE && init::NANITE->active_renderer() && init::CHUNK_MODE && !init::FULL_WORLD_MODE)
+                nanite_set_world_chunk_radius(init::NANITE->active_renderer(), init::CHUNK_RADIUS);
+            if (init::FRAME_RENDERED && init::NANITE->active_renderer() && !nanite_render(init::NANITE->active_renderer(), &view)) {
                 const std::string error = nanite_error();
                 // Only recover from the known pre-submission capacity check.
                 // Other GPU or geometry errors remain fatal and visible.
@@ -2005,9 +2022,9 @@ int main(int argc, char **argv)
             init::WINDOW->render_frame();
             if (frame == 0u)
                 std::fprintf(stderr, "[startup] first interactive frame %.1f ms\n", init::startup_ms());
-            if (!init::FIRST_GEOMETRY_PRESENTED && init::NANITE->renderer &&
+            if (!init::FIRST_GEOMETRY_PRESENTED && init::NANITE->active_renderer() &&
                 init::FRAME_RENDERED && init::PREVIEW_READY &&
-                !init::NANITE->renderer->pages.resident_pages.empty()) {
+                !init::NANITE->active_renderer()->generation->pages.resident_pages.empty()) {
                 init::FIRST_GEOMETRY_PRESENTED = true;
                 std::fprintf(stderr, "[startup] first frame with resident geometry submitted %.1f ms\n", init::startup_ms());
             }
@@ -2020,8 +2037,8 @@ int main(int argc, char **argv)
             // page requests don't wait four presentations per hierarchy level.
             if (++frame % (init::CHUNK_MODE ? 1u : 4u) == 0u)
             {
-                if (init::NANITE->renderer && init::FRAME_RENDERED)
-                    model::check(nanite_service(init::NANITE->renderer));
+                if (init::NANITE->active_renderer() && init::FRAME_RENDERED)
+                    model::check(nanite_service(init::NANITE->active_renderer()));
 #if NANITE_DEBUG_TIMING
                 init::timeline_mark("frame=" + std::to_string(frame) + "/page_service");
 #endif
@@ -2030,8 +2047,8 @@ int main(int argc, char **argv)
             // The frame's timing data belongs to the renderer that drew
             // it, not to the next renderer installed at the frame boundary.
             nanite_debug_timings timings{};
-            if (init::NANITE->renderer)
-                model::check(nanite_get_debug_timings(init::NANITE->renderer, &timings));
+            if (init::NANITE->active_renderer())
+                model::check(nanite_get_debug_timings(init::NANITE->active_renderer(), &timings));
 #endif
             service_world_region();
 #if NANITE_DEBUG_TIMING
