@@ -159,3 +159,48 @@ static auto acquire_basic_streaming_programs(lcompute::Device &gpu) {
     cache[&gpu]=programs;
     return programs;
 }
+
+// Count/reset maintenance has no immutable region-specific specialization.
+static auto acquire_basic_raster_maintenance_programs(lcompute::Device &gpu) {
+    using namespace lcompute;
+    auto build=[&] {
+        auto prepare_raster_batches=gpu.compile<1>([](BufferVar<uint4> raster_batch_meta,BufferVar<uint> draw_args,
+                BufferVar<uint> raster_args,BufferVar<uint> dag_kind,UInt raster_batch_count) {
+            UInt batch=dispatch_id().x;
+            if_(batch>=raster_batch_count,[&]{return_();});
+            UInt4 meta=raster_batch_meta->read(batch);
+            UInt count=draw_args->read(meta.x*4u+1u);
+            raster_args->write(batch*4u+1u,ite((meta.w==0u)&(dag_kind->read(meta.x)!=1u),count,0u));
+        });
+        auto snapshot_counts=gpu.compile<1>([](BufferVar<uint> dag_kind,BufferVar<uint> draw_args,
+                BufferVar<uint> raster_args,BufferVar<uint> profile_counts,BufferVar<uint> raster_profile_counts,
+                UInt draw_count,UInt raster_batch_count,Bool add) {
+            UInt i=dispatch_id().x;
+            if_(i<draw_count,[&]{
+                UInt n=ite(dag_kind->read(i)==2u,0u,draw_args->read(i*4u+1u));
+                if_(add,[&]{n+=profile_counts->read(i);});
+                profile_counts->write(i,n);
+            });
+            if_(i<raster_batch_count,[&]{
+                UInt n=raster_args->read(i*4u+1u);
+                if_(add,[&]{n+=raster_profile_counts->read(i);});
+                raster_profile_counts->write(i,n);
+            });
+        });
+        return std::tuple{prepare_raster_batches,snapshot_counts};
+    };
+    using Programs=decltype(build());
+    static std::mutex mutex;
+    static std::map<lcompute::Device *,std::weak_ptr<Programs>> cache;
+    if(!env_enabled("NANITE_BASIC_RETAIN_METADATA")&&!env_enabled("NANITE_BASIC_RETAIN_HIERARCHY_PROGRAMS"))
+        return std::make_shared<Programs>(build());
+    std::lock_guard lock(mutex);
+    for(auto it=cache.begin();it!=cache.end();) {
+        if(it->second.expired())it=cache.erase(it);else ++it;
+    }
+    if(auto it=cache.find(&gpu);it!=cache.end())
+        if(auto programs=it->second.lock())return programs;
+    auto programs=std::make_shared<Programs>(build());
+    cache[&gpu]=programs;
+    return programs;
+}

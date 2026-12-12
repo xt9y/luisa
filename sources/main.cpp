@@ -778,10 +778,13 @@ namespace renderer
                 ImGui::Text("Frame %.1f | metadata %.1f | scratch %.1f MiB",
                     memory(MemoryClass::frame),memory(MemoryClass::metadata),memory(MemoryClass::scratch));
                 ImGui::TextDisabled("Excludes driver, preview, CPU, in-flight staging and indirect storage.");
+                if(const auto budget=nanite_detail::basic_gpu_budget_bytes())
+                    ImGui::Text("Nominal transition budget: %.1f MiB",double(budget)*gpu_mib);
                 if(vis.scratch) {
                     const auto &scratch=*vis.scratch;
-                    ImGui::Text("Scratch reused: %.2f MiB | new: %.2f MiB",
-                        double(scratch.retained_bytes)/1048576.,double(scratch.allocated_bytes)/1048576.);
+                    ImGui::Text("Scratch reused: %.2f MiB | new: %.2f MiB | spare: %.2f MiB",
+                        double(scratch.retained_bytes)/1048576.,double(scratch.allocated_bytes)/1048576.,
+                        double(scratch.spare_bytes)/1048576.);
                 }
                 if(vis.metadata) {
                     const auto &metadata=*vis.metadata;

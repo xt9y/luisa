@@ -17202,6 +17202,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (void)compact_resources;
         (void)hierarchy_programs; // keep the shared executable directory alive
         (void)streaming_programs;
+        (void)raster_maintenance_programs;
         ++diagnostic_frame;
         if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
@@ -17363,11 +17364,11 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         }
         if(culling) {
             refine_dag();
-            commands << prepare_raster_batches().dispatch(raster_batch_count);
+            commands << prepare_raster_batches(raster_batch_meta,draw_args,raster_args,dag_kind,raster_batch_count).dispatch(raster_batch_count);
             if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
         }
         draw_selected(false);
-        if(measure)commands << snapshot_counts(false).dispatch(std::max(draw_count,raster_batch_count));
+        if(measure)commands << snapshot_counts(dag_kind,draw_args,raster_args,profile_counts,raster_profile_counts,draw_count,raster_batch_count,false).dispatch(std::max(draw_count,raster_batch_count));
         if(occlusion) {
             if(history_valid) {
                 pyramid();
@@ -17386,10 +17387,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
                 commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
                 refine_dag();
-                commands << prepare_raster_batches().dispatch(raster_batch_count);
+                commands << prepare_raster_batches(raster_batch_meta,draw_args,raster_args,dag_kind,raster_batch_count).dispatch(raster_batch_count);
                 if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
                 draw_selected(true);
-                if(measure)commands << snapshot_counts(true).dispatch(std::max(draw_count,raster_batch_count));
+                if(measure)commands << snapshot_counts(dag_kind,draw_args,raster_args,profile_counts,raster_profile_counts,draw_count,raster_batch_count,true).dispatch(std::max(draw_count,raster_batch_count));
             }
             pyramid();
             history_valid=true;previous=camera;
@@ -20940,6 +20941,14 @@ nanite_renderer *nanite_create_reusing(nanite_scene *scene, void *device,
             *static_cast<lcompute::Stream *>(upload_stream), c, shared,
             scene->data->basic_flat&&previous&&previous->scene->basic_flat?previous:nullptr);
         *static_cast<lcompute::Stream *>(upload_stream) << lcompute::synchronize();
+        if(scene->data->basic_flat) {
+            const uint64_t budget=basic_gpu_budget_bytes();
+            if(budget) {
+                const uint64_t transition=previous&&previous->scene->basic_flat?
+                    r->vis.inventory.union_bytes(previous->vis.inventory):r->vis.inventory.total;
+                require(transition<=budget,"Nominal GPU region transition exceeds NANITE_BASIC_GPU_BUDGET_MIB");
+            }
+        }
         if (scene->data->load_progress) scene->data->load_progress("GPU resources ready", 1u, 1u);
         // Retain cell identities so a following resident window can reuse
         // unchanged chunk aggregates without regenerating them.

@@ -31,3 +31,20 @@ struct BasicGpuInventory {
         return sum;
     }
 };
+
+// Optional nominal GPU residency guard. Zero/unset disables it. This
+// does not price driver allocations or prevent temporary candidate allocation.
+static uint64_t basic_gpu_budget_bytes() {
+    const char *value=std::getenv("NANITE_BASIC_GPU_BUDGET_MIB");
+    if(!value||!*value)return 0u;
+    constexpr uint64_t mib=1048576u;
+    constexpr uint64_t max_mib=std::numeric_limits<uint64_t>::max()/mib;
+    uint64_t count=0u;
+    for(const char *p=value;*p;++p) {
+        require(*p>='0'&&*p<='9',"Invalid NANITE_BASIC_GPU_BUDGET_MIB");
+        const uint64_t digit=uint64_t(*p-'0');
+        require(count<=(max_mib-digit)/10u,"GPU budget exceeds supported range");
+        count=count*10u+digit;
+    }
+    return count*mib;
+}

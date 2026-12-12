@@ -544,13 +544,6 @@
     // Compact the selected instances separately for each spatial batch.
     // A cut is already complete and resident before reaching this stage;
     // rejecting a batch can only remove out-of-frustum geometry.
-    auto prepare_raster_batches=gpu.compile<1>([&] {
-        UInt batch=dispatch_id().x;
-        if_(batch>=raster_batch_count,[&]{return_();});
-        UInt4 meta=raster_batch_meta->read(batch);
-        UInt count=draw_args->read(meta.x*4u+1u);
-        raster_args->write(batch*4u+1u,ite((meta.w==0u)&(dag_kind->read(meta.x)!=1u),count,0u));
-    });
     auto cull_raster_batches=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
         Float4 volume_center,Float4 volume_inv) {
         set_block_size(64u,1u,1u);
@@ -591,19 +584,8 @@
     });
     auto profile_counts=scratch_buffer.operator()<uint>("profile_counts",draw_count);
     auto raster_profile_counts=scratch_buffer.operator()<uint>("raster_profile_counts",raster_batch_count);
-    auto snapshot_counts=gpu.compile<1>([&](Bool add) {
-        UInt i=dispatch_id().x;
-        if_(i<draw_count,[&]{
-            UInt n=ite(dag_kind->read(i)==2u,0u,draw_args->read(i*4u+1u));
-            if_(add,[&]{n+=profile_counts->read(i);});
-            profile_counts->write(i,n);
-        });
-        if_(i<raster_batch_count,[&]{
-            UInt n=raster_args->read(i*4u+1u);
-            if_(add,[&]{n+=raster_profile_counts->read(i);});
-            raster_profile_counts->write(i,n);
-        });
-    });
+    auto raster_maintenance_programs=acquire_basic_raster_maintenance_programs(gpu);
+    auto [prepare_raster_batches,snapshot_counts]=*raster_maintenance_programs;
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,transform_slots,
         coarse_bounds,node_meta,node_children,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_args,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority,
