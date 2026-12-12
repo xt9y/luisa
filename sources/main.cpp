@@ -766,6 +766,11 @@ namespace renderer
                         ImGui::Text("Dependency promotions: %llu",(unsigned long long)pages.basic_dependency_promotions);
                 }
                 const auto &vis=init::NANITE->renderer->vis;
+                if(vis.scratch) {
+                    const auto &scratch=*vis.scratch;
+                    ImGui::Text("Scratch reused: %.2f MiB | new: %.2f MiB",
+                        double(scratch.retained_bytes)/1048576.,double(scratch.allocated_bytes)/1048576.);
+                }
                 if(vis.metadata) {
                     const auto &metadata=*vis.metadata;
                     constexpr double mib=1./1048576.;

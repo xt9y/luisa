@@ -106,9 +106,9 @@
     // node population. Unique parentage bounds all atomic reservations.
     const uint hierarchy_level_count=narrow(hierarchy_levels.size());
     const uint hierarchy_root=hierarchy_levels.back().x;
-    auto hierarchy_queue=gpu.create_buffer<uint>(node_bounds_cpu.size());
-    auto hierarchy_counts=gpu.create_buffer<uint>(hierarchy_level_count);
-    auto hierarchy_dispatch=gpu.create_indirect_dispatch_buffer(1u);
+    auto hierarchy_queue=scratch_buffer.operator()<uint>("hierarchy_queue",node_bounds_cpu.size());
+    auto hierarchy_counts=scratch_buffer.operator()<uint>("hierarchy_counts",hierarchy_level_count);
+    auto hierarchy_dispatch=scratch_indirect("hierarchy_dispatch");
     auto draw_base=immutable_upload("draw_base",draw_base_cpu);
     auto cut_counts=immutable_upload("cut_counts",cut_count_cpu);
     auto cut_errors=immutable_upload("cut_errors",cut_error_cpu);
@@ -161,7 +161,7 @@
     auto dag_parents=immutable_upload("dag_parents",scene.basic_dag_parents);
     auto dag_draw_meta=immutable_upload("dag_draw_meta",dag_draw_meta_cpu);
     auto dag_draw_bounds=immutable_upload("dag_draw_bounds",dag_draw_bounds_cpu);
-    auto dag_state=gpu.create_buffer<uint>(std::max(1u,scene.basic_dag_state_count));
+    auto dag_state=scratch_buffer.operator()<uint>("dag_state",std::max(1u,scene.basic_dag_state_count));
     std::vector<uint> cut_pages_cpu;
     std::vector<uint2> cut_ranges_cpu;
     for(const auto &d:scene.basic_draws) {
@@ -173,8 +173,8 @@
     }
     auto cut_pages=immutable_upload("cut_pages",cut_pages_cpu);
     auto cut_ranges=immutable_upload("cut_ranges",cut_ranges_cpu);
-    auto cut_ready=gpu.create_buffer<uint>(draw_count);
-    auto cut_priority=gpu.create_buffer<uint>(draw_count);
+    auto cut_ready=scratch_buffer.operator()<uint>("cut_ready",draw_count);
+    auto cut_priority=scratch_buffer.operator()<uint>("cut_priority",draw_count);
     auto prepare_cuts=gpu.compile<1>([&] {
         UInt i=dispatch_id().x;
         if_(i>=draw_count,[&]{return_();});
@@ -219,7 +219,7 @@
         pages.compact_requests->write(i,make_uint2(page,pages.requests->read(page)));
         pages.requests->write(page,0u);
     });
-    auto overflow_rank_dispatch=gpu.create_indirect_dispatch_buffer(1u);
+    auto overflow_rank_dispatch=scratch_indirect("overflow_rank_dispatch");
     auto prepare_overflow_rank_clear=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
         UInt count=ite(pages.request_queue_overflow->read(0u)!=0u,page_count,0u);
         set_indirect_candidate_blocks64(args,count/64u+cast<uint>((count%64u)!=0u));
@@ -231,12 +231,12 @@
         if_(i<page_count,[&]{pages.requests->write(i,0u);});
     });
     auto block_ranges=immutable_upload("block_ranges",block_ranges_cpu);
-    auto active_blocks=gpu.create_buffer<uint>(block_count);
-    auto active_block_count=gpu.create_buffer<uint>(1u);
-    auto visible_dispatch=gpu.create_indirect_dispatch_buffer(1u);
+    auto active_blocks=scratch_buffer.operator()<uint>("active_blocks",block_count);
+    auto active_block_count=scratch_buffer.operator()<uint>("active_block_count",1u);
+    auto visible_dispatch=scratch_indirect("visible_dispatch");
     auto hierarchy_programs=acquire_basic_hierarchy_programs(gpu);
     auto [reset_draws,reset_blocks,prepare_hierarchy,prepare_visible_blocks,cull_blocks]=*hierarchy_programs;
-    auto deferred=gpu.create_buffer<uint>(input_count);
+    auto deferred=scratch_buffer.operator()<uint>("deferred",input_count);
     std::vector<uint4> mip_cpu;
     // A conservative 2x2 maximum-depth base saves the full-resolution
     // HZB level and its separate reduction dispatch. Pixel-sized queries
@@ -544,8 +544,8 @@
             });
         }
     });
-    auto profile_counts=gpu.create_buffer<uint>(draw_count);
-    auto raster_profile_counts=gpu.create_buffer<uint>(raster_batch_count);
+    auto profile_counts=scratch_buffer.operator()<uint>("profile_counts",draw_count);
+    auto raster_profile_counts=scratch_buffer.operator()<uint>("raster_profile_counts",raster_batch_count);
     auto snapshot_counts=gpu.compile<1>([&](Bool add) {
         UInt i=dispatch_id().x;
         if_(i<draw_count,[&]{

@@ -7,20 +7,20 @@
         std::max(1u,std::min(config.visible_cluster_capacity,262144u)):1u;
     auto compact_ranges=immutable_upload("compact_ranges",compact_enabled?raster_batch_ranges_cpu:std::vector<uint2>{});
     auto compact_bounds=immutable_upload("compact_bounds",compact_enabled?scene.basic_local_cluster_bounds:std::vector<float4>{});
-    auto compact_count=gpu.create_buffer<uint>(1u);
-    auto compact_deferred_count=gpu.create_buffer<uint>(1u);
-    auto compact_recovery_count=gpu.create_buffer<uint>(1u);
-    auto compact_overflow=gpu.create_buffer<uint>(1u);
-    auto compact_deferred=gpu.create_buffer<uint2>(compact_capacity);
-    auto compact_histogram=gpu.create_buffer<uint>(32u);
-    auto compact_cursor=gpu.create_buffer<uint>(32u);
-    auto compact_queue=gpu.create_buffer<uint2>(compact_capacity);
+    auto compact_count=scratch_buffer.operator()<uint>("compact_count",1u);
+    auto compact_deferred_count=scratch_buffer.operator()<uint>("compact_deferred_count",1u);
+    auto compact_recovery_count=scratch_buffer.operator()<uint>("compact_recovery_count",1u);
+    auto compact_overflow=scratch_buffer.operator()<uint>("compact_overflow",1u);
+    auto compact_deferred=scratch_buffer.operator()<uint2>("compact_deferred",compact_capacity);
+    auto compact_histogram=scratch_buffer.operator()<uint>("compact_histogram",32u);
+    auto compact_cursor=scratch_buffer.operator()<uint>("compact_cursor",32u);
+    auto compact_queue=scratch_buffer.operator()<uint2>("compact_queue",compact_capacity);
     // Header stores 32 bucket offsets, then two words per visible cluster.
-    auto compact_work=gpu.create_buffer<uint>(32u+2u*compact_capacity);
-    auto compact_args=gpu.create_buffer<uint>(128u);
-    auto compact_fallback=gpu.create_buffer<uint>(compact_enabled?raster_batch_count*4u:1u);
-    auto compact_dispatch=gpu.create_indirect_dispatch_buffer(1u);
-    auto compact_recovery_dispatch=gpu.create_indirect_dispatch_buffer(1u);
+    auto compact_work=scratch_buffer.operator()<uint>("compact_work",32u+2u*compact_capacity);
+    auto compact_args=scratch_buffer.operator()<uint>("compact_args",128u);
+    auto compact_fallback=scratch_buffer.operator()<uint>("compact_fallback",compact_enabled?raster_batch_count*4u:1u);
+    auto compact_dispatch=scratch_indirect("compact_dispatch");
+    auto compact_recovery_dispatch=scratch_indirect("compact_recovery_dispatch");
     auto compact_shader=compact_enabled?
         create_hardware_raster_shader(gpu,false,true,voxel_selection,true,pages.packed_geometry,persistent_instances):
         std::shared_ptr<NativeRasterShader>{};

@@ -14153,11 +14153,14 @@ struct BasicFrameTargets {
 
 #include "nanite-basic-setup-uploads.inl"
 #include "nanite-basic-metadata.inl"
+#include "nanite-basic-scratch.inl"
 
 // Shared per-pixel visibility data
 struct Visibility {
     std::shared_ptr<BasicMetadataCache> metadata;
     std::shared_ptr<const BasicMetadataCache> previous_metadata;
+    std::shared_ptr<BasicScratch> scratch;
+    std::shared_ptr<const BasicScratch> previous_scratch;
     std::shared_ptr<BasicFrameTargets> basic_frame;
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
@@ -14184,6 +14187,8 @@ struct Visibility {
             env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"))?
             std::make_shared<BasicMetadataCache>():nullptr),
         previous_metadata(metadata&&previous?previous->metadata:nullptr),
+        scratch(s.basic_flat&&env_enabled("NANITE_BASIC_RETAIN_SCRATCH")?std::make_shared<BasicScratch>():nullptr),
+        previous_scratch(scratch&&previous?previous->scratch:nullptr),
         basic_frame(s.basic_flat&&width&&height&&
             (env_enabled("NANITE_BASIC_SHARED_FRAME_TARGETS")||env_enabled("NANITE_BASIC_SHARED_VIRTUAL_POOL"))?
             (previous&&previous->basic_frame&&previous->basic_frame->width==width&&previous->basic_frame->height==height?
@@ -16745,6 +16750,16 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"),&setup_uploads):
             setup_uploads.get(values);
     };
+    auto scratch_buffer=[&]<class T>(const char *name,size_t count) {
+        auto create=[&]{return gpu.create_buffer<T>(count);};
+        return vis.scratch?vis.scratch->get<Buffer<T>>(name,count,count*sizeof(T),vis.previous_scratch.get(),create):
+            create();
+    };
+    auto scratch_indirect=[&](const char *name) {
+        auto create=[&]{return gpu.create_indirect_dispatch_buffer(1u);};
+        using Resource=decltype(create());
+        return vis.scratch?vis.scratch->get<Resource>(name,1u,0u,vis.previous_scratch.get(),create):create();
+    };
     require(scene.clusters.size() == scene.cluster_info.size(), "Invalid basic raster list");
     require(scene.clusters.size() < size_t(INVALID) / LANES, "Basic visibility ID capacity exceeded");
 
@@ -17031,7 +17046,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     // Sparse screen samples are strictly diagnostic. The render path never
     // waits for them and no dense world-space occupancy buffer is needed.
     constexpr uint sample_side=128u;
-    auto sample_depth=gpu.create_buffer<uint>(sample_side*sample_side);
+    auto sample_depth=scratch_buffer.operator()<uint>("sample_depth",sample_side*sample_side);
     auto gather_depth=gpu.compile<1>([&] {
         UInt i=dispatch_id().x;
         UInt x=min(((i%sample_side)*2u+1u)*width/(2u*sample_side),width-1u);
@@ -17058,6 +17073,13 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             m.retained_tables,double(m.retained_bytes)/1048576.,m.patched_tables,double(m.patched_bytes)/1048576.,
             m.patch_commands,double(m.uploaded_bytes)/1048576.,double(m.bytes)/1048576.);
     }
+    if(vis.scratch) {
+        const auto &r=*vis.scratch;
+        std::fprintf(stderr,"[basic-scratch] reused %zu resources (%.2f MiB), allocated %zu (%.2f MiB)\n",
+            r.retained_resources,double(r.retained_bytes)/1048576.,
+            r.allocated_resources,double(r.allocated_bytes)/1048576.);
+    }
+    vis.previous_scratch.reset();
     vis.previous_metadata.reset(); // no chain of retired metadata directories
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
             history_valid=false,previous=nanite_camera{},request_epoch=0u,diagnostic_frame=0u]
