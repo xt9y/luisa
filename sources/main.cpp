@@ -1221,6 +1221,8 @@ static void service_basic_region()
                         &NANITE->config,NANITE->renderer));
                     model::check(bool(next));
                 }
+                if(next&&NANITE->renderer)
+                    model::check(nanite_migrate_basic_pages(next.get(),NANITE->renderer));
                 auto preview=create_nanite_preview(next.get());
                 STREAM << luisa::compute::synchronize();
                 SHADERS[2].unregister(WINDOW);
