@@ -13820,6 +13820,8 @@ struct Residency {
 
 };
 
+#include "nanite-basic-instances.inl"
+
 // Shared per-pixel visibility data
 struct Visibility {
     lcompute::Buffer<uint> depth;
@@ -13831,6 +13833,7 @@ struct Visibility {
     lcompute::Buffer<uint4> cluster_info;
     lcompute::Buffer<float4> cluster_bounds;
 
+    std::shared_ptr<BasicInstanceLease> instance_lease;
     lcompute::Buffer<float4> transforms;
     lcompute::Buffer<float4> colors;
     uint capacity;
@@ -13840,7 +13843,7 @@ struct Visibility {
 
     Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream,
                uint pixels, uint shared_capacity = 0u,
-               uint shared_transform_count = 0u) :
+               uint shared_transform_count = 0u,const Visibility *previous=nullptr) :
         depth(gpu.create_buffer<uint>(pixels)),
         id(gpu.create_buffer<uint>(pixels)),
         counts(gpu.create_buffer<uint>(4u)),
@@ -13851,10 +13854,12 @@ struct Visibility {
             shared_capacity ? shared_capacity : s.cluster_info.size()))),
         cluster_bounds(gpu.create_buffer<float4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.cluster_bounds.size()))),
-        transforms(gpu.create_buffer<float4>(std::max<size_t>(3u,
+        instance_lease(s.basic_flat&&env_enabled("NANITE_BASIC_PERSISTENT_INSTANCES")?
+            make_basic_instance_lease(s,gpu,stream,previous&&previous->instance_lease?previous->instance_lease->pool:nullptr):nullptr),
+        transforms(instance_lease?instance_lease->pool->transforms:gpu.create_buffer<float4>(std::max<size_t>(3u,
             shared_capacity ? size_t(shared_transform_count) * 3u :
                               s.transforms.size()))),
-        colors(gpu.create_buffer<float4>(std::max<size_t>(1u,
+        colors(instance_lease?instance_lease->pool->colors:gpu.create_buffer<float4>(std::max<size_t>(1u,
             shared_capacity ? shared_transform_count : s.colors.size()))),
         capacity(shared_capacity ? shared_capacity :
             narrow(std::max<size_t>(1u, s.clusters.size())))
@@ -13862,13 +13867,22 @@ struct Visibility {
         if (shared_capacity) return;
         if (!s.clusters.empty())
             stream << clusters.copy_from(s.clusters.data());
-        if (!s.cluster_info.empty())
-            stream << cluster_info.copy_from(s.cluster_info.data());
+        std::vector<uint4> remapped_info;
+        if(!s.cluster_info.empty()) {
+            if(instance_lease) {
+                remapped_info=s.cluster_info;
+                for(auto &info:remapped_info) {
+                    require(info.y<instance_lease->slots.size(),"Invalid basic transform index");
+                    info.y=instance_lease->slots[info.y];
+                }
+                stream << cluster_info.copy_from(remapped_info.data());
+            } else stream << cluster_info.copy_from(s.cluster_info.data());
+        }
         if (!s.cluster_bounds.empty())
             stream << cluster_bounds.copy_from(s.cluster_bounds.data());
-        if (!s.transforms.empty())
+        if (!instance_lease&&!s.transforms.empty())
             stream << transforms.copy_from(s.transforms.data());
-        if (!s.colors.empty())
+        if (!instance_lease&&!s.colors.empty())
             stream << colors.copy_from(s.colors.data());
         stream << lcompute::synchronize();
     }
@@ -14053,7 +14067,7 @@ static_assert(sizeof(BasicRasterCameraConstants)==112u);
 
 static std::shared_ptr<lcompute::NativeRasterShader>
 create_hardware_raster_shader(
-    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false,bool compact_basic=false,bool packed_basic=false)
+    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false,bool compact_basic=false,bool packed_basic=false,bool instance_slots=false)
 {
     using namespace lcompute;
     std::string vertex_source = "#version 450\n#define NANITE_INDIRECT_BASE_INSTANCE ";
@@ -14062,6 +14076,7 @@ create_hardware_raster_shader(
     vertex_source += basic_voxels ? "#define NANITE_BASIC_VOXELS 1\n" : "#define NANITE_BASIC_VOXELS 0\n";
     vertex_source += compact_basic ? "#define NANITE_COMPACT_BASIC 1\n" : "#define NANITE_COMPACT_BASIC 0\n";
     vertex_source += packed_basic ? "#define NANITE_PACKED_BASIC 1\n" : "#define NANITE_PACKED_BASIC 0\n";
+    vertex_source += instance_slots ? "#define NANITE_INSTANCE_SLOTS 1\n" : "#define NANITE_INSTANCE_SLOTS 0\n";
     vertex_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -14081,6 +14096,9 @@ layout(set = 0, binding = 4, std430) readonly buffer PagePool { uvec4 values[]; 
 layout(set = 0, binding = 5, std430) readonly buffer Transforms { vec4 values[]; } transforms;
 #if NANITE_BASIC_CELLS
 layout(set = 0, binding = 9, std430) readonly buffer BasicPageTable { uint values[]; } basic_pages;
+#endif
+#if NANITE_INSTANCE_SLOTS
+layout(set = 0, binding = 12, std430) readonly buffer InstanceSlots { uint values[]; } instance_slots; 
 #endif
 #if !NANITE_INDIRECT_BASE_INSTANCE
 layout(set = 0, binding = 8, std430) readonly buffer BucketOffsets { uint values[]; } bucket_offsets;
@@ -14198,6 +14216,9 @@ void main() {
     uint vertex_index = (packed >> (corner * 8u)) & 255u;
     vec3 local_position = uintBitsToFloat(
         page_pool.values[page_address + vertex_index].xyz);
+#endif
+#if NANITE_INSTANCE_SLOTS
+    transform_index=instance_slots.values[transform_index];
 #endif
     vec4 r0 = transforms.values[transform_index * 3u + 0u];
     vec4 r1 = transforms.values[transform_index * 3u + 1u];
@@ -16575,7 +16596,13 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     require(scene.basic_voxel_cluster_base.size()==scene.clusters.size(),"Missing voxel cluster metadata");
     auto voxel_meta=upload(gpu,upload_stream,scene.basic_voxel_cluster_base);
     auto voxel_bricks=upload(gpu,upload_stream,scene.basic_voxel_words);
-    auto raster_shader = create_hardware_raster_shader(gpu,false,true,voxel_selection,false,pages.packed_geometry);
+    const bool persistent_instances=bool(vis.instance_lease);
+    auto transform_slots=upload(gpu,upload_stream,persistent_instances?vis.instance_lease->slots:std::vector<uint>{});
+    auto physical_instance=[&](UInt id) -> UInt {
+        if(persistent_instances)return transform_slots->read(id);
+        return id;
+    };
+    auto raster_shader = create_hardware_raster_shader(gpu,false,true,voxel_selection,false,pages.packed_geometry,persistent_instances);
     const auto cell_center_radius=scene.basic_cell_center_radius;
     const float chunk_size=scene.spatial_chunk_size;
     auto target = gpu.create_image<uint>(PixelStorage::INT2, make_uint2(width,height), 1u, false, true);
@@ -16739,6 +16766,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                         case 9u: launcher.add_buffer_by_index(i, pages.table.view(), Usage::READ); break;
                         case 10u: launcher.add_buffer_by_index(i, voxel_meta.view(), Usage::READ); break;
                         case 11u: launcher.add_buffer_by_index(i, voxel_bricks.view(), Usage::READ); break;
+                        case 12u: launcher.add_buffer_by_index(i, transform_slots.view(), Usage::READ); break;
                         default: throw std::runtime_error("Unexpected basic raster SRV");
                     }
                 } else if (binding.kind == NativeShaderResourceKind::RWStructuredBuffer && binding.register_index == 6u) {
@@ -19832,7 +19860,7 @@ struct nanite_renderer {
               shared ? c.visible_cluster_capacity : 0u,
               shared ? std::min(
                   nanite_detail::shared_instance_count(*scene),
-                  c.visible_cluster_capacity) : 0u),
+                  c.visible_cluster_capacity) : 0u,previous?&previous->vis:nullptr),
           dispatch(scene->basic_flat ?
               nanite_detail::setup_basic(*scene, gpu, upload_stream, st, c, pages, vis) :
               std::function<void(const nanite_camera &, float, float, uint32_t, float)>(
