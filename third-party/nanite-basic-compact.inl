@@ -17,7 +17,7 @@
     auto compact_fallback=gpu.create_buffer<uint>(compact_enabled?raster_batch_count*4u:1u);
     auto compact_dispatch=gpu.create_indirect_dispatch_buffer(1u);
     auto compact_shader=compact_enabled?
-        create_hardware_raster_shader(gpu,false,true,voxel_selection,true):
+        create_hardware_raster_shader(gpu,false,true,voxel_selection,true,pages.packed_geometry):
         std::shared_ptr<NativeRasterShader>{};
 
     auto compact_reset=gpu.compile<1>([&] {
