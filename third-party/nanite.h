@@ -13151,6 +13151,10 @@ struct Residency {
     // One queued or decoding request per page, independent of its eviction priority.
     std::vector<uint8_t> request_state; // 0=idle, 1=queued, 2=decoding
     std::future<DecodedBatch> decode_future;
+    // At most one decode batch is waiting for fence-protected space.
+    // Keep the decoded payload instead of reading/decompressing it again.
+    DecodedBatch deferred_decoded;
+    uint64_t decoded_retry_pages{},decoded_stale_pages{},decoded_admitted_pages{};
     std::vector<uint2> request_readback;
     uint request_count_readback{};
     uint request_overflow_readback{};
@@ -13671,13 +13675,16 @@ struct Residency {
 
     void start_decode_job()
     {
-        if (decode_future.valid() || pending_page_requests.empty()) return;
+        if (decode_future.valid() || !deferred_decoded.pages.empty() ||
+            pending_page_requests.empty()) return;
 
         std::sort(pending_page_requests.begin(), pending_page_requests.end(),
             [&](uint a, uint b) {
                 if (priority[a] != priority[b])
                     return priority[a] > priority[b];
-                return scene.pages[a].depth > scene.pages[b].depth;
+                if(scene.pages[a].depth!=scene.pages[b].depth)
+                    return scene.pages[a].depth > scene.pages[b].depth;
+                return a<b;
             });
 
         constexpr size_t budget = 4u * 1024u * 1024u;
@@ -13728,12 +13735,24 @@ struct Residency {
 
     void upload_decoded_pages(lcompute::CommandList &commands)
     {
-        if (!decode_future.valid() ||
-            decode_future.wait_for(std::chrono::seconds(0)) !=
-                std::future_status::ready)
-            return;
-
-        DecodedBatch batch = decode_future.get();
+        DecodedBatch batch;
+        if(!deferred_decoded.pages.empty())
+            batch.pages.swap(deferred_decoded.pages);
+        else {
+            if (!decode_future.valid() ||
+                decode_future.wait_for(std::chrono::seconds(0)) !=
+                    std::future_status::ready)
+                return;
+            batch=decode_future.get();
+        }
+        // Re-evaluate the current priorities after any fence wait or
+        // camera movement, not the ranking from the old decode job.
+        std::sort(batch.pages.begin(),batch.pages.end(),[&](const DecodedPage &a,const DecodedPage &b){
+            if(priority[a.page]!=priority[b.page])return priority[a.page]>priority[b.page];
+            if(scene.pages[a.page].depth!=scene.pages[b.page].depth)
+                return scene.pages[a.page].depth>scene.pages[b.page].depth;
+            return a.page<b.page;
+        });
         std::vector<uint> upload_slots;
         upload_slots.reserve(batch.pages.size());
         for (auto &decoded : batch.pages) {
@@ -13742,7 +13761,7 @@ struct Residency {
             if (offsets[page] != INVALID) continue;
             // A decode may finish after the player left its region.
             // Do not let stale work evict pages from the current view.
-            if (priority[page] == 0u) continue;
+            if (priority[page] == 0u) {++decoded_stale_pages;continue;}
             decoded.priority = priority[page];
             const uint count = packed_geometry?narrow(decoded.words.size()):scene.pages[page].count;
             if(packed_geometry)encoded_sizes[page]=count;
@@ -13755,11 +13774,20 @@ struct Residency {
                 if(virtual_lease)break;
                 slot = allocate(count,true);
             }
-            if (slot != INVALID)
-                queue_page_upload(
-                    page, slot, std::move(decoded.words), upload_slots);
-            // Failed allocations are reconsidered when the next priority
-            // snapshot arrives, not repeatedly in the same service call.
+            if (slot != INVALID) {
+                queue_page_upload(page,slot,std::move(decoded.words),upload_slots);
+                ++decoded_admitted_pages;
+            } else if(virtual_lease&&!virtual_lease->retired.empty()&&
+                      count<=capacity-virtual_lease->arena->transition_reserve) {
+                // A shared interval becomes reusable only after this
+                // service batch's fence. Defer exactly this decoded page,
+                // holding its request state so no duplicate decode starts.
+                request_state[page]=2u;
+                deferred_decoded.pages.push_back(std::move(decoded));
+                ++decoded_retry_pages;
+            }
+            // No lower-priority victim or pending retirements: discard
+            // the payload. A later visibility request may reconsider it.
         }
 
         // Finish potentially throwing CPU bookkeeping before recording GPU work.
