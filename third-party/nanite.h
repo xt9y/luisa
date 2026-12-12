@@ -11708,6 +11708,7 @@ int nanite_meshopt_decodeVertexBuffer(void* destination, size_t vertex_count, si
 #include <bit>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13154,7 +13155,7 @@ struct Residency {
     // At most one decode batch is waiting for fence-protected space.
     // Keep the decoded payload instead of reading/decompressing it again.
     DecodedBatch deferred_decoded;
-    uint64_t decoded_retry_pages{},decoded_stale_pages{},decoded_admitted_pages{};
+    uint64_t decoded_retry_pages{},decoded_stale_pages{},decoded_admitted_pages{},transition_evictions{};
     std::vector<uint2> request_readback;
     uint request_count_readback{};
     uint request_overflow_readback{};
@@ -13262,8 +13263,11 @@ struct Residency {
                 }
                 auto payload=decode_geometry_page(s.pages[page],true);
                 const uint count=narrow(payload.size());
-                const uint slot=allocate(count);
-                require(slot!=INVALID,"Packed root geometry exceeds configured page pool");
+                const bool wait_for_old=previous&&previous->virtual_lease&&
+                    virtual_lease&&previous->virtual_lease->arena==virtual_lease->arena&&
+                    &stream!=&runtime_stream;
+                const uint slot=virtual_lease?virtual_lease->allocate_root(count,wait_for_old):allocate(count);
+                require(slot!=INVALID,"Packed root geometry exceeds available page pool (including transition overlap)");
                 encoded_sizes[page]=count;
                 mark_resident(page,slot,count);
                 if(virtual_lease&&s.pages[page].archive_id)publish_roots.emplace_back(page,slot);
@@ -13676,7 +13680,7 @@ struct Residency {
     void start_decode_job()
     {
         if (decode_future.valid() || !deferred_decoded.pages.empty() ||
-            pending_page_requests.empty()) return;
+            pending_page_requests.empty() || (virtual_lease&&virtual_lease->arena->root_pressure())) return;
 
         std::sort(pending_page_requests.begin(), pending_page_requests.end(),
             [&](uint a, uint b) {
@@ -13804,6 +13808,32 @@ struct Residency {
         if (!table_updates.empty()) ++revision;
     }
 
+    bool service_transition_pressure(lcompute::CommandList &commands) {
+        if(!virtual_lease)return false;
+        const uint needed=virtual_lease->arena->root_pressure();
+        if(!needed)return false;
+        // Never evict mandatory coarse cuts. Bound eviction work per
+        // service call and let the existing readback fence retire ranges.
+        uint64_t released=0u;
+        size_t victims=0u;
+        constexpr uint64_t budget=4u*1024u*1024u/sizeof(uint4);
+        while(!evictable_pages.empty()&&victims<64u&&
+              released<std::min<uint64_t>(needed,budget)&&
+              virtual_lease->arena->root_pressure()) {
+            const uint page=evictable_pages.begin()->page;
+            released+=resident_sizes[page];
+            release(page);++victims;
+        }
+        transition_evictions+=victims;
+        commands.reserve(commands.commands().size()+table_updates.size(),commands.callbacks().size());
+        for(const auto &update:table_updates)
+            commands << table.view(update.page,1u).copy_from(&update.slot);
+        if(!table_updates.empty())++revision;
+        // Retain a completed decode batch until pressure clears. No new
+        // decode job starts and no root allocation waits on the render thread.
+        return true;
+    }
+
     // The request copy is ordered on the render stream and polled on the next
     // service call. This keeps normal page servicing from synchronizing the
     // GPU just to read back the per-page priority array.
@@ -13856,7 +13886,8 @@ struct Residency {
             if (cpu_timings)
                 cpu_timings->request_ms = debug_elapsed_ms(request_begin);
 #endif
-            upload_decoded_pages(service_commands);
+            if(!service_transition_pressure(service_commands))
+                upload_decoded_pages(service_commands);
 #if NANITE_DEBUG_TIMING
             if (cpu_timings)
                 cpu_timings->upload_ms = debug_elapsed_ms(upload_begin);
