@@ -29,6 +29,8 @@
 #include <vector>
 #include <chrono>
 #include <future>
+#include <functional>
+#include <map>
 #include <thread>
 
 #ifdef _WIN32
@@ -43,12 +45,18 @@
 typedef struct Shader {
     const char* name = nullptr;
     luisa::compute::Image<float> viewport_image;
-    uint64_t viewport_texture;
+    uint64_t viewport_texture{};
     luisa::compute::Shader2D<luisa::compute::Image<float>> viewport_shader;
+    std::function<void(luisa::compute::Stream &,const luisa::compute::Image<float> &)> bound_dispatch;
+    uint64_t bound_handle{};
 
-    auto dispatch()
+    void submit(luisa::compute::Stream &stream) const
     {
-        return viewport_shader(viewport_image).dispatch(viewport_image.size());
+        if(bound_dispatch)bound_dispatch(stream,viewport_image);
+        else stream << viewport_shader(viewport_image).dispatch(viewport_image.size());
+    }
+    uint64_t handle() const {
+        return bound_dispatch?bound_handle:viewport_shader.handle();
     }
 
     auto unregister(luisa::compute::ImGuiWindow *&W)
@@ -562,7 +570,7 @@ namespace renderer
 
     static void luisa(Shader shader)
     {
-        init::STREAM << shader.dispatch();
+        shader.submit(init::STREAM);
     }
 
     static void setup_camera() 
@@ -638,7 +646,7 @@ namespace renderer
                 if (ImGui::Begin(shader.name))
                 {
                     if (init::FRAME_RENDERED) {
-                        init::STREAM << shader.dispatch();
+                        shader.submit(init::STREAM);
                         if (shader.viewport_texture == init::SHADERS[2].viewport_texture)
                             init::PREVIEW_READY = true;
                     } else if (!init::PREVIEW_READY) {
@@ -1137,7 +1145,7 @@ namespace init
     }
 };
 
-static Shader create_nanite_preview(nanite_renderer *target)
+static Shader create_nanite_preview(nanite_renderer *target,const Shader *previous=nullptr)
 {
     if (!target)
         return init::shader("Nanite", [](luisa::compute::ImageFloat image) {
@@ -1164,10 +1172,19 @@ static Shader create_nanite_preview(nanite_renderer *target)
         const bool depth_preview = preview && std::strcmp(preview, "depth") == 0;
         const bool lod_preview = preview && std::strcmp(preview, "lod") == 0;
 
-        return init::shader("Nanite", [&](luisa::compute::ImageFloat image) {
-            using namespace luisa::compute;
+        // No captured renderer-local handles or dimensions. Only the
+        // preview mode and geometry encoding specialize this executable.
+        const bool frame_local=buffers.frame_local_clusters!=0u;
+        const bool packed=buffers.packed_pages!=0u;
+        using namespace luisa::compute;
+        auto compile=[&] {
+            return init::GPU.compile<2>([=](ImageFloat image,BufferVar<uint> ids,
+                BufferVar<uint4> clusters,BufferVar<uint4> cluster_info,
+                BufferVar<uint> counts,BufferVar<uint> depth,BufferVar<uint> page_table,
+                BufferVar<uint4> page_pool,UInt width,UInt cluster_capacity,UInt page_count,
+                UInt pool_clusters,UInt transform_count) {
             UInt2 xy = dispatch_id().xy();
-            UInt pixel = xy.y * buffers.width + xy.x;
+            UInt pixel = xy.y * width + xy.x;
             UInt id = ids->read(pixel);
             Float4 background = make_float4(.025f, .025f, .025f, 1.f);
             Float4 invalid = make_float4(1.f, 0.f, 1.f, 1.f);
@@ -1177,7 +1194,7 @@ static Shader create_nanite_preview(nanite_renderer *target)
                 UInt cluster_index = id / NANITE_CLUSTER_TRIANGLES;
                 UInt triangle_index = id % NANITE_CLUSTER_TRIANGLES;
                 UInt limit = cluster_capacity;
-                if (buffers.frame_local_clusters)
+                if (frame_local)
                     limit = min(limit, counts->read(0u));
                 color = invalid;
                 if_(cluster_index < limit, [&] {
@@ -1190,7 +1207,7 @@ static Shader create_nanite_preview(nanite_renderer *target)
                             (info.y < transform_count) & (cluster.x < page_count);
                         if_(valid, [&] {
                             UInt slot = page_table->read(cluster.x);
-                            if(buffers.packed_pages) {
+                            if(packed) {
                                 valid=slot<pool_clusters;
                                 if_(valid,[&]{valid=cluster.y<page_pool->read(slot).x;});
                             } else {
@@ -1233,7 +1250,40 @@ static Shader create_nanite_preview(nanite_renderer *target)
             });
 
             image.write(xy, color);
-        });
+            });
+        };
+        using Program=decltype(compile());
+        static std::map<uint,std::weak_ptr<Program>> programs;
+        const uint variant=uint(validation_preview)|(uint(depth_preview)<<1u)|
+            (uint(lod_preview)<<2u)|(uint(frame_local)<<3u)|(uint(packed)<<4u);
+        auto program=programs[variant].lock();
+        if(!program) {
+            program=std::make_shared<Program>(compile());
+            programs[variant]=program;
+#if NANITE_DEBUG_TIMING
+            init::timeline_label("NanitePreview",program->handle());
+#endif
+        }
+        Shader result{};
+        result.name="Nanite";
+        const auto size=luisa::make_uint2(init::NANITE->config.width,init::NANITE->config.height);
+        if(previous&&previous->viewport_texture&&previous->viewport_image&&
+           previous->viewport_image.size().x==size.x&&previous->viewport_image.size().y==size.y) {
+            result.viewport_image=previous->viewport_image;
+            result.viewport_texture=previous->viewport_texture;
+        } else {
+            result.viewport_image=init::GPU.create_image<float>(PixelStorage::BYTE4,size);
+            result.viewport_texture=init::WINDOW->register_texture(
+                result.viewport_image,Sampler::linear_point_edge());
+        }
+        result.bound_handle=program->handle();
+        result.bound_dispatch=[program,ids,clusters,cluster_info,counts,depth,page_table,page_pool,
+                width=buffers.width,cluster_capacity,page_count,pool_clusters,transform_count]
+                (Stream &stream,const Image<float> &image) {
+            stream << (*program)(image,ids,clusters,cluster_info,counts,depth,page_table,page_pool,
+                width,cluster_capacity,page_count,pool_clusters,transform_count).dispatch(image.size());
+        };
+        return result;
 }
 
 static bool poll_retired_basic_region()
@@ -1299,7 +1349,7 @@ static void service_basic_region()
                 }
                 if(next&&NANITE->renderer)
                     model::check(nanite_migrate_basic_pages(next.get(),NANITE->renderer));
-                auto preview=create_nanite_preview(next.get());
+                auto preview=create_nanite_preview(next.get(),&SHADERS[2]);
                 auto retire_event=GPU.create_event();
                 auto retire_signal=retire_event.signal();
                 const uint64_t retire_fence=retire_signal.fence;
@@ -1308,6 +1358,10 @@ static void service_basic_region()
                 // the worker's upload stream. Discarded jobs remain read-only.
                 if(next)model::check(nanite_publish_basic_metadata(next.get(),NANITE->renderer));
                 STREAM << std::move(retire_signal);
+                // The texture registration belongs to the new preview
+                // if both generations use the same persistent image.
+                if(preview.viewport_texture==SHADERS[2].viewport_texture)
+                    SHADERS[2].viewport_texture=0u;
                 RETIRED_REGION.emplace(RetiredRegion{
                     PreparedRenderer{NANITE->renderer,nanite_destroy},std::move(SHADERS[2]),
                     std::move(retire_event),retire_fence});
@@ -1746,7 +1800,7 @@ int main(int argc, char **argv)
 
         init::SHADERS[2] = create_nanite_preview(init::NANITE->renderer);
 #if NANITE_DEBUG_TIMING
-        init::timeline_label("NanitePreview", init::SHADERS[2].viewport_shader.handle());
+        init::timeline_label("NanitePreview", init::SHADERS[2].handle());
         init::TIMING_CSV.open("build/nanite-frame-timing.csv", std::ios::out | std::ios::trunc);
         if (!init::TIMING_CSV)
             throw std::runtime_error("Could not create build/nanite-frame-timing.csv");
