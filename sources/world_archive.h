@@ -714,7 +714,12 @@ namespace world_archive {
         for(const auto &selection:selections) {
         const auto &archive=selection.archive;
         check(archive&&(selection.hlod_proxy||archive->chunk_size==chunk_size),"Invalid chunk cache size");
-        if(selection.hlod_proxy)s.basic_hlod_cells.assign(selection.cells.begin(),selection.cells.end());
+        if(selection.hlod_proxy) {
+            const auto factor=int64_t(std::llround(archive->chunk_size/chunk_size));
+            check(factor==2||factor==4||factor==8,"Invalid HLOD factor");
+            for(const auto &cell:selection.cells)s.basic_hlod_cells.push_back({factor,cell[0],cell[1],cell[2]});
+            s.basic_hlod_archives.push_back(archive->identity);
+        }
         owners->push_back(archive);
         std::map<uint,Mesh> meshes;
         auto get_mesh=[&](uint id)->const Mesh& {
@@ -765,7 +770,7 @@ namespace world_archive {
         if(selection.complete_world)
             full_selection=select_cells(*archive,center,radius,axes,{},checkpoint).active;
         const bool incremental=!selection.hlod_proxy&&
-            (selections.size()==1u||(selections.size()==2u&&selections[1].hlod_proxy))&&
+            std::count_if(selections.begin(),selections.end(),[](const auto &v){return !v.hlod_proxy;})==1&&
             env_enabled("NANITE_BASIC_INCREMENTAL_PLACEMENTS");
         auto lookup=[&](const BasicCell &key)->std::span<const ChunkInstance> {
             const auto it=std::lower_bound(archive->cells.begin(),archive->cells.end(),key,

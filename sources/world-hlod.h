@@ -24,8 +24,12 @@ inline BasicCell parent(BasicCell cell,uint32_t factor) noexcept {
     for(auto &v:cell)v=divide(v,factor);
     return cell;
 }
-inline std::string proxy_path(const std::string &base) {return base+".hlod.nanite";}
-inline std::string manifest_path(const std::string &base) {return base+".hlod.coverage";}
+inline std::string proxy_path(const std::string &base,uint32_t factor=0u) {
+    return base+".hlod"+(factor?"."+std::to_string(factor):std::string{})+".nanite";
+}
+inline std::string manifest_path(const std::string &base,uint32_t factor=0u) {
+    return base+".hlod"+(factor?"."+std::to_string(factor):std::string{})+".coverage";
+}
 inline bool contained(const BasicArchive::Prototype &p,const ChunkInstance &instance,
     BasicCell cell,double size) {
     for(unsigned row=0;row<3u;++row) {
@@ -150,11 +154,11 @@ inline void emit(nanite_scene *target,uint chunk,BasicCell cell,double size,
         float(cell[0]*size),float(cell[1]*size),float(cell[2]*size),1};
     insert_chunk_instance(s,chunk,id,matrix);
 }
-inline void cook(const std::string &path,uint32_t factor,const std::function<void()> &checkpoint={}) {
+inline bool cook(const std::string &path,uint32_t factor,const std::function<void()> &checkpoint={}) {
     check(factor==2u||factor==4u||factor==8u,"HLOD factor must be 2, 4 or 8");
     auto base=open_basic(path);
     check(base->cells.size()<=1048576u,"HLOD prototype cooker cell directory exceeds bounded capacity");
-    const auto output=proxy_path(path);
+    const auto output=proxy_path(path,factor);
     const double size=double(base->chunk_size)*factor;
     check(size<=8192.,"HLOD cell extent exceeds cooker range");
     std::map<BasicCell,std::vector<const BasicCellRecord *>> groups;
@@ -202,14 +206,17 @@ inline void cook(const std::string &path,uint32_t factor,const std::function<voi
         tiles.push_back({cell,members.size(),selected.size()});
         for(const auto &[key,instance]:selected) {(void)instance;members.push_back(key);}
     }
-    check(!tiles.empty(),"No eligible HLOD aggregate tiles");
+    if(tiles.empty()) {
+        std::fprintf(stderr,"[world-hlod] no eligible aggregate tiles at factor %u\n",factor);
+        return false;
+    }
     spool.finish(s,checkpoint);
     check(nanite_prepare_scene(target.get())!=0,nanite_error());
     write_basic(output,*target,checkpoint);
     check(fs::file_size(path)==header.base_size&&stamp(path)==header.base_stamp,"Base archive changed during HLOD cook");
     header.proxy_size=fs::file_size(output);header.proxy_stamp=stamp(output);
     header.tiles=tiles.size();header.members=members.size();
-    const auto manifest=manifest_path(path),temporary=manifest+".tmp";
+    const auto manifest=manifest_path(path,factor),temporary=manifest+".tmp";
     {
         std::ofstream out(temporary,std::ios::binary|std::ios::trunc);
         out.write(reinterpret_cast<const char *>(&header),sizeof(header));
@@ -223,23 +230,29 @@ inline void cook(const std::string &path,uint32_t factor,const std::function<voi
 #else
     fs::rename(temporary,manifest);
 #endif
-    std::fprintf(stderr,"[world-hlod] cooked %zu aggregate tiles covering %zu exact placements\n",tiles.size(),members.size());
+    std::fprintf(stderr,"[world-hlod] factor %u: cooked %zu aggregate tiles covering %zu exact placements\n",factor,tiles.size(),members.size());
+    return true;
 }
-struct Plan {
+struct LevelPlan {
+    uint32_t factor{};
     std::shared_ptr<const BasicArchive> proxy;
     std::vector<BasicCell> cells;
     std::shared_ptr<const std::set<BasicHlodPlacementKey>> suppressed;
 };
-inline Plan select(const std::string &path,const BasicArchive &base,std::span<const BasicCell> active,
-    BasicCell center,uint32_t radius,BasicAxes axes,const std::function<void()> &checkpoint={}) {
-    if(!env_enabled("NANITE_BASIC_WORLD_HLOD")||active.empty())return {};
-    const auto output=proxy_path(path),manifest=manifest_path(path);
+inline LevelPlan select_level(const std::string &path,const BasicArchive &base,std::span<const BasicCell> active,
+    BasicCell center,uint32_t radius,BasicAxes axes,uint32_t factor,
+    const std::set<BasicHlodPlacementKey> &blocked,const std::function<void()> &checkpoint) {
+    auto output=proxy_path(path,factor),manifest=manifest_path(path,factor);
+    // Accept a legacy single-tier sidecar only for its recorded factor.
+    if(!fs::exists(output)||!fs::exists(manifest)) {
+        output=proxy_path(path);manifest=manifest_path(path);
+    }
     if(!fs::exists(output)||!fs::exists(manifest))return {};
     Header header;
     std::ifstream in(manifest,std::ios::binary);
     in.read(reinterpret_cast<char *>(&header),sizeof(header));
     if(!in||header.tag!=magic||header.version!=2u||
-        (header.factor!=2u&&header.factor!=4u&&header.factor!=8u)||
+        header.factor!=factor||
         header.tiles>tile_limit||header.members>member_limit||
         header.base_size!=base.mapping.size||header.base_stamp!=stamp(path)||
         header.proxy_size!=fs::file_size(output)||header.proxy_stamp!=stamp(output))return {};
@@ -254,7 +267,8 @@ inline Plan select(const std::string &path,const BasicArchive &base,std::span<co
     std::set<BasicCell> wanted;
     for(auto cell:active)wanted.insert(parent(cell,header.factor));
     auto suppressed=std::make_shared<std::set<BasicHlodPlacementKey>>();
-    Plan result;
+    LevelPlan result;
+    result.factor=factor;
     for(const auto &tile:tiles) {
         if(checkpoint)checkpoint();
         if(!wanted.count(tile.cell)||tile.first>members.size()||tile.count>members.size()-tile.first)continue;
@@ -273,14 +287,18 @@ inline Plan select(const std::string &path,const BasicArchive &base,std::span<co
             for(uint y=0u;y<header.factor&&valid;++y)
                 for(uint z=0u;z<header.factor;++z)
                     if(!stream_cell_intersects({lo[0]+x,lo[1]+y,lo[2]+z},center,radius,axes)){valid=false;break;}
-        if(!valid||tile.count>131072u-suppressed->size())continue;
-        // A manifest must never suppress an invalid base asset or reuse
-        // a placement in two simultaneously selected parent tiles.
+        if(!valid||blocked.size()+suppressed->size()>131072u||
+            tile.count>131072u-blocked.size()-suppressed->size())continue;
+        // Admission is atomic at tile granularity. A partially overlapping
+        // finer aggregate cannot be drawn without duplicating coarse geometry.
+        std::set<BasicHlodPlacementKey> candidate;
         for(size_t i=0u;i<tile.count;++i) {
             const auto &key=members[tile.first+i];
-            if(key.mesh>=base.assets.size()||suppressed->count(key))return {};
-            suppressed->insert(key);
+            if(key.mesh>=base.assets.size()||!candidate.insert(key).second)return {};
+            if(blocked.count(key)||suppressed->count(key)) {valid=false;break;}
         }
+        if(!valid||candidate.empty())continue;
+        suppressed->insert(candidate.begin(),candidate.end());
         result.cells.push_back(tile.cell);
     }
     if(result.cells.empty())return {};
@@ -304,7 +322,31 @@ inline Plan select(const std::string &path,const BasicArchive &base,std::span<co
         if(it==result.proxy->cells.end()||it->cell!=cell||!it->count)return {};
     }
     result.suppressed=std::move(suppressed);
-    std::fprintf(stderr,"[world-hlod] %zu parent tiles, %zu covered placements\n",result.cells.size(),result.suppressed->size());
+    std::fprintf(stderr,"[world-hlod] factor %u: %zu parent tiles, %zu covered placements\n",factor,result.cells.size(),result.suppressed->size());
+    return result;
+}
+struct Plan {
+    std::vector<LevelPlan> levels;
+    std::vector<std::array<int64_t,4>> cells;
+    std::vector<uint64_t> archives;
+    std::shared_ptr<const std::set<BasicHlodPlacementKey>> suppressed;
+};
+inline Plan select(const std::string &path,const BasicArchive &base,std::span<const BasicCell> active,
+    BasicCell center,uint32_t radius,BasicAxes axes,const std::function<void()> &checkpoint={}) {
+    Plan result;
+    if(!env_enabled("NANITE_BASIC_WORLD_HLOD")||env_enabled("NANITE_BASIC_REFERENCE")||
+        env_enabled("NANITE_BASIC_NO_LOD")||active.empty())return result;
+    auto covered=std::make_shared<std::set<BasicHlodPlacementKey>>();
+    for(uint32_t factor:{8u,4u,2u}) {
+        auto level=select_level(path,base,active,center,radius,axes,factor,*covered,checkpoint);
+        if(!level.proxy)continue;
+        covered->insert(level.suppressed->begin(),level.suppressed->end());
+        for(const auto &cell:level.cells)result.cells.push_back({factor,cell[0],cell[1],cell[2]});
+        result.archives.push_back(level.proxy->identity);
+        level.suppressed.reset();
+        result.levels.push_back(std::move(level));
+    }
+    if(!result.levels.empty())result.suppressed=std::move(covered);
     return result;
 }
 }
