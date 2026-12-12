@@ -4,7 +4,8 @@
     const uint block_count=narrow(block_bounds.size());
     require(block_count>0u,"Empty basic visibility hierarchy");
     auto instance_metadata=upload(gpu,upload_stream,instance_meta);
-    auto instance_bounds=upload(gpu,upload_stream,scene.basic_instance_bounds);
+    auto instance_bounds=vis.instance_lease?vis.instance_lease->pool->bounds:
+        upload(gpu,upload_stream,scene.basic_instance_bounds);
     // Bottom-up eight-way spatial BVH. Leaves retain the exact instance
     // ranges; every parent encloses all its children, including affine shear.
     // Morton ordering groups nearby leaves across prototype boundaries.
@@ -112,7 +113,8 @@
     auto cut_counts=upload(gpu,upload_stream,cut_count_cpu);
     auto cut_errors=upload(gpu,upload_stream,cut_error_cpu);
     auto cut_kinds=upload(gpu,upload_stream,cut_kind_cpu);
-    auto instance_scales=upload(gpu,upload_stream,scene.basic_instance_scales);
+    auto instance_scales=vis.instance_lease?vis.instance_lease->pool->scales:
+        upload(gpu,upload_stream,scene.basic_instance_scales);
     const bool virtual_pages=scene.basic_virtual_pages;
     const uint page_count=narrow(scene.pages.size());
     // Kind 1 is an adaptive source's visibility list, not a raster draw.
@@ -370,7 +372,7 @@
             if(voxel_selection) {
                 UInt last=source+cut_counts->read(source)-1u;
                 if_((cut_kinds->read(last)==1u)&(threshold>0.f)&(nearz>eye.w),[&]{
-                    Float factor=instance_scales->read(id)*float(height)*.5f/(nearz*up.w);
+                    Float factor=instance_scales->read(physical_instance(id))*float(height)*.5f/(nearz*up.w);
                     if_(cut_errors->read(last)*factor<=threshold,[&]{
                         if(virtual_pages) {
                             UInt rank=as<uint>(clamp(b.w*float(height)*.5f/(max(nearz,eye.w)*up.w),1.f,1.e8f));
@@ -382,7 +384,7 @@
             }
         }).else_([&]{
         if_((threshold>0.f)&(nearz>eye.w),[&]{
-            Float factor=instance_scales->read(id)*float(height)*.5f/(nearz*up.w);
+            Float factor=instance_scales->read(physical_instance(id))*float(height)*.5f/(nearz*up.w);
             for(auto level:dynamic_range(1u,cut_counts->read(source))) {
                 Bool allowed=(cut_kinds->read(source+level)==0u)|voxel_selection;
                 if_(allowed&(cut_errors->read(source+level)*factor<=threshold),[&]{result=source+level;});
@@ -425,7 +427,7 @@
         deferred->write(i,0u);
         UInt2 meta=instance_metadata->read(i);
         UInt id=source_instances->read(i);
-        Float4 b=instance_bounds->read(id);
+        Float4 b=instance_bounds->read(physical_instance(id));
         if_(!in_render_volume(b,volume_center,volume_inv)|!in_frustum(b,eye,fwd,right,up),[&]{return_();});
         Bool hidden=false;
         if_(history,[&]{hidden=hidden_by_hzb(b,prev_eye,prev_fwd,prev_right,prev_up);});
@@ -444,9 +446,9 @@
         UInt i=range.x+lane;
         if_(deferred->read(i)==0u,[&]{return_();});
         UInt id=source_instances->read(i);
-        if_(in_render_volume(instance_bounds->read(id),volume_center,volume_inv)&
-            !hidden_by_hzb(instance_bounds->read(id),eye,fwd,right,up),[&]{
-            emit_instance(select_cut(instance_metadata->read(i).x,id,instance_bounds->read(id),eye,fwd,up,threshold),id);
+        if_(in_render_volume(instance_bounds->read(physical_instance(id)),volume_center,volume_inv)&
+            !hidden_by_hzb(instance_bounds->read(physical_instance(id)),eye,fwd,right,up),[&]{
+            emit_instance(select_cut(instance_metadata->read(i).x,id,instance_bounds->read(physical_instance(id)),eye,fwd,up,threshold),id);
         });
     });
 
@@ -455,7 +457,7 @@
         Float4 r0=vis.transforms->read(slot*3u);
         Float4 r1=vis.transforms->read(slot*3u+1u);
         Float4 r2=vis.transforms->read(slot*3u+2u);
-        Float4 bound=transformed_sphere(local,r0,r1,r2,instance_scales->read(id));
+        Float4 bound=transformed_sphere(local,r0,r1,r2,instance_scales->read(physical_instance(id)));
         Float3 c=abs(local.xyz());
         Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
             dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
@@ -491,7 +493,7 @@
                     if_(dag_state->read(dag_group_bases->read(parent)+j)==0u,[&]{want=false;});
                 }
                 Float4 bound=dag_world_bound(local,id);
-                Float scale=instance_scales->read(id);
+                Float scale=instance_scales->read(physical_instance(id));
                 Bool visible=true;
                 Float error_px=1.e8f,priority=1.e8f;
                 Float nearz=dot(bound.xyz()-eye.xyz(),fwd.xyz())-bound.w;
@@ -566,7 +568,7 @@
             UInt j=block*64u+lane;
             if_(j<n,[&]{
                 UInt id=instance_ids->read(meta.z+j);
-                Float scale=instance_scales->read(id);
+                Float scale=instance_scales->read(physical_instance(id));
                 Bool keep=true;
                 if_((scale>=0.f)&(scale<FLT_MAX),[&]{
                     UInt physical=physical_instance(id);
