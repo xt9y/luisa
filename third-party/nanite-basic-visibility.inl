@@ -250,7 +250,8 @@
     }
     const uint mip_count=narrow(mip_cpu.size());
     auto mip_info=upload(gpu,upload_stream,mip_cpu);
-    auto hzb=gpu.create_buffer<uint>(mip_words);
+    require(!vis.basic_frame||vis.basic_frame->hzb_words==mip_words,"Shared HZB size mismatch");
+    auto hzb=vis.basic_frame?vis.basic_frame->hzb:gpu.create_buffer<uint>(mip_words);
     auto hzb_base=gpu.compile<2>([&] {
         UInt2 xy=dispatch_id().xy();
         UInt4 dst=mip_info->read(0u);

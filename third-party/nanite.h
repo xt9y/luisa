@@ -13876,8 +13876,33 @@ struct Residency {
 
 #include "nanite-basic-instances.inl"
 
+// Resolution-dependent resources do not belong to an individual chunk
+// snapshot. Only the published renderer writes them on the runtime stream.
+struct BasicFrameTargets {
+    const uint width,height,hzb_words;
+    lcompute::Buffer<uint> depth,id,hzb;
+    lcompute::Image<uint> target;
+    lcompute::DepthBuffer attachment;
+    static uint mip_words(uint w,uint h) {
+        uint result=0u;
+        do {
+            w=(w+1u)/2u;h=(h+1u)/2u;
+            result+=w*h;
+        } while(w!=1u||h!=1u);
+        return result;
+    }
+    BasicFrameTargets(lcompute::Device &gpu,uint w,uint h):
+        width(w),height(h),hzb_words(mip_words(w,h)),
+        depth(gpu.create_buffer<uint>(size_t(w)*h)),
+        id(gpu.create_buffer<uint>(size_t(w)*h)),
+        hzb(gpu.create_buffer<uint>(hzb_words)),
+        target(gpu.create_image<uint>(lcompute::PixelStorage::INT2,luisa::make_uint2(w,h),1u,false,true)),
+        attachment(gpu.create_depth_buffer(lcompute::DepthFormat::D32,luisa::make_uint2(w,h))) {}
+};
+
 // Shared per-pixel visibility data
 struct Visibility {
+    std::shared_ptr<BasicFrameTargets> basic_frame;
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
     lcompute::Buffer<uint> counts;
@@ -13897,9 +13922,14 @@ struct Visibility {
 
     Visibility(const Scene &s, lcompute::Device &gpu, lcompute::Stream &stream,
                uint pixels, uint shared_capacity = 0u,
-               uint shared_transform_count = 0u,const Visibility *previous=nullptr) :
-        depth(gpu.create_buffer<uint>(pixels)),
-        id(gpu.create_buffer<uint>(pixels)),
+               uint shared_transform_count = 0u,const Visibility *previous=nullptr,
+               uint width=0u,uint height=0u) :
+        basic_frame(s.basic_flat&&width&&height&&
+            (env_enabled("NANITE_BASIC_SHARED_FRAME_TARGETS")||env_enabled("NANITE_BASIC_SHARED_VIRTUAL_POOL"))?
+            (previous&&previous->basic_frame&&previous->basic_frame->width==width&&previous->basic_frame->height==height?
+                previous->basic_frame:std::make_shared<BasicFrameTargets>(gpu,width,height)):nullptr),
+        depth(basic_frame?basic_frame->depth:gpu.create_buffer<uint>(pixels)),
+        id(basic_frame?basic_frame->id:gpu.create_buffer<uint>(pixels)),
         counts(gpu.create_buffer<uint>(4u)),
         debug_counts(gpu.create_buffer<uint>(38u)),
         clusters(gpu.create_buffer<uint4>(std::max<size_t>(1u,
@@ -13918,6 +13948,8 @@ struct Visibility {
         capacity(shared_capacity ? shared_capacity :
             narrow(std::max<size_t>(1u, s.clusters.size())))
     {
+        if(basic_frame&&previous&&basic_frame==previous->basic_frame)
+            std::fprintf(stderr,"[basic] retained %ux%u frame targets and HZB storage\n",width,height);
         if (shared_capacity) return;
         if (!s.clusters.empty())
             stream << clusters.copy_from(s.clusters.data());
@@ -16681,8 +16713,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     auto raster_shader = create_hardware_raster_shader(gpu,false,true,voxel_selection,false,pages.packed_geometry,persistent_instances);
     const auto cell_center_radius=scene.basic_cell_center_radius;
     const float chunk_size=scene.spatial_chunk_size;
-    auto target = gpu.create_image<uint>(PixelStorage::INT2, make_uint2(width,height), 1u, false, true);
-    auto depth = gpu.create_depth_buffer(DepthFormat::D32, make_uint2(width,height));
+    auto target = vis.basic_frame?vis.basic_frame->target:
+        gpu.create_image<uint>(PixelStorage::INT2,make_uint2(width,height),1u,false,true);
+    auto depth = vis.basic_frame?vis.basic_frame->attachment:
+        gpu.create_depth_buffer(DepthFormat::D32,make_uint2(width,height));
     auto clear = gpu.compile<1>([&] {
         UInt i = dispatch_id().x;
         target->write(make_uint2(i % width, i / width), make_uint4(INVALID, FAR_DEPTH, 0u, 0u));
@@ -19950,7 +19984,7 @@ struct nanite_renderer {
               shared ? c.visible_cluster_capacity : 0u,
               shared ? std::min(
                   nanite_detail::shared_instance_count(*scene),
-                  c.visible_cluster_capacity) : 0u,previous?&previous->vis:nullptr),
+                  c.visible_cluster_capacity) : 0u,previous?&previous->vis:nullptr,c.width,c.height),
           dispatch(scene->basic_flat ?
               nanite_detail::setup_basic(*scene, gpu, upload_stream, st, c, pages, vis) :
               std::function<void(const nanite_camera &, float, float, uint32_t, float)>(
