@@ -16777,6 +16777,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     label_basic("BasicHZBReduce",hzb_reduce.handle());
     label_basic("BasicPageRequests",request_cut_pages.handle());
     label_basic("BasicCompactRequests",compact_page_requests.handle());
+    label_basic("BasicOverflowRankClear",clear_overflow_ranks.handle());
     if(compact_enabled) {
         label_basic("BasicClusterEmit",compact_emit.handle());
         label_basic("BasicClusterBin",compact_scatter.handle());
@@ -17005,6 +17006,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         if(virtual_pages) {
             commands << request_cut_pages(request_epoch).dispatch(draw_count);
             commands << compact_page_requests().dispatch(pages.request_queue_capacity);
+            if(page_count>pages.request_queue_capacity) {
+                commands << prepare_overflow_rank_clear(overflow_rank_dispatch).dispatch(1u);
+                commands << clear_overflow_ranks().dispatch(overflow_rank_dispatch,0u,1u);
+            }
         }
         commands << copy().dispatch(pixels);
         if(async_measure) {

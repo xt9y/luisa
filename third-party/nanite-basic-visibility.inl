@@ -217,6 +217,17 @@
         pages.compact_requests->write(i,make_uint2(page,pages.requests->read(page)));
         pages.requests->write(page,0u);
     });
+    auto overflow_rank_dispatch=gpu.create_indirect_dispatch_buffer(1u);
+    auto prepare_overflow_rank_clear=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
+        UInt count=ite(pages.request_queue_overflow->read(0u)!=0u,page_count,0u);
+        set_indirect_candidate_blocks64(args,count/64u+cast<uint>((count%64u)!=0u));
+    });
+    auto clear_overflow_ranks=gpu.compile<2>([&] {
+        set_block_size(64u,1u,1u);
+        if_(pages.request_queue_overflow->read(0u)==0u,[&]{return_();});
+        UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
+        if_(i<page_count,[&]{pages.requests->write(i,0u);});
+    });
     auto block_ranges=upload(gpu,upload_stream,block_ranges_cpu);
     auto active_blocks=gpu.create_buffer<uint>(block_count);
     auto active_block_count=gpu.create_buffer<uint>(1u);
@@ -598,7 +609,7 @@
         coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_args,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority,
         dag_kind,dag_group_meta,dag_group_bases,dag_group_order,dag_group_bounds,dag_group_errors,
-        dag_parents,dag_draw_meta,dag_draw_bounds,dag_state};
+        dag_parents,dag_draw_meta,dag_draw_bounds,dag_state,overflow_rank_dispatch};
     const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
     const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
     const bool detail_selection=culling&&!env_enabled("NANITE_BASIC_NO_LOD");
