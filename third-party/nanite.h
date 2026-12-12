@@ -14151,6 +14151,7 @@ struct BasicFrameTargets {
     }
 };
 
+#include "nanite-basic-setup-uploads.inl"
 #include "nanite-basic-metadata.inl"
 
 // Shared per-pixel visibility data
@@ -16738,10 +16739,11 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     using namespace lcompute;
     const uint width = config.width, height = config.height;
     const uint pixels = width * height;
+    BasicSetupUploads setup_uploads(gpu,upload_stream,env_enabled("NANITE_BASIC_BATCH_SETUP_UPLOADS"));
     auto immutable_upload=[&]<class T>(const char *name,const std::vector<T> &values) {
         return vis.metadata?vis.metadata->get(name,gpu,upload_stream,values,vis.previous_metadata.get(),
-            env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES")):
-            upload(gpu,upload_stream,values);
+            env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"),&setup_uploads):
+            setup_uploads.get(values);
     };
     require(scene.clusters.size() == scene.cluster_info.size(), "Invalid basic raster list");
     require(scene.clusters.size() < size_t(INVALID) / LANES, "Basic visibility ID capacity exceeded");
@@ -16949,9 +16951,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         double(compact_words)*4./1048576.,double(triangle_count)*4./1048576.);
     const uint draw_count=narrow(args.size()/4u);
     auto raster_list=immutable_upload("raster_list",records);
-    auto instance_ids=upload(gpu,upload_stream,instances);
-    auto draw_args=upload(gpu,upload_stream,args);
-    auto raster_args=upload(gpu,upload_stream,raster_args_cpu);
+    auto instance_ids=setup_uploads.get(instances);
+    auto draw_args=setup_uploads.get(args);
+    auto raster_args=setup_uploads.get(raster_args_cpu);
     auto raster_batch_meta=immutable_upload("raster_batch_meta",raster_batch_meta_cpu);
     auto raster_batch_bounds=immutable_upload("raster_batch_bounds",raster_batch_bounds_cpu);
     auto split_batches=immutable_upload("split_batches",split_batch_ids);
@@ -16962,6 +16964,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (unsigned long long)(padded_triangles-submitted_triangles),size_t(triangle_count));
     std::array<uint,4> count_values{narrow(records.size()),narrow(records.size()),0u,0u};
     std::array<uint,38> debug_values{};
+    setup_uploads.flush();
     upload_stream << vis.counts.copy_from(count_values.data())
                   << vis.debug_counts.copy_from(debug_values.data())
                   << synchronize();
@@ -17045,6 +17048,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             event(gpu.create_event()),counts(draws),batches(batches_count),depth(samples) {}
     };
     auto diagnostic=std::make_shared<DiagnosticReadback>(gpu,draw_count,raster_batch_count,sample_side*sample_side);
+    setup_uploads.flush();
+    if(setup_uploads.enabled)
+        std::fprintf(stderr,"[basic-setup] %zu table uploads in %zu synchronized batches; peak staging %.2f MiB\n",
+            setup_uploads.commands_count,setup_uploads.batches,double(setup_uploads.peak_bytes)/1048576.);
     if(vis.metadata) {
         const auto &m=*vis.metadata;
         std::fprintf(stderr,"[basic-metadata] retained %zu tables (%.2f MiB), patched %zu (%.2f MiB in %zu ranges), total upload %.2f MiB, CPU mirror %.2f MiB\n",
@@ -20940,7 +20947,7 @@ int nanite_publish_basic_metadata(nanite_renderer *destination,nanite_renderer *
         require(destination,"Missing destination for metadata publication");
         auto &next=destination->vis.metadata;
         if(!next||next->pending.empty())return 1;
-        require(source&&source!=destination&&&source->stream==&destination->stream&&
+        require(source&&source!=destination&& &source->stream==&destination->stream&&
             !source->basic_metadata_superseded&&source->vis.metadata,
             "Invalid metadata publication source");
         next->publish(destination->stream,source->vis.metadata.get());

@@ -56,15 +56,16 @@ struct BasicMetadataCache {
     }
     template<class T> lcompute::Buffer<T> get(const char *name,
         lcompute::Device &gpu,lcompute::Stream &stream,const std::vector<T> &values,
-        const BasicMetadataCache *previous,bool allow_patch=false) {
+        const BasicMetadataCache *previous,bool allow_patch=false,BasicSetupUploads *batch=nullptr) {
         static_assert(std::is_trivially_copyable_v<T>);
         const size_t size=values.size()*sizeof(T);
+        auto create=[&]{return batch?batch->get(values):upload(gpu,stream,values);};
         require(entries.find(name)==entries.end(),"Duplicate immutable basic table name");
         // Small bounded CPU mirrors permit exact equality rather than
         // relying on fingerprints. Tables beyond the cap use normal uploads.
         if(!size||size>budget-bytes) {
             uploaded_bytes+=size;
-            return upload(gpu,stream,values);
+            return create();
         }
         std::shared_ptr<Table<T>> table;
         bool patched=false;
@@ -97,7 +98,7 @@ struct BasicMetadataCache {
         if(table) {
             if(!patched){retained_bytes+=size;++retained_tables;}
         } else {
-            auto buffer=upload(gpu,stream,values);
+            auto buffer=create();
             table=std::make_shared<Table<T>>(values,std::move(buffer));
             uploaded_bytes+=size;
         }

@@ -754,8 +754,18 @@ namespace renderer
                         pages.pending_page_requests.size(),pages.deferred_decoded.pages.size());
                     if(!pages.basic_prefetch_source.empty())
                         ImGui::Text("Predictive page requests: %llu",(unsigned long long)pages.basic_prefetch_requests);
+                    if(!pages.basic_dependencies.nodes.empty())
+                        ImGui::Text("Dependency promotions: %llu",(unsigned long long)pages.basic_dependency_promotions);
                 }
                 const auto &vis=init::NANITE->renderer->vis;
+                if(vis.metadata) {
+                    const auto &metadata=*vis.metadata;
+                    constexpr double mib=1./1048576.;
+                    ImGui::Text("Metadata reused: %.2f MiB | upload: %.2f MiB",
+                        metadata.retained_bytes*mib,metadata.uploaded_bytes*mib);
+                    ImGui::Text("Shared tables: %zu | patched: %zu | ranges: %zu",
+                        metadata.retained_tables,metadata.patched_tables,metadata.patch_commands);
+                }
                 if(vis.basic_stats_valid) {
                     ImGui::Text(nanite_detail::env_enabled("NANITE_BASIC_COMPACT_RASTER")?
                         "Candidate triangles: %llu":"Submitted triangles: %llu",
