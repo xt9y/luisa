@@ -8,6 +8,10 @@
     auto compact_ranges=upload(gpu,upload_stream,compact_enabled?raster_batch_ranges_cpu:std::vector<uint2>{});
     auto compact_bounds=upload(gpu,upload_stream,compact_enabled?scene.basic_local_cluster_bounds:std::vector<float4>{});
     auto compact_count=gpu.create_buffer<uint>(1u);
+    auto compact_deferred_count=gpu.create_buffer<uint>(1u);
+    auto compact_recovery_count=gpu.create_buffer<uint>(1u);
+    auto compact_overflow=gpu.create_buffer<uint>(1u);
+    auto compact_deferred=gpu.create_buffer<uint2>(compact_capacity);
     auto compact_histogram=gpu.create_buffer<uint>(32u);
     auto compact_cursor=gpu.create_buffer<uint>(32u);
     auto compact_queue=gpu.create_buffer<uint2>(compact_capacity);
@@ -16,17 +20,29 @@
     auto compact_args=gpu.create_buffer<uint>(128u);
     auto compact_fallback=gpu.create_buffer<uint>(compact_enabled?raster_batch_count*4u:1u);
     auto compact_dispatch=gpu.create_indirect_dispatch_buffer(1u);
+    auto compact_recovery_dispatch=gpu.create_indirect_dispatch_buffer(1u);
     auto compact_shader=compact_enabled?
         create_hardware_raster_shader(gpu,false,true,voxel_selection,true,pages.packed_geometry,persistent_instances):
         std::shared_ptr<NativeRasterShader>{};
 
-    auto compact_reset=gpu.compile<1>([&] {
+    auto compact_reset=gpu.compile<1>([&](Bool initial) {
         UInt i=dispatch_id().x;
-        if_(i==0u,[&]{compact_count->write(0u,0u);});
+        if_(i==0u,[&]{
+            compact_count->write(0u,0u);
+            if_(initial,[&]{compact_deferred_count->write(0u,0u);compact_recovery_count->write(0u,0u);});
+        });
         if_(i<32u,[&]{compact_histogram->write(i,0u);compact_cursor->write(i,0u);});
     });
+    auto emit_compact_cluster=[&](UInt cluster,UInt id,UInt triangles) {
+        UInt slot=compact_count->atomic(0u).fetch_add(1u);
+        if_(slot<compact_capacity,[&]{
+            compact_queue->write(slot,make_uint2(cluster,id));
+            compact_histogram->atomic((triangles-1u)/4u).fetch_add(1u);
+        });
+    };
     auto compact_emit=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
-        Float4 volume_center,Float4 volume_inv,Bool current_hzb) {
+        Float4 volume_center,Float4 volume_inv,Bool current_hzb,Bool historical,
+        Float4 previous_eye,Float4 previous_fwd,Float4 previous_right,Float4 previous_up) {
         set_block_size(64u,1u,1u);
         UInt batch=dispatch_id().x/64u;
         if_(batch>=raster_batch_count,[&]{return_();});
@@ -52,20 +68,28 @@
                         });
                     });
                     if_(keep,[&]{
-                        UInt slot=compact_count->atomic(0u).fetch_add(1u);
-                        if_(slot<compact_capacity,[&]{
-                            compact_queue->write(slot,make_uint2(cluster,id));
-                            UInt bin=(record.z-1u)/4u;
-                            compact_histogram->atomic(bin).fetch_add(1u);
+                        Bool defer=false;
+                        if_(historical&(bound.w>=0.f)&(bound.w<FLT_MAX),[&]{
+                            defer=hidden_by_hzb(bound,previous_eye,previous_fwd,previous_right,previous_up);
                         });
+                        if_(defer,[&]{
+                            UInt slot=compact_deferred_count->atomic(0u).fetch_add(1u);
+                            if_(slot<compact_capacity,[&]{compact_deferred->write(slot,make_uint2(cluster,id));});
+                        }).else_([&]{emit_compact_cluster(cluster,id,record.z);});
                     });
                 });
             }
         }
     });
-    auto compact_prepare=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
+    auto compact_prepare=gpu.compile<1>([&](IndirectDispatchBufferVar args,Bool initial) {
         UInt total=compact_count->read(0u);
         Bool overflow=total>compact_capacity;
+        if_(initial,[&]{
+            UInt deferred_count=compact_deferred_count->read(0u);
+            overflow=overflow|(deferred_count>compact_capacity);
+            compact_recovery_count->write(0u,ite(overflow,0u,deferred_count));
+        });
+        compact_overflow->write(0u,cast<uint>(overflow));
         UInt offset=0u;
         for(auto b:range(32u)) {
             UInt count=compact_histogram->read(b);
@@ -85,7 +109,7 @@
         set_block_size(64u,1u,1u);
         UInt j=dispatch_id().x;
         UInt total=compact_count->read(0u);
-        if_((total>compact_capacity)|(j>=total),[&]{return_();});
+        if_((compact_overflow->read(0u)!=0u)|(j>=total),[&]{return_();});
         UInt2 ref=compact_queue->read(j);
         UInt bucket=(raster_list->read(ref.x).z-1u)/4u;
         UInt slot=compact_work->read(bucket)+compact_cursor->atomic(bucket).fetch_add(1u);
@@ -96,13 +120,31 @@
         UInt i=dispatch_id().x;
         if_(i>=raster_batch_count,[&]{return_();});
         UInt base=i*4u;
-        Bool overflow=compact_count->read(0u)>compact_capacity;
+        Bool overflow=compact_overflow->read(0u)!=0u;
         for(auto j:range(4u)) {
             UInt value=raster_args->read(base+j);
             if_(j==1u,[&]{value=ite(overflow,value,0u);});
             compact_fallback->write(base+j,value);
         }
     });
+    auto compact_recovery_args=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
+        set_indirect_linear64(args,compact_recovery_count->read(0u));
+    });
+    auto compact_recover=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up) {
+        set_block_size(64u,1u,1u);
+        UInt i=dispatch_id().x;
+        if_(i>=compact_recovery_count->read(0u),[&]{return_();});
+        UInt2 ref=compact_deferred->read(i);
+        Float4 bound=dag_world_bound(compact_bounds->read(ref.x),ref.y);
+        Bool keep=true;
+        if_((bound.w>=0.f)&(bound.w<FLT_MAX),[&]{
+            keep=!hidden_by_hzb(bound,eye,fwd,right,up);
+        });
+        if_(keep,[&]{emit_compact_cluster(ref.x,ref.y,raster_list->read(ref.x).z);});
+        // Recovery output cannot overflow: it is a subset of a successfully
+        // admitted deferred queue. Initial overflow already drew everything.
+    });
     const auto compact_resources=std::tuple{compact_ranges,compact_bounds,compact_count,compact_histogram,
-        compact_cursor,compact_queue,compact_work,compact_args,compact_fallback,compact_dispatch};
+        compact_cursor,compact_queue,compact_work,compact_args,compact_fallback,compact_dispatch,
+        compact_deferred_count,compact_recovery_count,compact_overflow,compact_deferred,compact_recovery_dispatch};
     if(compact_enabled)std::fprintf(stderr,"[basic] experimental compact raster capacity: %u visible clusters; overflow uses exact fallback\n",compact_capacity);
