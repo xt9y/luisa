@@ -1293,6 +1293,10 @@ static void service_basic_region()
                 auto retire_event=GPU.create_event();
                 auto retire_signal=retire_event.signal();
                 const uint64_t retire_fence=retire_signal.fence;
+                // All old frame commands have already been submitted on
+                // STREAM. Patch shared table ranges only here, never from
+                // the worker's upload stream. Discarded jobs remain read-only.
+                if(next)model::check(nanite_publish_basic_metadata(next.get(),NANITE->renderer));
                 STREAM << std::move(retire_signal);
                 RETIRED_REGION.emplace(RetiredRegion{
                     PreparedRenderer{NANITE->renderer,nanite_destroy},std::move(SHADERS[2]),

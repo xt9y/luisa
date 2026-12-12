@@ -249,6 +249,9 @@ int nanite_migrate_residency(nanite_renderer *destination, const nanite_renderer
 /* Must be called on the render thread, at snapshot publication. The old
  * renderer must stay alive until the queued same-stream transfers complete. */
 int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_renderer *source);
+/* Publish deferred same-size table patches on the runtime stream after
+ * the last old frame. A patched source must never render again. */
+int nanite_publish_basic_metadata(nanite_renderer *destination,nanite_renderer *source);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 void nanite_set_world_chunk_radius(nanite_renderer *renderer, uint32_t radius);
@@ -14130,7 +14133,8 @@ struct Visibility {
                uint pixels, uint shared_capacity = 0u,
                uint shared_transform_count = 0u,const Visibility *previous=nullptr,
                uint width=0u,uint height=0u) :
-        metadata(s.basic_flat&&env_enabled("NANITE_BASIC_RETAIN_METADATA")?
+        metadata(s.basic_flat&&(env_enabled("NANITE_BASIC_RETAIN_METADATA")||
+            env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"))?
             std::make_shared<BasicMetadataCache>():nullptr),
         previous_metadata(metadata&&previous?previous->metadata:nullptr),
         basic_frame(s.basic_flat&&width&&height&&
@@ -16689,7 +16693,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     const uint width = config.width, height = config.height;
     const uint pixels = width * height;
     auto immutable_upload=[&]<class T>(const char *name,const std::vector<T> &values) {
-        return vis.metadata?vis.metadata->get(name,gpu,upload_stream,values,vis.previous_metadata.get()):
+        return vis.metadata?vis.metadata->get(name,gpu,upload_stream,values,vis.previous_metadata.get(),
+            env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES")):
             upload(gpu,upload_stream,values);
     };
     require(scene.clusters.size() == scene.cluster_info.size(), "Invalid basic raster list");
@@ -16996,8 +17001,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     auto diagnostic=std::make_shared<DiagnosticReadback>(gpu,draw_count,raster_batch_count,sample_side*sample_side);
     if(vis.metadata) {
         const auto &m=*vis.metadata;
-        std::fprintf(stderr,"[basic-metadata] retained %zu tables (%.2f MiB), uploaded %.2f MiB, CPU mirror %.2f MiB\n",
-            m.retained_tables,double(m.retained_bytes)/1048576.,double(m.uploaded_bytes)/1048576.,double(m.bytes)/1048576.);
+        std::fprintf(stderr,"[basic-metadata] retained %zu tables (%.2f MiB), patched %zu (%.2f MiB in %zu ranges), total upload %.2f MiB, CPU mirror %.2f MiB\n",
+            m.retained_tables,double(m.retained_bytes)/1048576.,m.patched_tables,double(m.patched_bytes)/1048576.,
+            m.patch_commands,double(m.uploaded_bytes)/1048576.,double(m.bytes)/1048576.);
     }
     vis.previous_metadata.reset(); // no chain of retired metadata directories
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
@@ -20191,6 +20197,7 @@ struct nanite_renderer {
 #endif
     std::function<void(const nanite_camera &, float, float, uint32_t, float)> dispatch;
     bool rendered = false;
+    bool basic_metadata_superseded=false;
     float effective_streaming_radius{};
     uint32_t radius_recovery_frames{};
     bool capacity_view_valid = false;
@@ -20880,6 +20887,22 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
     });
 }
 
+int nanite_publish_basic_metadata(nanite_renderer *destination,nanite_renderer *source)
+{
+    using namespace nanite_detail;
+    return checked<int>(0,[&] {
+        require(destination,"Missing destination for metadata publication");
+        auto &next=destination->vis.metadata;
+        if(!next||next->pending.empty())return 1;
+        require(source&&source!=destination&&&source->stream==&destination->stream&&
+            !source->basic_metadata_superseded&&source->vis.metadata,
+            "Invalid metadata publication source");
+        next->publish(destination->stream,source->vis.metadata.get());
+        source->basic_metadata_superseded=true;
+        return 1;
+    });
+}
+
 void nanite_destroy(nanite_renderer *renderer)
 {
     if (renderer) {
@@ -20928,6 +20951,9 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
     using namespace nanite_detail;
     return checked<int>(0, [&] {
         require(renderer && camera, "Invalid renderer or camera");
+        require(!renderer->basic_metadata_superseded&&
+            (!renderer->vis.metadata||renderer->vis.metadata->pending.empty()),
+            "Render attempted before metadata publication or after supersession");
 #if NANITE_DEBUG_TIMING
         const auto render_begin = debug_clock::now();
         const auto previous_timings = renderer->debug_timings;
