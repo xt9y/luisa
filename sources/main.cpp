@@ -1101,7 +1101,7 @@ static Shader create_nanite_preview(nanite_renderer *target)
         auto &transforms = *static_cast<luisa::compute::Buffer<luisa::float4> *>(buffers.transforms);
         const uint cluster_capacity = static_cast<uint>(clusters.size());
         const uint page_count = static_cast<uint>(page_table.size());
-        const uint pool_clusters = static_cast<uint>(page_pool.size() / NANITE_WORDS_PER_CLUSTER);
+        const uint pool_clusters = static_cast<uint>(page_pool.size() / (buffers.packed_pages?1u:NANITE_WORDS_PER_CLUSTER));
         const uint transform_count = static_cast<uint>(transforms.size() / 3u);
         const char *preview = std::getenv("NANITE_PREVIEW_MODE");
         const bool validation_preview = preview && std::strcmp(preview, "validation") == 0;
@@ -1134,8 +1134,13 @@ static Shader create_nanite_preview(nanite_renderer *target)
                             (info.y < transform_count) & (cluster.x < page_count);
                         if_(valid, [&] {
                             UInt slot = page_table->read(cluster.x);
-                            valid = (slot < pool_clusters) &
-                                (cluster.y < pool_clusters - slot);
+                            if(buffers.packed_pages) {
+                                valid=slot<pool_clusters;
+                                if_(valid,[&]{valid=cluster.y<page_pool->read(slot).x;});
+                            } else {
+                                valid = (slot < pool_clusters) &
+                                    (cluster.y < pool_clusters - slot);
+                            }
                         });
                     }
                     if_(valid, [&] {
