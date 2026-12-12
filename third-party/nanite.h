@@ -14156,11 +14156,13 @@ struct BasicFrameTargets {
 #include "nanite-basic-scratch.inl"
 #include "nanite-basic-memory.inl"
 #include "nanite-basic-bvh-slots.inl"
+#include "nanite-basic-bvh-cache.inl"
 
 // Shared per-pixel visibility data
 struct Visibility {
     BasicGpuInventory inventory;
     std::shared_ptr<const BasicBvhSlots> bvh_slots,previous_bvh_slots;
+    std::shared_ptr<const BasicBvhBoundsCache<float4>> bvh_bounds_cache,previous_bvh_bounds_cache;
     std::shared_ptr<BasicMetadataCache> metadata;
     std::shared_ptr<const BasicMetadataCache> previous_metadata;
     std::shared_ptr<BasicScratch> scratch;
@@ -14188,6 +14190,7 @@ struct Visibility {
                uint shared_transform_count = 0u,const Visibility *previous=nullptr,
                uint width=0u,uint height=0u) :
         previous_bvh_slots(s.basic_flat&&previous?previous->bvh_slots:nullptr),
+        previous_bvh_bounds_cache(s.basic_flat&&previous?previous->bvh_bounds_cache:nullptr),
         metadata(s.basic_flat&&(env_enabled("NANITE_BASIC_RETAIN_METADATA")||
             env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"))?
             std::make_shared<BasicMetadataCache>():nullptr),
@@ -17139,6 +17142,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         double(vis.inventory.total)/1048576.,vis.inventory.resources.size(),vis.inventory.unknown);
     vis.previous_scratch.reset();
     vis.previous_bvh_slots.reset();
+    vis.previous_bvh_bounds_cache.reset();
     vis.previous_metadata.reset(); // no chain of retired metadata directories
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
             history_valid=false,previous=nanite_camera{},request_epoch=0u,diagnostic_frame=0u]

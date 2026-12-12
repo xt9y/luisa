@@ -86,12 +86,19 @@
             std::abs(double(center.y)),std::abs(double(center.z))});
         return f4(center.x,center.y,center.z,float(radius+padding));
     };
+    const bool prefix_bvh=anchored&&env_enabled("NANITE_BASIC_PREFIX_BVH");
+    auto bounds_cache=prefix_bvh&&env_enabled("NANITE_BASIC_RETAIN_BVH_BOUNDS")?
+        std::make_shared<BasicBvhBoundsCache<float4>>():nullptr;
+    auto fit_bvh=[&](uint count,auto read) {
+        return bounds_cache?bounds_cache->get(count,read,enclose_spheres,vis.previous_bvh_bounds_cache.get()):
+            enclose_spheres(count,read);
+    };
     std::vector<float4> node_bounds_cpu;
     std::vector<uint2> node_meta_cpu;
     std::vector<uint2> hierarchy_levels;
     for(uint block:spatial_order) {
         const auto range=block_ranges_cpu[block];
-        node_bounds_cpu.push_back(enclose_spheres(range.y,[&](uint i) {
+        node_bounds_cpu.push_back(fit_bvh(range.y,[&](uint i) {
             return scene.basic_instance_bounds[source_cpu[range.x+i]];
         }));
         node_meta_cpu.push_back(u2(INVALID,block));
@@ -100,7 +107,6 @@
     // Fixed-prefix groups avoid reparenting unrelated Morton tiles when
     // an earlier tile changes population. The dense level layout is kept
     // for the existing GPU queue traversal and metadata patch publication.
-    const bool prefix_bvh=anchored&&env_enabled("NANITE_BASIC_PREFIX_BVH");
     std::vector<uint64_t> level_keys;
     if(prefix_bvh) {
         level_keys.reserve(block_count);
@@ -111,7 +117,7 @@
         const auto level=hierarchy_levels.back();
         const uint first_parent=narrow(node_bounds_cpu.size());
         auto append_parent=[&](uint begin,uint children) {
-            node_bounds_cpu.push_back(enclose_spheres(children,[&](uint j) {
+            node_bounds_cpu.push_back(fit_bvh(children,[&](uint j) {
                 return node_bounds_cpu[level.x+begin+j];
             }));
             node_meta_cpu.push_back(u2(level.x+begin,children));
@@ -133,6 +139,11 @@
     }
     if(prefix_bvh)std::fprintf(stderr,"[basic-bvh] fixed-prefix hierarchy: %zu levels, %zu nodes\n",
         hierarchy_levels.size(),node_bounds_cpu.size());
+    if(bounds_cache) {
+        std::fprintf(stderr,"[basic-bvh-bounds] %zu hits, %zu fits, %zu uncached, %.2f MiB nominal CPU cache\n",
+            bounds_cache->hits,bounds_cache->misses,bounds_cache->uncached,double(bounds_cache->bytes)/1048576.);
+        vis.bvh_bounds_cache=std::move(bounds_cache);
+    }
     // Keep dense queue offsets separate from persistent node addresses.
     // The full CPU topology is still built above; only the GPU storage
     // layout is stabilized here. Candidate tables are published using the
