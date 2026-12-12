@@ -13164,6 +13164,8 @@ struct Residency {
     BasicPageDependencies basic_dependencies;
     uint64_t basic_dependency_promotions{};
     std::vector<uint> basic_prefetch_source;
+    // Source draw -> unique adaptive pages, coarse depth first.
+    std::map<uint,std::vector<std::pair<uint,uint>>> basic_prefetch_dag;
     size_t basic_prefetch_cursor{};
     uint64_t basic_prefetch_frames{},basic_prefetch_requests{};
     std::array<float,3> basic_prefetch_center{};
@@ -13278,6 +13280,21 @@ struct Residency {
                 for(uint id:d.instances) {
                     require(id<basic_prefetch_source.size(),"Invalid prefetch instance");
                     basic_prefetch_source[id]=draw;
+                }
+            }
+            // Bound index overhead even for very large archives.
+            if(s.basic_dag_groups.size()<=65536u) {
+                for(const auto &g:s.basic_dag_groups) {
+                    require(g.source<s.basic_draws.size()&&g.page<s.pages.size(),
+                        "Invalid predictive DAG group");
+                    basic_prefetch_dag[g.source].emplace_back(g.depth,g.page);
+                }
+                for(auto &[source,list]:basic_prefetch_dag) {
+                    (void)source;
+                    std::sort(list.begin(),list.end(),[](auto a,auto b){
+                        return a.first==b.first?a.second<b.second:a.first>b.first;
+                    });
+                    list.erase(std::unique(list.begin(),list.end()),list.end());
                 }
             }
         }
@@ -13626,30 +13643,57 @@ struct Residency {
         std::map<uint,uint> requested;
         uint64_t bytes=0u;
         size_t examined=0u;
+        auto exhausted=[&] {
+            return examined>=32768u||requested.size()>=page_limit||bytes>=byte_limit;
+        };
+        auto request_missing=[&](uint page,uint rank) {
+            ++examined;
+            if(offsets[page]!=INVALID||pinned(page))return false;
+            if(auto it=requested.find(page);it!=requested.end()) {
+                it->second=std::max(it->second,rank);return true;
+            }
+            const uint64_t cost=uint64_t(scene.pages[page].count)*WORDS_PER_CLUSTER*sizeof(uint4);
+            if(cost<=byte_limit-bytes) {
+                requested.emplace(page,rank);bytes+=cost;
+            }
+            return true;
+        };
         for(const auto &[source,rank]:ordered) {
+            if(exhausted())break;
             const auto &d=scene.basic_draws[source];
+            if(d.adaptive_source) {
+                // Request complete coarser levels first. A fine page is
+                // speculative only once all preceding levels are resident.
+                auto found=basic_prefetch_dag.find(source);
+                if(found==basic_prefetch_dag.end())continue;
+                const auto &list=found->second;
+                for(size_t begin=0u;begin<list.size()&&!exhausted();) {
+                    const uint depth=list[begin].first;
+                    bool missing=false;
+                    size_t end=begin;
+                    while(end<list.size()&&list[end].first==depth&&!exhausted()) {
+                        missing=request_missing(list[end].second,rank)||missing;
+                        ++end;
+                    }
+                    if(missing||exhausted())break;
+                    begin=end;
+                }
+                continue;
+            }
             if(d.cut_count<=1u)continue;
             for(uint cut=d.cut_count;cut-- >0u;) {
                 const auto &level=scene.basic_draws[source+cut];
                 if(level.kind!=0u)continue;
                 bool missing=false;
                 for(uint j=level.first_cluster;j<level.first_cluster+level.cluster_count;++j) {
-                    if(++examined>32768u||requested.size()>=page_limit||bytes>=byte_limit)break;
-                    const uint page=scene.clusters[j].x;
-                    if(offsets[page]!=INVALID||pinned(page))continue;
-                    missing=true;
-                    if(auto it=requested.find(page);it!=requested.end()) {
-                        it->second=std::max(it->second,rank);continue;
-                    }
-                    const uint64_t cost=uint64_t(scene.pages[page].count)*WORDS_PER_CLUSTER*sizeof(uint4);
-                    if(cost>byte_limit-bytes)continue;
-                    requested.emplace(page,rank);bytes+=cost;
+                    if(exhausted())break;
+                    missing=request_missing(scene.clusters[j].x,rank)||missing;
                 }
                 // Refine from coarse to fine and don't speculate on
                 // descendants until this complete cut has arrived.
-                if(missing||examined>32768u||requested.size()>=page_limit||bytes>=byte_limit)break;
+                if(missing||exhausted())break;
             }
-            if(examined>32768u||requested.size()>=page_limit||bytes>=byte_limit)break;
+            if(exhausted())break;
         }
         basic_prefetch_requests+=requested.size();
         set_world_requests(std::vector<std::pair<uint,uint>>(requested.begin(),requested.end()));
@@ -13798,6 +13842,13 @@ struct Residency {
                 if (view_priority[page] == 0u) last_view_requests.push_back(page);
                 view_priority[page] = std::max(view_priority[page], requested);
                 refresh_priority(page);
+            }
+            // Archive requests normally accumulate between priority resets.
+            // Promote ancestors here as well, not only in the reset branch.
+            if(!basic_dependencies.nodes.empty()) {
+                const size_t promoted=basic_dependencies.propagate(view_priority,last_view_requests);
+                basic_dependency_promotions+=promoted;
+                if(promoted)for(uint page:last_view_requests)refresh_priority(page);
             }
             return;
         }

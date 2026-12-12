@@ -12,7 +12,9 @@ struct BasicPageDependencies {
         return nodes.size()<=node_limit;
     }
     bool link(uint child,uint parent) {
-        if(child==parent)return false;
+        // Several DAG groups may be packed into one page. A same-page
+        // dependency is already satisfied whenever that page is resident.
+        if(child==parent)return true;
         auto &v=nodes.at(child).parents;
         if(std::find(v.begin(),v.end(),parent)==v.end()) {
             v.push_back(parent);++links;
