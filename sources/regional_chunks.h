@@ -154,6 +154,21 @@ inline void cook(const std::string &source,const std::string &archive,float size
     }
     std::fprintf(stderr,"[chunks] cached %zu cells in regional pack\n",requested.size());
 }
+inline std::shared_ptr<const world_archive::BasicArchive> open_cached_pack(const fs::path &path) {
+    // Pack names are immutable. Reuse a live mapping while either region
+    // references it, preserving page identities without retaining dead packs.
+    static std::mutex mutex;
+    static std::map<fs::path,std::weak_ptr<const world_archive::BasicArchive>> mappings;
+    std::lock_guard lock(mutex);
+    if(auto existing=mappings[path].lock())return existing;
+    for(auto it=mappings.begin();it!=mappings.end();) {
+        if(it->second.expired())it=mappings.erase(it);
+        else ++it;
+    }
+    auto archive=world_archive::open_basic(path.string());
+    mappings[path]=archive;
+    return archive;
+}
 inline world_archive::BasicSnapshot load(const std::string &source,const std::string &archive,
         float size,Cell center,uint32_t radius,const nanite_config &config,
         const std::function<void()> &checkpoint,world_archive::BasicAxes axes={}) {
@@ -169,7 +184,7 @@ inline world_archive::BasicSnapshot load(const std::string &source,const std::st
     std::vector<world_archive::BasicSelection> selections;
     for(auto &[path,cells]:packs) {
         if(checkpoint)checkpoint();
-        selections.push_back({world_archive::open_basic(path.string()),std::move(cells)});
+        selections.push_back({open_cached_pack(path),std::move(cells)});
     }
     return world_archive::extract_basic(selections,center,radius,size,config,checkpoint,axes);
 }
