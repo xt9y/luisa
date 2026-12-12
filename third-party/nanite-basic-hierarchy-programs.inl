@@ -74,3 +74,84 @@ static auto acquire_basic_hierarchy_programs(lcompute::Device &gpu) {
     cache[&gpu]=programs;
     return programs;
 }
+
+// Streaming shaders bind the published generation at dispatch time.
+static auto acquire_basic_streaming_programs(lcompute::Device &gpu) {
+    using namespace lcompute;
+    auto build=[&] {
+        auto prepare_cuts=gpu.compile<1>([](BufferVar<uint> dag_kind,BufferVar<uint> cut_ready,BufferVar<uint> cut_priority,
+            BufferVar<uint2> cut_ranges,BufferVar<uint> cut_pages,BufferVar<uint> page_table,UInt draw_count) {
+            UInt i=dispatch_id().x;
+            if_(i>=draw_count,[&]{return_();});
+            if_(dag_kind->read(i)!=0u,[&]{
+                cut_ready->write(i,0u);cut_priority->write(i,0u);return_();
+            });
+            UInt2 range=cut_ranges->read(i);
+            Bool ready=true;
+            for(auto j:dynamic_range(range.y))
+                if_(page_table->read(cut_pages->read(range.x+j))==INVALID,[&]{ready=false;});
+            cut_ready->write(i,cast<uint>(ready));cut_priority->write(i,0u);
+        });
+        auto clear_epochs=gpu.compile<1>([](BufferVar<uint> request_epochs,UInt page_count) {
+            UInt i=dispatch_id().x;
+            if_(i<page_count,[&]{request_epochs->write(i,0u);});
+        });
+        auto clear_page_queue=gpu.compile<1>([](BufferVar<uint> request_queue_count,BufferVar<uint> request_queue_overflow) {
+            request_queue_count->write(0u,0u);
+            request_queue_overflow->write(0u,0u);
+        });
+        auto request_cut_pages=gpu.compile<1>([](BufferVar<uint> cut_priority,BufferVar<uint2> cut_ranges,BufferVar<uint> cut_pages,
+            BufferVar<uint> request_epochs,BufferVar<uint> requests,BufferVar<uint> request_queue_count,
+            BufferVar<uint> request_queue,BufferVar<uint> request_queue_overflow,UInt request_queue_capacity,UInt draw_count,UInt epoch) {
+            UInt i=dispatch_id().x;
+            if_(i>=draw_count,[&]{return_();});
+            UInt rank=cut_priority->read(i);
+            if_(rank==0u,[&]{return_();});
+            UInt2 range=cut_ranges->read(i);
+            for(auto j:dynamic_range(range.y)) {
+                UInt page=cut_pages->read(range.x+j);
+                UInt prior=request_epochs->atomic(page).exchange(epoch);
+                requests->atomic(page).fetch_max(rank);
+                if_(prior!=epoch,[&]{
+                    UInt slot=request_queue_count->atomic(0u).fetch_add(1u);
+                    if_(slot<request_queue_capacity,[&]{request_queue->write(slot,page);})
+                    .else_([&]{request_queue_overflow->atomic(0u).fetch_add(1u);});
+                });
+            }
+        });
+        auto compact_page_requests=gpu.compile<1>([](BufferVar<uint> request_queue_count,BufferVar<uint> request_queue,BufferVar<uint2> compact_requests,
+            BufferVar<uint> requests,UInt request_queue_capacity) {
+            UInt i=dispatch_id().x;
+            if_(i>=min(request_queue_count->read(0u),request_queue_capacity),[&]{return_();});
+            UInt page=request_queue->read(i);
+            compact_requests->write(i,make_uint2(page,requests->read(page)));
+            requests->write(page,0u);
+        });
+        auto prepare_overflow_rank_clear=gpu.compile<1>([](IndirectDispatchBufferVar args,BufferVar<uint> request_queue_overflow,UInt page_count) {
+            UInt count=ite(request_queue_overflow->read(0u)!=0u,page_count,0u);
+            set_indirect_candidate_blocks64(args,count/64u+cast<uint>((count%64u)!=0u));
+        });
+        auto clear_overflow_ranks=gpu.compile<2>([](BufferVar<uint> request_queue_overflow,BufferVar<uint> requests,UInt page_count) {
+            set_block_size(64u,1u,1u);
+            if_(request_queue_overflow->read(0u)==0u,[&]{return_();});
+            UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
+            if_(i<page_count,[&]{requests->write(i,0u);});
+        });
+        return std::tuple{prepare_cuts,clear_epochs,clear_page_queue,request_cut_pages,
+            compact_page_requests,prepare_overflow_rank_clear,clear_overflow_ranks};
+    };
+    using Programs=decltype(build());
+    static std::mutex mutex;
+    static std::map<lcompute::Device *,std::weak_ptr<Programs>> cache;
+    if(!env_enabled("NANITE_BASIC_RETAIN_METADATA")&&!env_enabled("NANITE_BASIC_RETAIN_HIERARCHY_PROGRAMS"))
+        return std::make_shared<Programs>(build());
+    std::lock_guard lock(mutex);
+    for(auto it=cache.begin();it!=cache.end();) {
+        if(it->second.expired())it=cache.erase(it);else ++it;
+    }
+    if(auto it=cache.find(&gpu);it!=cache.end())
+        if(auto programs=it->second.lock())return programs;
+    auto programs=std::make_shared<Programs>(build());
+    cache[&gpu]=programs;
+    return programs;
+}

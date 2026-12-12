@@ -97,18 +97,42 @@
         node_meta_cpu.push_back(u2(INVALID,block));
     }
     hierarchy_levels.push_back(u2(0u,block_count));
+    // Fixed-prefix groups avoid reparenting unrelated Morton tiles when
+    // an earlier tile changes population. The dense level layout is kept
+    // for the existing GPU queue traversal and metadata patch publication.
+    const bool prefix_bvh=anchored&&env_enabled("NANITE_BASIC_PREFIX_BVH");
+    std::vector<uint64_t> level_keys;
+    if(prefix_bvh) {
+        level_keys.reserve(block_count);
+        for(uint block:spatial_order)level_keys.push_back(spatial_keys[block]);
+    }
+    unsigned prefix_shift=0u;
     while(hierarchy_levels.back().y>1u) {
         const auto level=hierarchy_levels.back();
         const uint first_parent=narrow(node_bounds_cpu.size());
-        for(uint begin=0u;begin<level.y;begin+=8u) {
-            const uint children=std::min(8u,level.y-begin);
+        auto append_parent=[&](uint begin,uint children) {
             node_bounds_cpu.push_back(enclose_spheres(children,[&](uint j) {
                 return node_bounds_cpu[level.x+begin+j];
             }));
             node_meta_cpu.push_back(u2(level.x+begin,children));
+        };
+        if(prefix_bvh) {
+            const auto ranges=basic_bvh_parent_ranges(level_keys,prefix_shift);
+            std::vector<uint64_t> next_keys;
+            next_keys.reserve(ranges.size());
+            for(auto [begin,end]:ranges) {
+                append_parent(narrow(begin),narrow(end-begin));
+                next_keys.push_back(level_keys[begin]);
+            }
+            level_keys=std::move(next_keys);
+        } else {
+            for(uint begin=0u;begin<level.y;begin+=8u)
+                append_parent(begin,std::min(8u,level.y-begin));
         }
         hierarchy_levels.push_back(u2(first_parent,narrow(node_bounds_cpu.size())-first_parent));
     }
+    if(prefix_bvh)std::fprintf(stderr,"[basic-bvh] fixed-prefix hierarchy: %zu levels, %zu nodes\n",
+        hierarchy_levels.size(),node_bounds_cpu.size());
     auto coarse_bounds=immutable_upload("coarse_bounds",node_bounds_cpu);
     auto node_meta=immutable_upload("node_meta",node_meta_cpu);
     // Each level owns a disjoint queue slice exactly as large as its
@@ -184,61 +208,10 @@
     auto cut_ranges=immutable_upload("cut_ranges",cut_ranges_cpu);
     auto cut_ready=scratch_buffer.operator()<uint>("cut_ready",draw_count);
     auto cut_priority=scratch_buffer.operator()<uint>("cut_priority",draw_count);
-    auto prepare_cuts=gpu.compile<1>([&] {
-        UInt i=dispatch_id().x;
-        if_(i>=draw_count,[&]{return_();});
-        if_(dag_kind->read(i)!=0u,[&]{
-            cut_ready->write(i,0u);cut_priority->write(i,0u);return_();
-        });
-        UInt2 range=cut_ranges->read(i);
-        Bool ready=true;
-        for(auto j:dynamic_range(range.y))
-            if_(pages.table->read(cut_pages->read(range.x+j))==INVALID,[&]{ready=false;});
-        cut_ready->write(i,cast<uint>(ready));cut_priority->write(i,0u);
-    });
-    auto clear_epochs=gpu.compile<1>([&] {
-        UInt i=dispatch_id().x;
-        if_(i<page_count,[&]{pages.request_epochs->write(i,0u);});
-    });
-    auto clear_page_queue=gpu.compile<1>([&] {
-        pages.request_queue_count->write(0u,0u);
-        pages.request_queue_overflow->write(0u,0u);
-    });
-    auto request_cut_pages=gpu.compile<1>([&](UInt epoch) {
-        UInt i=dispatch_id().x;
-        if_(i>=draw_count,[&]{return_();});
-        UInt rank=cut_priority->read(i);
-        if_(rank==0u,[&]{return_();});
-        UInt2 range=cut_ranges->read(i);
-        for(auto j:dynamic_range(range.y)) {
-            UInt page=cut_pages->read(range.x+j);
-            UInt prior=pages.request_epochs->atomic(page).exchange(epoch);
-            pages.requests->atomic(page).fetch_max(rank);
-            if_(prior!=epoch,[&]{
-                UInt slot=pages.request_queue_count->atomic(0u).fetch_add(1u);
-                if_(slot<pages.request_queue_capacity,[&]{pages.request_queue->write(slot,page);})
-                .else_([&]{pages.request_queue_overflow->atomic(0u).fetch_add(1u);});
-            });
-        }
-    });
-    auto compact_page_requests=gpu.compile<1>([&] {
-        UInt i=dispatch_id().x;
-        if_(i>=min(pages.request_queue_count->read(0u),pages.request_queue_capacity),[&]{return_();});
-        UInt page=pages.request_queue->read(i);
-        pages.compact_requests->write(i,make_uint2(page,pages.requests->read(page)));
-        pages.requests->write(page,0u);
-    });
+    auto streaming_programs=acquire_basic_streaming_programs(gpu);
+    auto [prepare_cuts,clear_epochs,clear_page_queue,request_cut_pages,
+        compact_page_requests,prepare_overflow_rank_clear,clear_overflow_ranks]=*streaming_programs;
     auto overflow_rank_dispatch=scratch_indirect("overflow_rank_dispatch");
-    auto prepare_overflow_rank_clear=gpu.compile<1>([&](IndirectDispatchBufferVar args) {
-        UInt count=ite(pages.request_queue_overflow->read(0u)!=0u,page_count,0u);
-        set_indirect_candidate_blocks64(args,count/64u+cast<uint>((count%64u)!=0u));
-    });
-    auto clear_overflow_ranks=gpu.compile<2>([&] {
-        set_block_size(64u,1u,1u);
-        if_(pages.request_queue_overflow->read(0u)==0u,[&]{return_();});
-        UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
-        if_(i<page_count,[&]{pages.requests->write(i,0u);});
-    });
     auto block_ranges=immutable_upload("block_ranges",block_ranges_cpu);
     auto active_blocks=scratch_buffer.operator()<uint>("active_blocks",block_count);
     auto active_block_count=scratch_buffer.operator()<uint>("active_block_count",1u);

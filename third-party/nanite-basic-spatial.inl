@@ -46,3 +46,30 @@ static std::vector<std::pair<size_t,size_t>> basic_tile_blocks(
     }
     return ranges;
 }
+
+// Build contiguous groups of at most eight children in fixed Morton prefixes.
+// Skip overly sparse prefix levels rather than dispatching long unary chains.
+// Keys are full (63-bit) Morton codes, sorted in ascending order. The caller
+// carries each parent's first key forward and keeps shift across levels.
+static std::vector<std::pair<size_t,size_t>> basic_bvh_parent_ranges(
+    const std::vector<uint64_t> &keys,unsigned &shift) {
+    const size_t count=keys.size();
+    if(count<2u)return {};
+    shift=std::min(63u,shift+3u);
+    const size_t limit=count-std::max(size_t(1u),count/4u);
+    std::vector<std::pair<size_t,size_t>> ranges;
+    ranges.reserve(count/8u+(count%8u!=0u));
+    for(;;) {
+        ranges.clear();
+        for(size_t begin=0u;begin<count;) {
+            const uint64_t prefix=keys[begin]>>shift;
+            const size_t cap=begin+std::min(size_t(8u),count-begin);
+            size_t end=begin+1u;
+            while(end<cap&&(keys[end]>>shift)==prefix)++end;
+            ranges.emplace_back(begin,end);
+            begin=end;
+        }
+        if(ranges.size()<=limit||shift==63u)return ranges;
+        shift=std::min(63u,shift+3u);
+    }
+}

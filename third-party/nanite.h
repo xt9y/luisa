@@ -17142,6 +17142,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (void)visibility_resources;
         (void)compact_resources;
         (void)hierarchy_programs; // keep the shared executable directory alive
+        (void)streaming_programs;
         ++diagnostic_frame;
         if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
@@ -17280,12 +17281,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         const bool measure=async_measure||(profile&&sample_count==119u);
         if(virtual_pages) {
             if(request_epoch==std::numeric_limits<uint>::max()) {
-                commands << clear_epochs().dispatch(page_count);
+                commands << clear_epochs(pages.request_epochs,page_count).dispatch(page_count);
                 request_epoch=0u;
             }
             ++request_epoch;
-            commands << clear_page_queue().dispatch(1u);
-            commands << prepare_cuts().dispatch(draw_count);
+            commands << clear_page_queue(pages.request_queue_count,pages.request_queue_overflow).dispatch(1u);
+            commands << prepare_cuts(dag_kind,cut_ready,cut_priority,cut_ranges,cut_pages,pages.table,draw_count).dispatch(draw_count);
         }
         if(culling) {
             commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
@@ -17335,11 +17336,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             history_valid=true;previous=camera;
         }
         if(virtual_pages) {
-            commands << request_cut_pages(request_epoch).dispatch(draw_count);
-            commands << compact_page_requests().dispatch(pages.request_queue_capacity);
+            commands << request_cut_pages(cut_priority,cut_ranges,cut_pages,pages.request_epochs,pages.requests,
+                pages.request_queue_count,pages.request_queue,pages.request_queue_overflow,pages.request_queue_capacity,draw_count,request_epoch).dispatch(draw_count);
+            commands << compact_page_requests(pages.request_queue_count,pages.request_queue,pages.compact_requests,pages.requests,pages.request_queue_capacity).dispatch(pages.request_queue_capacity);
             if(page_count>pages.request_queue_capacity) {
-                commands << prepare_overflow_rank_clear(overflow_rank_dispatch).dispatch(1u);
-                commands << clear_overflow_ranks().dispatch(overflow_rank_dispatch,0u,1u);
+                commands << prepare_overflow_rank_clear(overflow_rank_dispatch,pages.request_queue_overflow,page_count).dispatch(1u);
+                commands << clear_overflow_ranks(pages.request_queue_overflow,pages.requests,page_count).dispatch(overflow_rank_dispatch,0u,1u);
             }
         }
         commands << copy().dispatch(pixels);
