@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <vector>
 #include "world-active-placements.h"
+#include "world-cell-hierarchy.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -453,6 +454,20 @@ namespace world_archive {
         mutable std::mutex placement_mutex;
         mutable ActivePlacements<ChunkInstance,std::array<int64_t,3>> placement_index;
         mutable size_t placement_rejected_cells{};
+        using Hierarchy=CellHierarchy<BasicCellRecord,std::array<int64_t,3>>;
+        mutable std::mutex hierarchy_mutex;
+        mutable std::shared_ptr<const Hierarchy> hierarchy_cache;
+        std::shared_ptr<const Hierarchy> hierarchy(const std::function<void()> &checkpoint) const {
+            std::lock_guard lock(hierarchy_mutex);
+            if(!hierarchy_cache) {
+                auto built=std::make_shared<Hierarchy>();
+                built->build(cells,[&]{if(checkpoint)checkpoint();});
+                hierarchy_cache=built;
+                std::fprintf(stderr,"[chunks] persistent occupied-cell hierarchy: %zu records, %zu nodes, %.2f MiB\n",
+                    cells.size(),built->nodes.size(),double(built->nodes.capacity()*sizeof(Hierarchy::Node))/1048576.);
+            }
+            return hierarchy_cache;
+        }
         template<class T> std::span<const T> span(uint64_t offset,uint64_t count) const {
             check(offset<=payload_limit && offset%alignof(T)==0u &&
                   count<=(payload_limit-size_t(offset))/sizeof(T),
@@ -585,6 +600,26 @@ namespace world_archive {
         const int64_t rx=axes[0]?int64_t(axes[0])+1:radius;
         const int64_t ry=axes[1]?int64_t(axes[1])+1:radius;
         const int64_t rz=axes[2]?int64_t(axes[2])+1:radius;
+        // A cooked archive's hierarchy is immutable and shared across
+        // regions. Skip its build on startup and cap the auxiliary memory.
+        if(env_enabled("NANITE_BASIC_CELL_HIERARCHY")&&!previous.empty()&&
+           archive.cells.size()>=4096u&&archive.cells.size()<=8u*1024u*1024u) {
+            const auto index=archive.hierarchy(checkpoint);
+            const bool ellipsoid=axes[0]&&axes[1]&&axes[2];
+            index->query(archive.cells,[&](const BasicCell &lo,const BasicCell &hi) {
+                double q=0.;
+                for(unsigned k=0;k<3u;++k) {
+                    const double halo=ellipsoid?1.:0.;
+                    const double d=std::max({0.,double(lo[k])-center[k]-halo,double(center[k])-hi[k]-halo});
+                    if(ellipsoid)q+=(d/axes[k])*(d/axes[k]);
+                    else q+=d*d;
+                }
+                return ellipsoid?q<=1.+1.e-12:q<=double(radius)*radius;
+            },[&](const BasicCellRecord &record) {
+                if(stream_cell_intersects(record.cell,center,radius,axes))
+                    result.active.push_back(record.cell);
+            },[&]{if(checkpoint)checkpoint();});
+        } else {
         // Seek to each occupied X/Y row, skipping distant Z ranges. Do not
         // enumerate empty cells or scan the full X slab on thin ellipsoids.
         auto seek=[&](auto first,BasicCell key) {
@@ -609,6 +644,7 @@ namespace world_archive {
             }
             if(stream_cell_intersects(c,center,radius,axes))result.active.push_back(c);
             ++it;
+        }
         }
         // Both inputs are sorted unique cell keys. A delta is independent
         // of any compact renderer-local instance or page numbering.
