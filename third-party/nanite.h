@@ -14154,9 +14154,11 @@ struct BasicFrameTargets {
 #include "nanite-basic-setup-uploads.inl"
 #include "nanite-basic-metadata.inl"
 #include "nanite-basic-scratch.inl"
+#include "nanite-basic-memory.inl"
 
 // Shared per-pixel visibility data
 struct Visibility {
+    BasicGpuInventory inventory;
     std::shared_ptr<BasicMetadataCache> metadata;
     std::shared_ptr<const BasicMetadataCache> previous_metadata;
     std::shared_ptr<BasicScratch> scratch;
@@ -16744,22 +16746,49 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     using namespace lcompute;
     const uint width = config.width, height = config.height;
     const uint pixels = width * height;
+    using MemoryClass=BasicGpuInventory::Class;
+    using MemoryKind=BasicGpuInventory::Kind;
+    auto account=[&]<class T>(Buffer<T> buffer,MemoryClass category) {
+        vis.inventory.buffer(buffer,category);
+        return buffer;
+    };
+    vis.inventory.buffer(pages.pool,MemoryClass::geometry);
+    vis.inventory.buffer(pages.table,MemoryClass::streaming);
+    vis.inventory.buffer(pages.requests,MemoryClass::streaming);
+    vis.inventory.buffer(pages.request_epochs,MemoryClass::streaming);
+    vis.inventory.buffer(pages.request_queue,MemoryClass::streaming);
+    vis.inventory.buffer(pages.request_queue_count,MemoryClass::streaming);
+    vis.inventory.buffer(pages.request_queue_overflow,MemoryClass::streaming);
+    vis.inventory.buffer(pages.compact_requests,MemoryClass::streaming);
+    vis.inventory.buffer(vis.depth,MemoryClass::frame);
+    vis.inventory.buffer(vis.id,MemoryClass::frame);
+    vis.inventory.buffer(vis.counts,MemoryClass::metadata);
+    vis.inventory.buffer(vis.debug_counts,MemoryClass::metadata);
+    vis.inventory.buffer(vis.clusters,MemoryClass::metadata);
+    vis.inventory.buffer(vis.cluster_info,MemoryClass::metadata);
+    vis.inventory.buffer(vis.cluster_bounds,MemoryClass::metadata);
+    vis.inventory.buffer(vis.transforms,MemoryClass::instances);
+    vis.inventory.buffer(vis.colors,MemoryClass::instances);
     BasicSetupUploads setup_uploads(gpu,upload_stream,env_enabled("NANITE_BASIC_BATCH_SETUP_UPLOADS"));
     auto immutable_upload=[&]<class T>(const char *name,const std::vector<T> &values) {
-        return vis.metadata?vis.metadata->get(name,gpu,upload_stream,values,vis.previous_metadata.get(),
+        auto buffer=vis.metadata?vis.metadata->get(name,gpu,upload_stream,values,vis.previous_metadata.get(),
             env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"),&setup_uploads,
             env_enabled("NANITE_BASIC_GROWABLE_GPU_TABLES")):
             setup_uploads.get(values);
+        return account(std::move(buffer),MemoryClass::metadata);
     };
     auto scratch_buffer=[&]<class T>(const char *name,size_t count) {
         auto create=[&]{return gpu.create_buffer<T>(count);};
-        return vis.scratch?vis.scratch->get<Buffer<T>>(name,count,count*sizeof(T),vis.previous_scratch.get(),create):
+        auto buffer=vis.scratch?vis.scratch->get<Buffer<T>>(name,count,count*sizeof(T),vis.previous_scratch.get(),create):
             create();
+        return account(std::move(buffer),MemoryClass::scratch);
     };
     auto scratch_indirect=[&](const char *name) {
         auto create=[&]{return gpu.create_indirect_dispatch_buffer(1u);};
         using Resource=decltype(create());
-        return vis.scratch?vis.scratch->get<Resource>(name,1u,0u,vis.previous_scratch.get(),create):create();
+        auto resource=vis.scratch?vis.scratch->get<Resource>(name,1u,0u,vis.previous_scratch.get(),create):create();
+        vis.inventory.add(MemoryKind::indirect,resource.handle(),0u,MemoryClass::scratch);
+        return resource;
     };
     require(scene.clusters.size() == scene.cluster_info.size(), "Invalid basic raster list");
     require(scene.clusters.size() < size_t(INVALID) / LANES, "Basic visibility ID capacity exceeded");
@@ -16967,9 +16996,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         double(compact_words)*4./1048576.,double(triangle_count)*4./1048576.);
     const uint draw_count=narrow(args.size()/4u);
     auto raster_list=immutable_upload("raster_list",records);
-    auto instance_ids=setup_uploads.get(instances);
-    auto draw_args=setup_uploads.get(args);
-    auto raster_args=setup_uploads.get(raster_args_cpu);
+    auto instance_ids=account(setup_uploads.get(instances),MemoryClass::metadata);
+    auto draw_args=account(setup_uploads.get(args),MemoryClass::metadata);
+    auto raster_args=account(setup_uploads.get(raster_args_cpu),MemoryClass::metadata);
     auto raster_batch_meta=immutable_upload("raster_batch_meta",raster_batch_meta_cpu);
     auto raster_batch_bounds=immutable_upload("raster_batch_bounds",raster_batch_bounds_cpu);
     auto split_batches=immutable_upload("split_batches",split_batch_ids);
@@ -17002,6 +17031,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         gpu.create_image<uint>(PixelStorage::INT2,make_uint2(width,height),1u,false,true);
     auto depth = vis.basic_frame?vis.basic_frame->attachment:
         gpu.create_depth_buffer(DepthFormat::D32,make_uint2(width,height));
+    vis.inventory.add(MemoryKind::image,target.handle(),uint64_t(pixels)*8u,MemoryClass::frame);
+    vis.inventory.add(MemoryKind::depth,depth.handle(),uint64_t(pixels)*4u,MemoryClass::frame);
     auto clear = vis.basic_frame?vis.basic_frame->clear_shader:gpu.compile<1>([&] {
         UInt i = dispatch_id().x;
         target->write(make_uint2(i % width, i / width), make_uint4(INVALID, FAR_DEPTH, 0u, 0u));
@@ -17080,6 +17111,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             r.retained_resources,double(r.retained_bytes)/1048576.,
             r.allocated_resources,double(r.allocated_bytes)/1048576.);
     }
+    std::fprintf(stderr,"[basic-memory] nominal GPU %.2f MiB across %zu resources (%zu unpriced indirect buffers)\n",
+        double(vis.inventory.total)/1048576.,vis.inventory.resources.size(),vis.inventory.unknown);
     vis.previous_scratch.reset();
     vis.previous_metadata.reset(); // no chain of retired metadata directories
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,

@@ -4,7 +4,7 @@
     const uint block_count=narrow(block_bounds.size());
     require(block_count>0u,"Empty basic visibility hierarchy");
     auto instance_metadata=immutable_upload("instance_metadata",instance_meta);
-    auto instance_bounds=vis.instance_lease?vis.instance_lease->pool->bounds:
+    auto instance_bounds=vis.instance_lease?account(vis.instance_lease->pool->bounds,MemoryClass::instances):
         immutable_upload("instance_bounds",scene.basic_instance_bounds);
     // Bottom-up eight-way spatial BVH. Leaves retain the exact instance
     // ranges; every parent encloses all its children, including affine shear.
@@ -113,7 +113,7 @@
     auto cut_counts=immutable_upload("cut_counts",cut_count_cpu);
     auto cut_errors=immutable_upload("cut_errors",cut_error_cpu);
     auto cut_kinds=immutable_upload("cut_kinds",cut_kind_cpu);
-    auto instance_scales=vis.instance_lease?vis.instance_lease->pool->scales:
+    auto instance_scales=vis.instance_lease?account(vis.instance_lease->pool->scales,MemoryClass::instances):
         immutable_upload("instance_scales",scene.basic_instance_scales);
     const bool virtual_pages=scene.basic_virtual_pages;
     const uint page_count=narrow(scene.pages.size());
@@ -248,9 +248,10 @@
         mw=(mw+1u)/2u;mh=(mh+1u)/2u;scale*=2u;
     }
     const uint mip_count=narrow(mip_cpu.size());
-    auto mip_info=vis.basic_frame?vis.basic_frame->mip_info:immutable_upload("mip_info",mip_cpu);
+    auto mip_info=vis.basic_frame?account(vis.basic_frame->mip_info,MemoryClass::frame):
+        account(upload(gpu,upload_stream,mip_cpu),MemoryClass::frame);
     require(!vis.basic_frame||vis.basic_frame->hzb_words==mip_words,"Shared HZB size mismatch");
-    auto hzb=vis.basic_frame?vis.basic_frame->hzb:gpu.create_buffer<uint>(mip_words);
+    auto hzb=account(vis.basic_frame?vis.basic_frame->hzb:gpu.create_buffer<uint>(mip_words),MemoryClass::frame);
     auto hzb_base=vis.basic_frame?vis.basic_frame->hzb_base_shader:gpu.compile<2>([&] {
         UInt2 xy=dispatch_id().xy();
         UInt4 dst=mip_info->read(0u);

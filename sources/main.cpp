@@ -115,6 +115,7 @@ namespace init
     bool ARCHIVE_MODE = false;
     bool BASIC_REGION_READY = false;
     bool BASIC_COMPLETE_ARCHIVE = false;
+    uint64_t BASIC_LAST_TRANSITION_GPU_BYTES{},BASIC_PEAK_TRANSITION_GPU_BYTES{};
     std::string ARCHIVE_PATH;
     float CHUNK_SIZE = 8.f;
     uint32_t CHUNK_RADIUS = 2u; // base render radius, in chunks
@@ -766,6 +767,17 @@ namespace renderer
                         ImGui::Text("Dependency promotions: %llu",(unsigned long long)pages.basic_dependency_promotions);
                 }
                 const auto &vis=init::NANITE->renderer->vis;
+                using MemoryClass=nanite_detail::BasicGpuInventory::Class;
+                constexpr double gpu_mib=1./1048576.;
+                const auto &inventory=vis.inventory;
+                auto memory=[&](MemoryClass category){return double(inventory.totals[size_t(category)])*gpu_mib;};
+                ImGui::Text("Nominal GPU: %.1f MiB | transition peak: %.1f MiB",
+                    double(inventory.total)*gpu_mib,double(init::BASIC_PEAK_TRANSITION_GPU_BYTES)*gpu_mib);
+                ImGui::Text("Geometry %.1f | streaming %.1f | instances %.1f MiB",
+                    memory(MemoryClass::geometry),memory(MemoryClass::streaming),memory(MemoryClass::instances));
+                ImGui::Text("Frame %.1f | metadata %.1f | scratch %.1f MiB",
+                    memory(MemoryClass::frame),memory(MemoryClass::metadata),memory(MemoryClass::scratch));
+                ImGui::TextDisabled("Excludes driver, preview, CPU, in-flight staging and indirect storage.");
                 if(vis.scratch) {
                     const auto &scratch=*vis.scratch;
                     ImGui::Text("Scratch reused: %.2f MiB | new: %.2f MiB",
@@ -1356,6 +1368,14 @@ static void service_basic_region()
                 }
                 if(next&&NANITE->renderer)
                     model::check(nanite_migrate_basic_pages(next.get(),NANITE->renderer));
+                if(next) {
+                    const auto &new_memory=next->vis.inventory;
+                    BASIC_LAST_TRANSITION_GPU_BYTES=NANITE->renderer?
+                        new_memory.union_bytes(NANITE->renderer->vis.inventory):new_memory.total;
+                    BASIC_PEAK_TRANSITION_GPU_BYTES=std::max(BASIC_PEAK_TRANSITION_GPU_BYTES,BASIC_LAST_TRANSITION_GPU_BYTES);
+                    std::fprintf(stderr,"[basic-memory] candidate %.2f MiB; unique old + new %.2f MiB\n",
+                        double(new_memory.total)/1048576.,double(BASIC_LAST_TRANSITION_GPU_BYTES)/1048576.);
+                }
                 auto preview=create_nanite_preview(next.get(),&SHADERS[2]);
                 auto retire_event=GPU.create_event();
                 auto retire_signal=retire_event.signal();
