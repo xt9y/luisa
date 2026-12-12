@@ -21,19 +21,22 @@ struct BasicSetupUploads {
         commands_count+=pending.size();++batches;
         pending.clear();staged_bytes=0u;
     }
-    template<class T> lcompute::Buffer<T> get(const std::vector<T> &values) {
+    template<class T> lcompute::Buffer<T> get(const std::vector<T> &values,size_t capacity=0u) {
         const size_t size=values.size()*sizeof(T);
+        capacity=std::max({size_t(1u),capacity,values.size()});
         if(!enabled||!size||size>budget) {
             flush();
-            return upload(gpu,stream,values);
+            auto buffer=gpu.create_buffer<T>(capacity);
+            if(size)stream << buffer.view(0u,values.size()).copy_from(values.data()) << lcompute::synchronize();
+            return buffer;
         }
         if(size>budget-staged_bytes)flush();
-        auto buffer=gpu.create_buffer<T>(values.size());
+        auto buffer=gpu.create_buffer<T>(capacity);
         auto data=std::make_shared<std::vector<T>>(values);
         // Keep both the source bytes and a buffer handle alive through
         // synchronization, including if setup unwinds with an exception.
         pending.emplace_back([buffer,data](lcompute::CommandList &commands) {
-            commands << buffer.copy_from(data->data());
+            commands << buffer.view(0u,data->size()).copy_from(data->data());
         });
         staged_bytes+=size;peak_bytes=std::max(peak_bytes,staged_bytes);
         return buffer;

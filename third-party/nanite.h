@@ -16747,7 +16747,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     BasicSetupUploads setup_uploads(gpu,upload_stream,env_enabled("NANITE_BASIC_BATCH_SETUP_UPLOADS"));
     auto immutable_upload=[&]<class T>(const char *name,const std::vector<T> &values) {
         return vis.metadata?vis.metadata->get(name,gpu,upload_stream,values,vis.previous_metadata.get(),
-            env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"),&setup_uploads):
+            env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"),&setup_uploads,
+            env_enabled("NANITE_BASIC_GROWABLE_GPU_TABLES")):
             setup_uploads.get(values);
     };
     auto scratch_buffer=[&]<class T>(const char *name,size_t count) {
@@ -17069,9 +17070,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             setup_uploads.commands_count,setup_uploads.batches,double(setup_uploads.peak_bytes)/1048576.);
     if(vis.metadata) {
         const auto &m=*vis.metadata;
-        std::fprintf(stderr,"[basic-metadata] retained %zu tables (%.2f MiB), patched %zu (%.2f MiB in %zu ranges), total upload %.2f MiB, CPU mirror %.2f MiB\n",
+        std::fprintf(stderr,"[basic-metadata] retained %zu tables (%.2f MiB), patched %zu (%.2f MiB in %zu ranges), resized %zu, total upload %.2f MiB, CPU mirror %.2f MiB, GPU spare %.2f MiB\n",
             m.retained_tables,double(m.retained_bytes)/1048576.,m.patched_tables,double(m.patched_bytes)/1048576.,
-            m.patch_commands,double(m.uploaded_bytes)/1048576.,double(m.bytes)/1048576.);
+            m.patch_commands,m.resized_tables,double(m.uploaded_bytes)/1048576.,double(m.bytes)/1048576.,double(m.slack_bytes)/1048576.);
     }
     if(vis.scratch) {
         const auto &r=*vis.scratch;

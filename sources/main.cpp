@@ -778,6 +778,8 @@ namespace renderer
                         metadata.retained_bytes*mib,metadata.uploaded_bytes*mib);
                     ImGui::Text("Shared tables: %zu | patched: %zu | ranges: %zu",
                         metadata.retained_tables,metadata.patched_tables,metadata.patch_commands);
+                    ImGui::Text("Resized in place: %zu | GPU spare: %.2f MiB",
+                        metadata.resized_tables,double(metadata.slack_bytes)*mib);
                 }
                 if(vis.basic_stats_valid) {
                     ImGui::Text(nanite_detail::env_enabled("NANITE_BASIC_COMPACT_RASTER")?
