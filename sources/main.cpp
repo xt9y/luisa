@@ -324,10 +324,24 @@ namespace init
                         complete=world_archive::open_basic(archive_path);
                     if(complete) {
                         progress->report("Querying sparse cooked world");
-                        std::vector<world_archive::BasicSelection> selection{{complete,{},true}};
-                        auto snapshot=world_archive::extract_basic(selection,center,window.radius,size,config,checkpoint,window.axes);
-                        scene=std::make_shared<model::Scene>(complete,
-                            std::move(snapshot.scene),snapshot.placements,snapshot.cells);
+                        std::span<const world_archive::BasicCell> old_cells;
+                        const bool same_archive=previous&&previous->archive_source()==complete;
+                        if(same_archive)old_cells=previous->get()->data->basic_occupied_cells;
+                        const auto delta=world_archive::select_cells(*complete,center,window.radius,window.axes,old_cells,checkpoint);
+                        std::fprintf(stderr,"[chunks] cell delta: +%zu -%zu retained=%zu\n",
+                            delta.entering.size(),delta.leaving.size(),delta.retained);
+                        if(same_archive&&delta.entering.empty()&&delta.leaving.empty()) {
+                            // The continuous render ellipsoid is a camera
+                            // parameter. No geometry or GPU resource changes
+                            // are necessary if the occupied cells agree.
+                            scene=previous;
+                        } else {
+                            std::vector<world_archive::BasicSelection> selection{{complete,{},false}};
+                            selection.front().cells.insert(delta.active.begin(),delta.active.end());
+                            auto snapshot=world_archive::extract_basic(selection,center,window.radius,size,config,checkpoint,window.axes);
+                            scene=std::make_shared<model::Scene>(complete,
+                                std::move(snapshot.scene),snapshot.placements,snapshot.cells);
+                        }
                     } else {
                     if(window.radius>17u)
                         throw std::runtime_error("Large radii require the explicitly prepared sparse world archive");
@@ -411,7 +425,7 @@ namespace init
                 // The bootstrap renderer remains active on STREAM. The final
                 // world has its own initialization stream and is not published
                 // until all resource uploads have completed.
-                if (chunk_mode && async_gpu && !result.scene->empty() &&
+                if (chunk_mode && async_gpu && !result.scene->empty() && result.scene!=previous &&
                     (!previous || result.scene->added() != 0u ||
                      result.scene->retained() != previous->retained() + previous->added())) {
                     std::fprintf(stderr, "[world] %s CPU import %.1f ms; %zu placements; preparing GPU resources\n",
@@ -1186,6 +1200,13 @@ static void service_basic_region()
             if(!CHUNKS_FROZEN&&prepared.window.axes==target.axes&&
                 (!BASIC_REGION_READY||ACTIVE_WINDOW.axes!=target.axes||
                  distance(prepared.window)<=distance(ACTIVE_WINDOW))) {
+                if(prepared.scene==ACTIVE_SOURCE) {
+                    ACTIVE_WINDOW=prepared.window;
+                    BASIC_REGION_READY=true;
+                    REGION_STATUS="Resident geometry unchanged";
+                    if(LOAD_PROGRESS)LOAD_PROGRESS->publish({});
+                    return;
+                }
                 std::unique_ptr<nanite_renderer,decltype(&nanite_destroy)> next(nullptr,nanite_destroy);
                 nanite_scene_info info{};
                 if(!prepared.scene->empty()) {
