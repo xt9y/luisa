@@ -439,9 +439,10 @@
     });
 
     auto dag_world_bound=[&](Float4 local,UInt id) {
-        Float4 r0=vis.transforms->read(id*3u);
-        Float4 r1=vis.transforms->read(id*3u+1u);
-        Float4 r2=vis.transforms->read(id*3u+2u);
+        UInt slot=physical_instance(id);
+        Float4 r0=vis.transforms->read(slot*3u);
+        Float4 r1=vis.transforms->read(slot*3u+1u);
+        Float4 r2=vis.transforms->read(slot*3u+2u);
         Float4 bound=transformed_sphere(local,r0,r1,r2,instance_scales->read(id));
         Float3 c=abs(local.xyz());
         Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
@@ -556,9 +557,10 @@
                 Float scale=instance_scales->read(id);
                 Bool keep=true;
                 if_((scale>=0.f)&(scale<FLT_MAX),[&]{
-                    Float4 r0=vis.transforms->read(id*3u);
-                    Float4 r1=vis.transforms->read(id*3u+1u);
-                    Float4 r2=vis.transforms->read(id*3u+2u);
+                    UInt physical=physical_instance(id);
+                    Float4 r0=vis.transforms->read(physical*3u);
+                    Float4 r1=vis.transforms->read(physical*3u+1u);
+                    Float4 r2=vis.transforms->read(physical*3u+2u);
                     Float4 bound=transformed_sphere(local,r0,r1,r2,scale);
                     Float3 c=abs(local.xyz());
                     Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
@@ -591,7 +593,7 @@
             raster_profile_counts->write(i,n);
         });
     });
-    const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,
+    const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,transform_slots,
         coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_args,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority,
         dag_kind,dag_group_meta,dag_group_bases,dag_group_order,dag_group_bounds,dag_group_errors,
