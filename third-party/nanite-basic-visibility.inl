@@ -390,100 +390,10 @@
         return hidden;
     };
     auto in_render_volume=basic_in_render_volume;
-    auto emit_instance=[&](UInt draw,UInt id) {
-        UInt slot=draw_args->atomic(draw*4u+1u).fetch_add(1u);
-        instance_ids->write(draw_base->read(draw)+slot,id);
-    };
-    // Whole-prototype cuts are complete DAG cuts. The selected error is
-    // monotonic and transformed by a conservative affine scale bound.
-    auto select_cut=[&](UInt source,UInt id,Float4 b,Float4 eye,Float4 fwd,Float4 up,Float threshold) {
-        UInt result=source;
-        Float nearz=dot(b.xyz()-eye.xyz(),fwd.xyz())-b.w;
-        if_(dag_kind->read(source)==1u,[&]{
-            // The DAG handles triangle detail locally. A complete voxel
-            // representation may still replace the entire distant asset.
-            if(voxel_selection) {
-                UInt last=source+cut_counts->read(source)-1u;
-                if_((cut_kinds->read(last)==1u)&(threshold>0.f)&(nearz>eye.w),[&]{
-                    Float factor=instance_scales->read(physical_instance(id))*float(height)*.5f/(nearz*up.w);
-                    if_(cut_errors->read(last)*factor<=threshold,[&]{
-                        if(virtual_pages) {
-                            UInt rank=as<uint>(clamp(b.w*float(height)*.5f/(max(nearz,eye.w)*up.w),1.f,1.e8f));
-                            cut_priority->atomic(last).fetch_max(rank);
-                            if_(cut_ready->read(last)!=0u,[&]{result=last;});
-                        } else result=last;
-                    });
-                });
-            }
-        }).else_([&]{
-        if_((threshold>0.f)&(nearz>eye.w),[&]{
-            Float factor=instance_scales->read(physical_instance(id))*float(height)*.5f/(nearz*up.w);
-            for(auto level:dynamic_range(1u,cut_counts->read(source))) {
-                Bool allowed=(cut_kinds->read(source+level)==0u)|voxel_selection;
-                if_(allowed&(cut_errors->read(source+level)*factor<=threshold),[&]{result=source+level;});
-            }
-        });
-        if(virtual_pages) {
-            UInt desired=result;
-            UInt rank=as<uint>(clamp(b.w*float(height)*.5f/(max(nearz,eye.w)*up.w),1.f,1.e8f));
-            cut_priority->atomic(desired).fetch_max(rank);
-            // Never retire a representation until the entire replacement
-            // cut is resident. The final cut is pinned by the loader.
-            if_(cut_ready->read(desired)==0u,[&]{
-                Bool found=false;
-                for(auto j:dynamic_range(desired+1u,source+cut_counts->read(source))) {
-                    if_(!found&(cut_kinds->read(j)==0u)&(cut_ready->read(j)!=0u),[&]{result=j;found=true;});
-                }
-                // Voxel cuts are never substitutes for unready near
-                // triangle cuts. The pinned triangle cut guarantees a hit.
-                if_(!found,[&]{
-                    for(auto j:dynamic_range(source,desired)) {
-                        if_((cut_kinds->read(j)==0u)&(cut_ready->read(j)!=0u),[&]{result=j;found=true;});
-                    }
-                });
-            });
-            cut_priority->atomic(result).fetch_max(rank);
-        }
-        });
-        return result;
-    };
-    auto cull_first=gpu.compile<2>([&](Bool history,Float4 eye,Float4 fwd,Float4 right,Float4 up,
-        Float4 prev_eye,Float4 prev_fwd,Float4 prev_right,Float4 prev_up,Float threshold,
-        Float4 volume_center,Float4 volume_inv) {
-        set_block_size(64u,1u,1u);
-        UInt block=dispatch_id().x/64u+dispatch_id().y*65535u;
-        if_(block>=active_block_count->read(0u),[&]{return_();});
-        UInt2 range=block_ranges->read(active_blocks->read(block));
-        UInt lane=dispatch_id().x%64u;
-        if_(lane>=range.y,[&]{return_();});
-        UInt i=range.x+lane;
-        deferred->write(i,0u);
-        UInt2 meta=instance_metadata->read(i);
-        UInt id=source_instances->read(i);
-        Float4 b=instance_bounds->read(physical_instance(id));
-        if_(!in_render_volume(b,volume_center,volume_inv)|!in_frustum(b,eye,fwd,right,up),[&]{return_();});
-        Bool hidden=false;
-        if_(history,[&]{hidden=hidden_by_hzb(b,prev_eye,prev_fwd,prev_right,prev_up);});
-        if_(hidden,[&]{deferred->write(i,1u);}).else_([&]{
-            emit_instance(select_cut(meta.x,id,b,eye,fwd,up,threshold),id);
-        });
-    });
-    auto recover=gpu.compile<2>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold,
-        Float4 volume_center,Float4 volume_inv) {
-        set_block_size(64u,1u,1u);
-        UInt block=dispatch_id().x/64u+dispatch_id().y*65535u;
-        if_(block>=active_block_count->read(0u),[&]{return_();});
-        UInt2 range=block_ranges->read(active_blocks->read(block));
-        UInt lane=dispatch_id().x%64u;
-        if_(lane>=range.y,[&]{return_();});
-        UInt i=range.x+lane;
-        if_(deferred->read(i)==0u,[&]{return_();});
-        UInt id=source_instances->read(i);
-        if_(in_render_volume(instance_bounds->read(physical_instance(id)),volume_center,volume_inv)&
-            !hidden_by_hzb(instance_bounds->read(physical_instance(id)),eye,fwd,right,up),[&]{
-            emit_instance(select_cut(instance_metadata->read(i).x,id,instance_bounds->read(physical_instance(id)),eye,fwd,up,threshold),id);
-        });
-    });
+
+
+
+
 
     auto dag_world_bound=[&](Float4 local,UInt id) {
         UInt slot=physical_instance(id);
@@ -496,128 +406,13 @@
             dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
         return make_float4(bound.x,bound.y,bound.z,bound.w+1.e-4f+1.e-5f*max(m,bound.w));
     };
-    auto dag_enqueue_page=[&](UInt page,UInt rank,UInt epoch) {
-        UInt prior=pages.request_epochs->atomic(page).exchange(epoch);
-        pages.requests->atomic(page).fetch_max(rank);
-        if_(prior!=epoch,[&]{
-            UInt slot=pages.request_queue_count->atomic(0u).fetch_add(1u);
-            if_(slot<pages.request_queue_capacity,[&]{pages.request_queue->write(slot,page);})
-            .else_([&]{pages.request_queue_overflow->atomic(0u).fetch_add(1u);});
-        });
-    };
-    auto select_dag_groups=gpu.compile<1>([&](UInt first,UInt count,
-        Float4 eye,Float4 fwd,Float4 right,Float4 up,Float threshold,UInt epoch,
-        Float4 volume_center,Float4 volume_inv) {
-        set_block_size(64u,1u,1u);
-        UInt work=dispatch_id().x/64u;
-        if_(work>=count,[&]{return_();});
-        UInt g=dag_group_order->read(first+work);
-        UInt4 meta=dag_group_meta->read(g);
-        UInt n=draw_args->read(meta.y*4u+1u);
-        UInt lane=dispatch_id().x%64u;
-        Float4 local=dag_group_bounds->read(g);
-        for(auto block:dynamic_range(n/64u+cast<uint>((n%64u)!=0u))) {
-            UInt j=block*64u+lane;
-            if_(j<n,[&]{
-                UInt id=instance_ids->read(draw_base->read(meta.y)+j);
-                Bool want=true;
-                for(auto p:dynamic_range(meta.w)) {
-                    UInt parent=dag_parents->read(meta.z+p);
-                    if_(dag_state->read(dag_group_bases->read(parent)+j)==0u,[&]{want=false;});
-                }
-                Float4 bound=dag_world_bound(local,id);
-                Float scale=instance_scales->read(physical_instance(id));
-                Bool visible=true;
-                Float error_px=1.e8f,priority=1.e8f;
-                Float nearz=dot(bound.xyz()-eye.xyz(),fwd.xyz())-bound.w;
-                if_((bound.w>=0.f)&(bound.w<FLT_MAX)&(scale>=0.f)&(scale<FLT_MAX),[&]{
-                    visible=in_render_volume(bound,volume_center,volume_inv)&in_frustum(bound,eye,fwd,right,up);
-                    if_(nearz>eye.w,[&]{
-                        Float factor=float(height)*.5f/(nearz*up.w);
-                        error_px=dag_group_errors->read(g)*scale*factor;
-                        priority=clamp(max(error_px,bound.w*factor),1.f,1.e8f);
-                    });
-                });
-                if_(meta.w!=0u,[&]{want=want&visible&((threshold<=0.f)|(error_px>threshold));});
-                // Parent clusters are retired only after every parent has
-                // accepted this complete refinement group and its page is
-                // resident. Visibility alone never retires geometry.
-                Bool resident=pages.table->read(meta.x)!=INVALID;
-                dag_state->write(dag_group_bases->read(g)+j,cast<uint>(want&resident));
-                if(virtual_pages) {
-                    if_(want&visible,[&]{dag_enqueue_page(meta.x,as<uint>(priority),epoch);});
-                }
-            });
-        }
-    });
-    auto select_dag_draws=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
-        Float4 volume_center,Float4 volume_inv) {
-        set_block_size(64u,1u,1u);
-        UInt work=dispatch_id().x/64u;
-        if_(work>=dag_draw_count,[&]{return_();});
-        UInt4 meta=dag_draw_meta->read(work);
-        UInt n=draw_args->read(meta.w*4u+1u);
-        UInt lane=dispatch_id().x%64u;
-        Float4 local=dag_draw_bounds->read(work);
-        for(auto block:dynamic_range(n/64u+cast<uint>((n%64u)!=0u))) {
-            UInt j=block*64u+lane;
-            if_(j<n,[&]{
-                Bool keep=dag_state->read(dag_group_bases->read(meta.y)+j)!=0u;
-                if_(meta.z!=INVALID,[&]{
-                    keep=keep&(dag_state->read(dag_group_bases->read(meta.z)+j)==0u);
-                });
-                if_(keep,[&]{
-                    UInt id=instance_ids->read(draw_base->read(meta.w)+j);
-                    Float4 bound=dag_world_bound(local,id);
-                    if_((bound.w>=0.f)&(bound.w<FLT_MAX),[&]{
-                        keep=in_render_volume(bound,volume_center,volume_inv)&in_frustum(bound,eye,fwd,right,up);
-                    });
-                    if_(keep,[&]{emit_instance(meta.x,id);});
-                });
-            });
-        }
-    });
-    // Compact the selected instances separately for each spatial batch.
-    // A cut is already complete and resident before reaching this stage;
-    // rejecting a batch can only remove out-of-frustum geometry.
-    auto cull_raster_batches=gpu.compile<1>([&](Float4 eye,Float4 fwd,Float4 right,Float4 up,
-        Float4 volume_center,Float4 volume_inv) {
-        set_block_size(64u,1u,1u);
-        UInt work=dispatch_id().x/64u;
-        if_(work>=split_batch_count,[&]{return_();});
-        UInt batch=split_batches->read(work);
-        UInt4 meta=raster_batch_meta->read(batch);
-        UInt n=draw_args->read(meta.x*4u+1u);
-        UInt lane=dispatch_id().x%64u;
-        Float4 local=raster_batch_bounds->read(batch);
-        for(auto block:dynamic_range(n/64u+cast<uint>((n%64u)!=0u))) {
-            UInt j=block*64u+lane;
-            if_(j<n,[&]{
-                UInt id=instance_ids->read(meta.z+j);
-                Float scale=instance_scales->read(physical_instance(id));
-                Bool keep=true;
-                if_((scale>=0.f)&(scale<FLT_MAX),[&]{
-                    UInt physical=physical_instance(id);
-                    Float4 r0=vis.transforms->read(physical*3u);
-                    Float4 r1=vis.transforms->read(physical*3u+1u);
-                    Float4 r2=vis.transforms->read(physical*3u+2u);
-                    Float4 bound=transformed_sphere(local,r0,r1,r2,scale);
-                    Float3 c=abs(local.xyz());
-                    Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
-                        dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
-                    Float radius=bound.w+1.e-4f+1.e-5f*max(m,bound.w);
-                    if_((m<FLT_MAX)&(radius<FLT_MAX),[&]{
-                        Float4 padded=make_float4(bound.x,bound.y,bound.z,radius);
-                        keep=in_render_volume(padded,volume_center,volume_inv)&in_frustum(padded,eye,fwd,right,up);
-                    });
-                });
-                if_(keep,[&]{
-                    UInt slot=raster_args->atomic(batch*4u+1u).fetch_add(1u);
-                    instance_ids->write(meta.y+slot,id);
-                });
-            });
-        }
-    });
+
+
+
+
+    auto visibility_programs=acquire_basic_visibility_programs(gpu,width,height,mip_count,
+        persistent_instances,voxel_selection,virtual_pages);
+    auto [cull_first,recover,select_dag_groups,select_dag_draws,cull_raster_batches]=*visibility_programs;
     auto profile_counts=scratch_buffer.operator()<uint>("profile_counts",draw_count);
     auto raster_profile_counts=scratch_buffer.operator()<uint>("raster_profile_counts",raster_batch_count);
     auto raster_maintenance_programs=acquire_basic_raster_maintenance_programs(gpu);

@@ -16811,6 +16811,7 @@ static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
 
 
 #include "nanite-basic-hierarchy-programs.inl"
+#include "nanite-basic-visibility-programs.inl"
 #include "nanite-basic-spatial.inl"
 
 /* Exact source geometry, with conservative visibility independent of chunk membership. */
@@ -17220,6 +17221,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (void)visibility_resources;
         (void)compact_resources;
         (void)hierarchy_programs; // keep the shared executable directory alive
+        (void)visibility_programs;
         (void)streaming_programs;
         (void)raster_maintenance_programs;
         (void)compact_programs;
@@ -17355,10 +17357,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         auto refine_dag=[&] {
             if(!dag_draw_count)return;
             for(auto it=dag_levels_cpu.rbegin();it!=dag_levels_cpu.rend();++it) {
-                if(it->y)commands << select_dag_groups(it->x,it->y,eye,fwd,right,up,
+                if(it->y)commands << select_dag_groups(dag_group_order,dag_group_meta,draw_args,dag_group_bounds,instance_ids,draw_base,dag_parents,dag_state,dag_group_bases,vis.transforms,instance_scales,transform_slots,dag_group_errors,pages.table,pages.request_epochs,pages.requests,pages.request_queue_count,pages.request_queue,pages.request_queue_overflow,pages.request_queue_capacity,it->x,it->y,eye,fwd,right,up,
                     detail_selection?lod_pixels:0.f,request_epoch,volume_center,volume_inv).dispatch(it->y*64u);
             }
-            commands << select_dag_draws(eye,fwd,right,up,volume_center,volume_inv).dispatch(dag_draw_count*64u);
+            commands << select_dag_draws(dag_draw_meta,draw_args,dag_draw_bounds,dag_state,dag_group_bases,instance_ids,draw_base,vis.transforms,instance_scales,transform_slots,dag_draw_count,eye,fwd,right,up,volume_center,volume_inv).dispatch(dag_draw_count*64u);
         };
         const bool measure=async_measure||(profile&&sample_count==119u);
         if(virtual_pages) {
@@ -17381,13 +17383,13 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     .dispatch(hierarchy_dispatch,0u,1u);
             }
             commands << prepare_visible_blocks(visible_dispatch,active_block_count).dispatch(1u);
-            commands << cull_first(occlusion&&history_valid,eye,fwd,right,up,
+            commands << cull_first(active_block_count,block_ranges,active_blocks,deferred,instance_metadata,source_instances,instance_bounds,transform_slots,mip_info,hzb,draw_args,instance_ids,draw_base,dag_kind,cut_counts,cut_kinds,instance_scales,cut_errors,cut_priority,cut_ready,occlusion&&history_valid,eye,fwd,right,up,
                 prev_eye,prev_fwd,prev_right,prev_up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
         }
         if(culling) {
             refine_dag();
             commands << prepare_raster_batches(raster_batch_meta,draw_args,raster_args,dag_kind,raster_batch_count).dispatch(raster_batch_count);
-            if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
+            if(split_batch_count)commands << cull_raster_batches(split_batches,raster_batch_meta,draw_args,raster_batch_bounds,instance_ids,instance_scales,transform_slots,vis.transforms,raster_args,split_batch_count,eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
         }
         draw_selected(false);
         if(measure)commands << snapshot_counts(dag_kind,draw_args,raster_args,profile_counts,raster_profile_counts,draw_count,raster_batch_count,false).dispatch(std::max(draw_count,raster_batch_count));
@@ -17407,10 +17409,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     draw(true);
                 }
                 commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
-                commands << recover(eye,fwd,right,up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
+                commands << recover(active_block_count,block_ranges,active_blocks,deferred,instance_metadata,source_instances,instance_bounds,transform_slots,mip_info,hzb,draw_args,instance_ids,draw_base,dag_kind,cut_counts,cut_kinds,instance_scales,cut_errors,cut_priority,cut_ready,eye,fwd,right,up,detail_selection?lod_pixels:0.f,volume_center,volume_inv).dispatch(visible_dispatch,0u,1u);
                 refine_dag();
                 commands << prepare_raster_batches(raster_batch_meta,draw_args,raster_args,dag_kind,raster_batch_count).dispatch(raster_batch_count);
-                if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
+                if(split_batch_count)commands << cull_raster_batches(split_batches,raster_batch_meta,draw_args,raster_batch_bounds,instance_ids,instance_scales,transform_slots,vis.transforms,raster_args,split_batch_count,eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
                 draw_selected(true);
                 if(measure)commands << snapshot_counts(dag_kind,draw_args,raster_args,profile_counts,raster_profile_counts,draw_count,raster_batch_count,true).dispatch(std::max(draw_count,raster_batch_count));
             }
