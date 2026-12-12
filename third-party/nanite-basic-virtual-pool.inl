@@ -3,12 +3,20 @@
 struct BasicVirtualPool {
     struct Run { uint begin,count; };
     struct Allocation { uint count,refs; };
+    using RootKey=std::tuple<uint64_t,uint64_t,uint,size_t>;
+    static RootKey root_key(const Page &p) {
+        return {p.archive_id,p.archive_offset,p.count,p.bytes_size()};
+    }
     const uint capacity;
     const uint transition_reserve;
     lcompute::Buffer<uint4> buffer;
     mutable std::mutex mutex;
     std::vector<Run> free;
     std::map<uint,Allocation> live;
+    // Only completed root uploads may enter this directory. The archive
+    // identity denotes a single immutable live mapping.
+    std::map<RootKey,uint> ready_roots;
+    std::map<uint,RootKey> root_keys;
     uint available;
     BasicVirtualPool(lcompute::Device &gpu,uint units):
         capacity(units),transition_reserve(units/8u),
@@ -38,12 +46,33 @@ struct BasicVirtualPool {
         require(it!=live.end()&&it->second.count==count,"Invalid virtual page retain");
         ++it->second.refs;
     }
+    std::pair<uint,uint> acquire_root(const RootKey &key,const std::set<uint> &owned) {
+        std::lock_guard lock(mutex);
+        auto it=ready_roots.find(key);
+        if(it==ready_roots.end()||owned.count(it->second))return {INVALID,0u};
+        auto &a=live.at(it->second);
+        ++a.refs;
+        return {it->second,a.count};
+    }
+    void publish_root(const RootKey &key,uint slot) {
+        std::lock_guard lock(mutex);
+        require(live.count(slot)==1u,"Publishing unallocated root page");
+        if(ready_roots.count(key))return;
+        auto [it,inserted]=root_keys.emplace(slot,key);
+        require(inserted,"Root slot already published");
+        try {ready_roots.emplace(key,slot);}
+        catch(...) {root_keys.erase(it);throw;}
+    }
     void drop(uint slot) {
         std::lock_guard lock(mutex);
         auto entry=live.find(slot);
         if(entry==live.end()||!entry->second.refs)std::terminate();
         if(--entry->second.refs)return;
         const uint count=entry->second.count;
+        if(auto root=root_keys.find(slot);root!=root_keys.end()) {
+            ready_roots.erase(root->second);
+            root_keys.erase(root);
+        }
         auto it=std::lower_bound(free.begin(),free.end(),slot,
             [](const Run &a,uint b){return a.begin<b;});
         size_t i=size_t(it-free.begin());
@@ -79,6 +108,18 @@ struct BasicVirtualLease {
         require(owned.insert(slot).second,"Duplicate retained virtual page");
         try {arena->retain(slot,count);}
         catch(...) {owned.erase(slot);throw;}
+    }
+    std::pair<uint,uint> acquire_root(const Page &p) {
+        if(!p.archive_id)return {INVALID,0u};
+        const auto result=arena->acquire_root(BasicVirtualPool::root_key(p),owned);
+        if(result.first!=INVALID) {
+            try {require(owned.insert(result.first).second,"Duplicate root lease");}
+            catch(...) {arena->drop(result.first);throw;}
+        }
+        return result;
+    }
+    void publish_root(const Page &p,uint slot) {
+        if(p.archive_id)arena->publish_root(BasicVirtualPool::root_key(p),slot);
     }
     void retire(uint slot) {
         require(owned.count(slot)==1u,"Unknown retired virtual page");

@@ -13235,7 +13235,8 @@ struct Residency {
                     pool_mib,double(virtual_lease->arena->transition_reserve)*sizeof(uint4)/1048576.);
             }
             uint64_t raw_bytes=0u,packed_bytes=0u;
-            size_t roots=0u;
+            size_t roots=0u,reused_roots=0u;
+            std::vector<std::pair<uint,uint>> publish_roots;
             constexpr size_t batch_units=4u*1024u*1024u/sizeof(uint4);
             std::vector<uint4> staging;staging.reserve(batch_units);
             uint batch_slot=0u;
@@ -13246,12 +13247,22 @@ struct Residency {
             };
             for(uint page=0u;page<s.pages.size();++page) {
                 if(!pinned(page))continue;
+                if(virtual_lease) {
+                    const auto [slot,count]=virtual_lease->acquire_root(s.pages[page]);
+                    if(slot!=INVALID) {
+                        encoded_sizes[page]=count;
+                        mark_resident(page,slot,count);
+                        ++reused_roots;
+                        continue;
+                    }
+                }
                 auto payload=decode_geometry_page(s.pages[page],true);
                 const uint count=narrow(payload.size());
                 const uint slot=allocate(count);
                 require(slot!=INVALID,"Packed root geometry exceeds configured page pool");
                 encoded_sizes[page]=count;
                 mark_resident(page,slot,count);
+                if(virtual_lease&&s.pages[page].archive_id)publish_roots.emplace_back(page,slot);
                 if(!staging.empty()&&(staging.size()+payload.size()>batch_units||
                     size_t(batch_slot)+staging.size()!=slot))flush();
                 if(staging.empty())batch_slot=slot;
@@ -13261,12 +13272,16 @@ struct Residency {
                 ++roots;
             }
             flush();
+            // The final flush is synchronized on the upload stream, so
+            // subsequent regions may safely retain these immutable ranges.
+            if(virtual_lease)for(const auto &[page,slot]:publish_roots)
+                virtual_lease->publish_root(s.pages[page],slot);
             std::vector<uint> zeros(std::max<size_t>(1u,s.pages.size()),0u);
             stream << table.copy_from(offsets.data())
                    << requests.copy_from(zeros.data())
                    << request_epochs.copy_from(zeros.data()) << lcompute::synchronize();
-            std::fprintf(stderr,"[packed-pool] %zu roots: %.2f MiB encoded vs %.2f MiB decoded; pool %u MiB\n",
-                roots,double(packed_bytes)/1048576.,double(raw_bytes)/1048576.,pool_mib);
+            std::fprintf(stderr,"[packed-pool] %zu new roots, %zu retained roots: %.2f MiB encoded vs %.2f MiB decoded; pool %u MiB\n",
+                roots,reused_roots,double(packed_bytes)/1048576.,double(raw_bytes)/1048576.,pool_mib);
             return;
         }
         size_t root_slots = 0;
