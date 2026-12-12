@@ -428,6 +428,7 @@ namespace world_archive {
 
     struct BasicArchive {
         Mapping mapping;
+        uint64_t identity{};
         size_t payload_limit{};
         float chunk_size{};
         std::span<const BasicAssetRecord> assets;
@@ -446,6 +447,9 @@ namespace world_archive {
     };
     inline std::shared_ptr<const BasicArchive> open_basic(const std::string &path) {
         auto result=std::make_shared<BasicArchive>();
+        static std::atomic<uint64_t> next_identity{1u};
+        result->identity=next_identity.fetch_add(1u,std::memory_order_relaxed);
+        check(result->identity!=0u,"Archive identity exhausted");
         result->mapping=map(path);
         Reader r{result->mapping.data,result->mapping.size};
         uint64_t m{},index_offset{};uint32_t v{};
@@ -492,10 +496,11 @@ namespace world_archive {
     // These identities belong to the immutable archive mapping, not to an
     // extracted snapshot. Page offsets are unique within that mapping.
     struct StablePageID {
-        uint64_t offset{};
+        uint64_t archive{},offset{};
         bool operator==(const StablePageID &) const = default;
     };
     struct StablePlacementID {
+        uint64_t archive{};
         uint32_t asset{};
         std::array<float,12> transform{};
         bool operator==(const StablePlacementID &) const = default;
@@ -645,6 +650,8 @@ namespace world_archive {
                 page.count=p.count;page.pinned=true;
                 page.mapped_bytes=archive->bytes(p.offset,p.size);
                 page.mapped_size=size_t(p.size);
+                page.archive_id=archive->identity;
+                page.archive_offset=p.offset;
                 s.pages.push_back(std::move(page));
             }
             candidates.push_back({mesh.page_base,records.size(),mesh.clusters});
