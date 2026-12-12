@@ -13156,6 +13156,10 @@ struct Residency {
     // Keep the decoded payload instead of reading/decompressing it again.
     DecodedBatch deferred_decoded;
     uint64_t decoded_retry_pages{},decoded_stale_pages{},decoded_admitted_pages{},transition_evictions{};
+    std::vector<uint> basic_prefetch_source;
+    size_t basic_prefetch_cursor{};
+    uint64_t basic_prefetch_frames{},basic_prefetch_requests{};
+    std::array<float,3> basic_prefetch_center{};
     std::vector<uint2> request_readback;
     uint request_count_readback{};
     uint request_overflow_readback{};
@@ -13217,6 +13221,19 @@ struct Residency {
         free{{0, capacity}}
     {
         resident_pages.reserve(std::min<size_t>(s.pages.size(), capacity));
+        if(s.basic_flat&&s.basic_virtual_pages&&env_enabled("NANITE_BASIC_PREDICTIVE_PREFETCH")&&
+           s.basic_instance_bounds.size()<=1048576u&&
+           !env_enabled("NANITE_BASIC_REFERENCE")&&!env_enabled("NANITE_BASIC_NO_LOD")) {
+            basic_prefetch_source.resize(s.basic_instance_bounds.size(),INVALID);
+            for(uint draw=0u;draw<s.basic_draws.size();++draw) {
+                const auto &d=s.basic_draws[draw];
+                if(d.source_draw!=draw)continue;
+                for(uint id:d.instances) {
+                    require(id<basic_prefetch_source.size(),"Invalid prefetch instance");
+                    basic_prefetch_source[id]=draw;
+                }
+            }
+        }
         if(basic_lease) {
             require(basic_lease->entries.size()==s.pages.size(),"Basic page lease mismatch");
             for(uint i=0u;i<s.pages.size();++i)
@@ -13513,6 +13530,82 @@ struct Residency {
         }
         for (uint page : old) refresh_priority(page);
         for (uint page : last_world_requests) refresh_priority(page);
+    }
+    void prefetch_basic(const nanite_camera &camera) {
+        if(basic_prefetch_source.empty())return;
+        if(++basic_prefetch_frames%8u!=1u)return;
+        if(virtual_lease&&virtual_lease->arena->root_pressure()) {
+            set_world_requests({});return;
+        }
+        const float chunk=scene.spatial_chunk_size;
+        if(!(chunk>0.f)||!std::isfinite(chunk))return;
+        const bool explicit_volume=camera.render_axes[0]>0.f&&camera.render_axes[1]>0.f&&camera.render_axes[2]>0.f;
+        std::array<double,3> predicted{},motion{};
+        double motion2=0.;
+        for(unsigned k=0;k<3;++k) {
+            const float p=explicit_volume?camera.render_center[k]:camera.position[k];
+            if(!std::isfinite(p))return;
+            predicted[k]=p;
+            motion[k]=basic_prefetch_frames==1u?0.:double(p)-basic_prefetch_center[k];
+            motion2+=motion[k]*motion[k];
+            basic_prefetch_center[k]=p;
+        }
+        const double factor=motion2>0.?std::min(2.,double(chunk)/std::sqrt(motion2)):0.;
+        for(unsigned k=0;k<3;++k)predicted[k]+=motion[k]*factor;
+        // Walk a rotating bounded slice of the existing resident instance
+        // directory. Never request data outside the active archive window.
+        constexpr size_t scan_limit=4096u,source_limit=64u,page_limit=128u;
+        constexpr uint64_t byte_limit=2u*1024u*1024u;
+        std::map<uint,uint> candidates;
+        const size_t count=basic_prefetch_source.size();
+        for(size_t j=0u;j<std::min(count,scan_limit);++j) {
+            const size_t id=basic_prefetch_cursor;
+            basic_prefetch_cursor=(basic_prefetch_cursor+1u)%count;
+            const uint source=basic_prefetch_source[id];
+            if(source==INVALID)continue;
+            const auto &b=scene.basic_instance_bounds[id];
+            if(!std::isfinite(b.w)||b.w<0.f)continue;
+            const double dx=double(b.x)-predicted[0],dy=double(b.y)-predicted[1],dz=double(b.z)-predicted[2];
+            const double distance=std::max(0.,std::sqrt(dx*dx+dy*dy+dz*dz)-b.w);
+            if(!std::isfinite(distance)||distance>2.*chunk)continue;
+            const uint rank=distance<.5*chunk?3u:distance<chunk?2u:1u;
+            if(auto it=candidates.find(source);it!=candidates.end())it->second=std::max(it->second,rank);
+            else if(candidates.size()<source_limit)candidates.emplace(source,rank);
+        }
+        std::vector<std::pair<uint,uint>> ordered(candidates.begin(),candidates.end());
+        std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){
+            return a.second==b.second?a.first<b.first:a.second>b.second;
+        });
+        std::map<uint,uint> requested;
+        uint64_t bytes=0u;
+        size_t examined=0u;
+        for(const auto &[source,rank]:ordered) {
+            const auto &d=scene.basic_draws[source];
+            if(d.cut_count<=1u)continue;
+            for(uint cut=d.cut_count;cut-- >0u;) {
+                const auto &level=scene.basic_draws[source+cut];
+                if(level.kind!=0u)continue;
+                bool missing=false;
+                for(uint j=level.first_cluster;j<level.first_cluster+level.cluster_count;++j) {
+                    if(++examined>32768u||requested.size()>=page_limit||bytes>=byte_limit)break;
+                    const uint page=scene.clusters[j].x;
+                    if(offsets[page]!=INVALID||pinned(page))continue;
+                    missing=true;
+                    if(auto it=requested.find(page);it!=requested.end()) {
+                        it->second=std::max(it->second,rank);continue;
+                    }
+                    const uint64_t cost=uint64_t(scene.pages[page].count)*WORDS_PER_CLUSTER*sizeof(uint4);
+                    if(cost>byte_limit-bytes)continue;
+                    requested.emplace(page,rank);bytes+=cost;
+                }
+                // Refine from coarse to fine and don't speculate on
+                // descendants until this complete cut has arrived.
+                if(missing||examined>32768u||requested.size()>=page_limit||bytes>=byte_limit)break;
+            }
+            if(examined>32768u||requested.size()>=page_limit||bytes>=byte_limit)break;
+        }
+        basic_prefetch_requests+=requested.size();
+        set_world_requests(std::vector<std::pair<uint,uint>>(requested.begin(),requested.end()));
     }
     bool world_mesh_ready(uint mesh) const {
         const auto &a = scene.assets[mesh];
@@ -20829,6 +20922,7 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             require(std::isfinite(camera->position[i]) && std::isfinite(camera->forward[i]) &&
                     std::isfinite(camera->right[i]) && std::isfinite(camera->up[i]), "Invalid camera");
         if (renderer->scene->basic_flat) {
+            renderer->pages.prefetch_basic(*camera);
             renderer->dispatch(*camera, renderer->config.lod_pixels, 0.f, 0u, 1.f);
             renderer->rendered = true;
             return 1;
