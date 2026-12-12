@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#include "world-active-placements.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -449,6 +450,9 @@ namespace world_archive {
         mutable std::mutex prototype_mutex;
         mutable std::map<uint,Prototype> prototype_cache;
         mutable size_t prototype_hits{},prototype_misses{};
+        mutable std::mutex placement_mutex;
+        mutable ActivePlacements<ChunkInstance,std::array<int64_t,3>> placement_index;
+        mutable size_t placement_rejected_cells{};
         template<class T> std::span<const T> span(uint64_t offset,uint64_t count) const {
             check(offset<=payload_limit && offset%alignof(T)==0u &&
                   count<=(payload_limit-size_t(offset))/sizeof(T),
@@ -708,21 +712,19 @@ namespace world_archive {
         std::vector<BasicCell> full_selection;
         if(selection.complete_world)
             full_selection=select_cells(*archive,center,radius,axes,{},checkpoint).active;
-        auto consume_cell=[&](const BasicCell &key) {
-            if(!stream_cell_intersects(key,center,radius,axes))return;
+        const bool incremental=selections.size()==1u&&env_enabled("NANITE_BASIC_INCREMENTAL_PLACEMENTS");
+        auto lookup=[&](const BasicCell &key)->std::span<const ChunkInstance> {
             const auto it=std::lower_bound(archive->cells.begin(),archive->cells.end(),key,
                 [](const BasicCellRecord &record,const BasicCell &cell){return record.cell<cell;});
-            if(it==archive->cells.end()||it->cell!=key)return;
-            const auto &cell=it->cell;
-            if(checkpoint)checkpoint();
-            ++cell_count;
-            s.basic_occupied_cells.push_back(cell);
-            for(const auto &p:archive->span<ChunkInstance>(it->offset,it->count)) {
+            if(it==archive->cells.end()||it->cell!=key)return {};
+            return archive->span<ChunkInstance>(it->offset,it->count);
+        };
+        auto consume_placement=[&](const ChunkInstance &p) {
                 const auto &mesh=get_mesh(p.mesh);
                 // One source placement can be indexed by several cells.
                 // Submit it once; the immutable sphere clips its fragments.
                 if(!placed.emplace(mesh.page_base,p.transform,mesh.material,mesh.color).second) {
-                    ++duplicate_placements;continue;
+                    ++duplicate_placements;return;
                 }
                 const uint instance_id=narrow(s.colors.size());
                 s.colors.push_back(f4(mesh.color[0],mesh.color[1],mesh.color[2],mesh.color[3]));
@@ -799,7 +801,17 @@ namespace world_archive {
                 expanded_clusters+=draw.cluster_count;
                 s.source_triangles+=draw.triangles;
                 ++placements;
-            }
+
+        };
+        auto consume_cell=[&](const BasicCell &key) {
+            if(!stream_cell_intersects(key,center,radius,axes))return;
+            const auto records=lookup(key);
+            if(records.empty())return;
+            const auto &cell=key;
+            if(checkpoint)checkpoint();
+            ++cell_count;
+            s.basic_occupied_cells.push_back(cell);
+            if(!incremental)for(const auto &p:records)consume_placement(p);
             const float size=archive->chunk_size;
             const auto min=luisa::make_float3(float(cell[0]*size),float(cell[1]*size),float(cell[2]*size));
             const auto max=min+luisa::make_float3(size);
@@ -808,6 +820,46 @@ namespace world_archive {
         };
         if(selection.complete_world)for(const auto &cell:full_selection)consume_cell(cell);
         else for(const auto &cell:selection.cells)consume_cell(cell);
+        if(incremental) {
+            std::vector<const ChunkInstance *> unique;
+            size_t refs=0u,entering=0u,leaving=0u;
+            bool indexed=false;
+            {
+                std::lock_guard lock(archive->placement_mutex);
+                // After a capacity rejection, retry only after the region
+                // becomes materially smaller. Large worlds keep the legacy
+                // bounded extraction rather than building a doomed index.
+                auto &rejected=archive->placement_rejected_cells;
+                if(!rejected||s.basic_occupied_cells.size()<rejected/2u) {
+                    auto &index=archive->placement_index;
+                    indexed=index.update(s.basic_occupied_cells,131072u,lookup,[&]{if(checkpoint)checkpoint();});
+                    if(indexed) {
+                        rejected=0u;
+                        refs=index.references;entering=index.entering_refs;leaving=index.leaving_refs;
+                        unique.reserve(index.records.size());
+                        for(const auto &[record,count]:index.records) {
+                            (void)count;unique.push_back(record);
+                        }
+                    } else rejected=std::max<size_t>(1u,s.basic_occupied_cells.size());
+                }
+            }
+            if(indexed) {
+                duplicate_placements+=refs-unique.size();
+                std::fprintf(stderr,"[chunks] incremental placements: +%zu -%zu references; %zu unique / %zu cell references\n",
+                    entering,leaving,unique.size(),refs);
+                size_t visited=0u;
+                for(const auto *p:unique) {
+                    if(checkpoint&&(visited++&4095u)==0u)checkpoint();
+                    consume_placement(*p);
+                }
+            } else {
+                std::fprintf(stderr,"[chunks] incremental placement index exceeds budget; using mapped cell spans\n");
+                for(const auto &cell:s.basic_occupied_cells) {
+                    if(checkpoint)checkpoint();
+                    for(const auto &p:lookup(cell))consume_placement(p);
+                }
+            }
+        }
         {
             std::lock_guard lock(archive->prototype_mutex);
             std::fprintf(stderr,"[chunks] archive %llu prototype cache: %zu entries, %zu hits / %zu misses\n",
