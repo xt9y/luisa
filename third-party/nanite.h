@@ -16812,6 +16812,7 @@ static void build_candidate_block_bounds(const Scene &scene, const Chunk &chunk,
 
 #include "nanite-basic-hierarchy-programs.inl"
 #include "nanite-basic-visibility-programs.inl"
+#include "nanite-basic-raster-programs.inl"
 #include "nanite-basic-spatial.inl"
 
 /* Exact source geometry, with conservative visibility independent of chunk membership. */
@@ -17226,6 +17227,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         (void)raster_maintenance_programs;
         (void)compact_programs;
         (void)hybrid_resources;
+        (void)hybrid_programs;
+        (void)compact_visibility_programs;
         ++diagnostic_frame;
         if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
@@ -17262,7 +17265,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         CommandList commands;
         commands << depth.clear(1.f);
         commands << clear().dispatch(pixels);
-        if(hybrid_enabled)commands << hybrid_clear().dispatch(pixels);
+        if(hybrid_enabled)commands << hybrid_clear(hybrid_count,hybrid_depth,hybrid_id).dispatch(pixels);
         RasterState state{.cull_mode = CullMode::None,
                           .depth_state = DepthState{true, Comparison::Less, true}};
         MeshFormat format;
@@ -17339,7 +17342,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         auto draw_selected=[&](bool current_hzb) {
             if(compact_enabled) {
                 commands << compact_reset(compact_count,compact_deferred_count,compact_recovery_count,compact_histogram,compact_cursor,!current_hzb).dispatch(32u);
-                commands << compact_emit(eye,fwd,right,up,volume_center,volume_inv,current_hzb,
+                commands << compact_emit(compact_count,compact_queue,compact_histogram,hybrid_count,hybrid_queue,hybrid_flags,voxel_meta,transform_slots,vis.transforms,instance_scales,mip_info,hzb,raster_list,compact_bounds,compact_capacity,hybrid_capacity,raster_args,compact_ranges,raster_batch_meta,instance_ids,compact_deferred_count,compact_deferred,raster_batch_count,eye,fwd,right,up,volume_center,volume_inv,current_hzb,
                     !current_hzb&&occlusion&&history_valid,prev_eye,prev_fwd,prev_right,prev_up)
                     .dispatch(raster_batch_count*64u);
                 commands << compact_prepare(compact_dispatch,compact_count,compact_deferred_count,compact_recovery_count,compact_overflow,compact_histogram,compact_work,compact_cursor,compact_args,compact_capacity,!current_hzb).dispatch(1u);
@@ -17403,7 +17406,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                     // can never overflow due to unrelated recovery work.
                     commands << compact_reset(compact_count,compact_deferred_count,compact_recovery_count,compact_histogram,compact_cursor,false).dispatch(32u);
                     commands << compact_recovery_args(compact_recovery_dispatch,compact_recovery_count).dispatch(1u);
-                    commands << compact_recover(eye,fwd,right,up).dispatch(compact_recovery_dispatch,0u,1u);
+                    commands << compact_recover(compact_count,compact_queue,compact_histogram,hybrid_count,hybrid_queue,hybrid_flags,voxel_meta,transform_slots,vis.transforms,instance_scales,mip_info,hzb,raster_list,compact_bounds,compact_capacity,hybrid_capacity,compact_recovery_count,compact_deferred,eye,fwd,right,up).dispatch(compact_recovery_dispatch,0u,1u);
                     commands << compact_prepare(compact_dispatch,compact_count,compact_deferred_count,compact_recovery_count,compact_overflow,compact_histogram,compact_work,compact_cursor,compact_args,compact_capacity,false).dispatch(1u);
                     commands << compact_scatter(compact_count,compact_overflow,compact_queue,raster_list,compact_work,compact_cursor,hybrid_flags,hybrid_enabled).dispatch(compact_dispatch,0u,1u);
                     draw(true);
@@ -17429,10 +17432,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             }
         }
         if(hybrid_enabled) {
-            commands << hybrid_prepare(hybrid_dispatch).dispatch(1u);
-            commands << hybrid_raster(true,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
-            commands << hybrid_raster(false,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
-            commands << hybrid_resolve().dispatch(pixels);
+            commands << hybrid_prepare(hybrid_count,hybrid_capacity,hybrid_dispatch).dispatch(1u);
+            commands << hybrid_raster(hybrid_count,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_capacity,true,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+            commands << hybrid_raster(hybrid_count,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_capacity,false,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+            commands << hybrid_resolve(target,hybrid_depth,hybrid_id).dispatch(pixels);
         } else commands << copy().dispatch(pixels);
         if(async_measure) {
             diagnostic->camera=camera;

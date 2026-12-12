@@ -356,56 +356,14 @@
         }
         hzb->write(dst.x+xy.y*dst.y+xy.x,value);
     });
-    auto hidden_by_hzb=[&](Float4 b,Float4 eye,Float4 fwd,Float4 right,Float4 up) {
-        Float3 p=view_point(b.xyz(),eye,fwd,right,up);
-        Float nearz=p.z-b.w,farz=p.z+b.w;
-        Bool hidden=false;
-        if_(nearz>eye.w,[&]{
-            Float xmin=p.x-b.w,xmax=p.x+b.w,ymin=p.y-b.w,ymax=p.y+b.w;
-            Float l=min(xmin/nearz,xmin/farz)/right.w;
-            Float r=max(xmax/nearz,xmax/farz)/right.w;
-            Float bottom=min(ymin/nearz,ymin/farz)/up.w;
-            Float top=max(ymax/nearz,ymax/farz)/up.w;
-            Float2 lo=make_float2((l*.5f+.5f)*float(width),(.5f-top*.5f)*float(height));
-            Float2 hi=make_float2((r*.5f+.5f)*float(width),(.5f-bottom*.5f)*float(height));
-            if_((lo.x>=0.f)&(lo.y>=0.f)&(hi.x<=float(width))&(hi.y<=float(height)),[&]{
-                UInt2 a=cast<uint2>(clamp(floor(lo)-1.f,make_float2(0.f),
-                    make_float2(float(width-1u),float(height-1u))));
-                UInt2 z=cast<uint2>(clamp(ceil(hi)+1.f,make_float2(0.f),
-                    make_float2(float(width-1u),float(height-1u))));
-                UInt extent=max(z.x-a.x,z.y-a.y)+1u;
-                UInt level=0u;
-                for(auto j:dynamic_range(1u,mip_count)) {
-                    if_(mip_info->read(level).w<extent,[&]{level=j;});
-                }
-                UInt4 mip=mip_info->read(level);
-                UInt2 first=a/mip.w,last=z/mip.w;
-                UInt farthest=0u;
-                for(auto y:dynamic_range(first.y,last.y+1u))
-                    for(auto x:dynamic_range(first.x,last.x+1u))
-                        farthest=max(farthest,hzb->read(mip.x+y*mip.y+x));
-                hidden=nearz>as<float>(farthest)+max(nearz*1.e-4f,eye.w*1.e-3f);
-            });
-        });
-        return hidden;
-    };
-    auto in_render_volume=basic_in_render_volume;
 
 
 
 
 
-    auto dag_world_bound=[&](Float4 local,UInt id) {
-        UInt slot=physical_instance(id);
-        Float4 r0=vis.transforms->read(slot*3u);
-        Float4 r1=vis.transforms->read(slot*3u+1u);
-        Float4 r2=vis.transforms->read(slot*3u+2u);
-        Float4 bound=transformed_sphere(local,r0,r1,r2,instance_scales->read(physical_instance(id)));
-        Float3 c=abs(local.xyz());
-        Float m=max(max(dot(abs(r0.xyz()),c)+abs(r0.w),
-            dot(abs(r1.xyz()),c)+abs(r1.w)),dot(abs(r2.xyz()),c)+abs(r2.w));
-        return make_float4(bound.x,bound.y,bound.z,bound.w+1.e-4f+1.e-5f*max(m,bound.w));
-    };
+
+
+
 
 
 
