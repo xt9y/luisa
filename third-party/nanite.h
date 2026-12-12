@@ -13048,6 +13048,7 @@ static std::vector<uint> flatten(
 }
 
 #include "nanite-basic-pool.inl"
+#include "nanite-basic-virtual-pool.inl"
 
 static std::vector<uint4> decode_geometry_page(const Page &p,bool packed) {
     std::vector<uint4> raw(size_t(p.count)*WORDS_PER_CLUSTER);
@@ -13115,6 +13116,7 @@ struct Residency {
     }
 
     std::shared_ptr<BasicPoolLease> basic_lease;
+    std::unique_ptr<BasicVirtualLease> virtual_lease;
     lcompute::Buffer<uint4> pool;
     lcompute::Buffer<uint> table;
     lcompute::Buffer<uint> requests;
@@ -13175,9 +13177,12 @@ struct Residency {
         ),
         basic_lease(s.basic_flat && !s.basic_virtual_pages ? make_basic_pool_lease(s,gpu,stream,capacity,
             previous&&previous->basic_lease?previous->basic_lease->pool:nullptr) : nullptr),
-        pool(basic_lease ? basic_lease->pool->buffer : gpu.create_buffer<uint4>(
-            size_t(capacity) * slot_words()
-        )),
+        virtual_lease(packed_geometry&&env_enabled("NANITE_BASIC_SHARED_VIRTUAL_POOL")?
+            std::make_unique<BasicVirtualLease>(
+                previous&&previous->virtual_lease&&previous->capacity==capacity?
+                previous->virtual_lease->arena:std::make_shared<BasicVirtualPool>(gpu,capacity)):nullptr),
+        pool(basic_lease ? basic_lease->pool->buffer : virtual_lease?virtual_lease->arena->buffer:
+            gpu.create_buffer<uint4>(size_t(capacity) * slot_words())),
         table(gpu.create_buffer<uint>(s.pages.size())),
         requests(gpu.create_buffer<uint>(s.pages.size())),
         request_epochs(gpu.create_buffer<uint>(
@@ -13224,6 +13229,11 @@ struct Residency {
         table_updates.reserve(8192u);
         pending_page_requests.reserve(request_queue_capacity);
         if(packed_geometry) {
+            if(virtual_lease) {
+                free.clear();
+                std::fprintf(stderr,"[packed-pool] shared virtual arena %u MiB; transition reserve %.2f MiB\n",
+                    pool_mib,double(virtual_lease->arena->transition_reserve)*sizeof(uint4)/1048576.);
+            }
             uint64_t raw_bytes=0u,packed_bytes=0u;
             size_t roots=0u;
             constexpr size_t batch_units=4u*1024u*1024u/sizeof(uint4);
@@ -13345,8 +13355,9 @@ struct Residency {
                 std::chrono::steady_clock::now() - root_begin).count());
     }
 
-    uint allocate(uint n)
+    uint allocate(uint n,bool detail=false)
     {
+        if(virtual_lease)return virtual_lease->allocate(n,detail);
         for (size_t i = 0; i < free.size(); ++i)
         {
             if (free[i].count < n)
@@ -13377,6 +13388,8 @@ struct Residency {
         const uint start = offsets[page];
         const uint count = resident_sizes[page];
         resident_sizes[page]=0u;
+        if(virtual_lease)virtual_lease->retire(start);
+        else {
         auto position = std::lower_bound(
             free.begin(), free.end(), start,
             [](const Run &run, uint value) { return run.begin < value; });
@@ -13397,6 +13410,7 @@ struct Residency {
             free.erase(free.begin() + merged + 1u);
         }
 
+        }
         const uint resident_index = resident_positions[page];
         require(resident_index != INVALID &&
                     resident_index < resident_pages.size(),
@@ -13415,7 +13429,10 @@ struct Residency {
         if (count > capacity) return false;
         // A stable full pool with no lower-priority victim cannot admit
         // this page. Do not repeatedly decompress it just to discard it.
-        for (const auto &run : free)
+        if(virtual_lease) {
+            if(virtual_lease->arena->can_allocate(count,true))return true;
+            if(count>capacity-virtual_lease->arena->transition_reserve)return false;
+        } else for (const auto &run : free)
             if (run.count >= count) return true;
         return !evictable_pages.empty() && evictable_pages.begin()->priority < rank;
     }
@@ -13714,11 +13731,14 @@ struct Residency {
             decoded.priority = priority[page];
             const uint count = packed_geometry?narrow(decoded.words.size()):scene.pages[page].count;
             if(packed_geometry)encoded_sizes[page]=count;
-            uint slot = allocate(count);
+            uint slot = allocate(count,true);
             while (slot == INVALID && !evictable_pages.empty() &&
                    evictable_pages.begin()->priority < decoded.priority) {
                 release(evictable_pages.begin()->page);
-                slot = allocate(count);
+                // Shared ranges cannot return to the global free list until
+                // the stream fence completes; retry on subsequent requests.
+                if(virtual_lease)break;
+                slot = allocate(count,true);
             }
             if (slot != INVALID)
                 queue_page_upload(
@@ -13777,6 +13797,7 @@ struct Residency {
             // updates, so their host staging can now be reused safely.
             upload_staging.clear();
             table_updates.clear();
+            if(virtual_lease)virtual_lease->reclaim();
 #if NANITE_DEBUG_TIMING
             const auto upload_begin = debug_clock::now();
 #endif
@@ -20510,6 +20531,9 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
         });
         struct Copy {uint from,to,units;};
         std::vector<Copy> copies;
+        size_t retained=0u;
+        const bool same_pool=dst.virtual_lease&&src.virtual_lease&&
+            dst.virtual_lease->arena==src.virtual_lease->arena;
         for(uint old:residents) {
             const auto &p=src.scene.pages[old];
             if(!p.archive_id)continue;
@@ -20523,15 +20547,17 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
                  std::memcmp(next.bytes_data(),p.bytes_data(),p.bytes_size())!=0))continue;
             const uint units=src.resident_sizes[old];
             if(!units)continue;
-            const uint slot=dst.allocate(units);
+            const uint slot=same_pool?src.offsets[old]:dst.allocate(units,true);
             if(slot==INVALID)continue;
+            if(same_pool)dst.virtual_lease->retain(slot,units);
             // Do not copy stale view priorities. The new view's requests
             // will reprioritize retained detail or evict it as appropriate.
             if(dst.packed_geometry)dst.encoded_sizes[page]=units;
             dst.mark_resident(page,slot,units);
-            copies.push_back({src.offsets[old],slot,units});
+            if(same_pool)++retained;
+            else copies.push_back({src.offsets[old],slot,units});
         }
-        if(copies.empty())return 1;
+        if(copies.empty()&&!retained)return 1;
         lcompute::CommandList commands;
         commands.reserve(copies.size()+1u,0u);
         uint64_t words=0u;
@@ -20544,8 +20570,8 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
         commands << dst.table.copy_from(dst.offsets.data());
         destination->stream << std::move(commands.commit());
         ++dst.revision;
-        std::fprintf(stderr,"[basic-pool] retained %zu detail pages (%.2f MiB) across region update\n",
-            copies.size(),double(words)*sizeof(uint4)/1048576.);
+        std::fprintf(stderr,"[basic-pool] retained %zu detail pages without copies; copied %zu (%.2f MiB) across region update\n",
+            retained,copies.size(),double(words)*sizeof(uint4)/1048576.);
         return 1;
     });
 }
