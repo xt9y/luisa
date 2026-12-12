@@ -14216,6 +14216,7 @@ struct Visibility {
     std::shared_ptr<const BasicBvhBoundsCache<float4>> bvh_bounds_cache,previous_bvh_bounds_cache;
     std::shared_ptr<BasicMetadataCache> metadata;
     std::shared_ptr<const BasicMetadataCache> previous_metadata;
+    bool retain_visibility_tables{};
     std::shared_ptr<BasicScratch> scratch;
     std::shared_ptr<const BasicScratch> previous_scratch;
     std::shared_ptr<BasicFrameTargets> basic_frame;
@@ -14246,6 +14247,7 @@ struct Visibility {
             env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"))?
             std::make_shared<BasicMetadataCache>():nullptr),
         previous_metadata(metadata&&previous?previous->metadata:nullptr),
+        retain_visibility_tables(metadata&&!shared_capacity&&env_enabled("NANITE_BASIC_RETAIN_VISIBILITY_TABLES")),
         scratch(s.basic_flat&&env_enabled("NANITE_BASIC_RETAIN_SCRATCH")?std::make_shared<BasicScratch>():nullptr),
         previous_scratch(scratch&&previous?previous->scratch:nullptr),
         basic_frame(s.basic_flat&&width&&height&&
@@ -14256,11 +14258,11 @@ struct Visibility {
         id(basic_frame?basic_frame->id:gpu.create_buffer<uint>(pixels)),
         counts(gpu.create_buffer<uint>(4u)),
         debug_counts(gpu.create_buffer<uint>(38u)),
-        clusters(gpu.create_buffer<uint4>(std::max<size_t>(1u,
+        clusters(retain_visibility_tables?lcompute::Buffer<uint4>{}:gpu.create_buffer<uint4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.clusters.size()))),
-        cluster_info(gpu.create_buffer<uint4>(std::max<size_t>(1u,
+        cluster_info(retain_visibility_tables?lcompute::Buffer<uint4>{}:gpu.create_buffer<uint4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.cluster_info.size()))),
-        cluster_bounds(gpu.create_buffer<float4>(std::max<size_t>(1u,
+        cluster_bounds(retain_visibility_tables?lcompute::Buffer<float4>{}:gpu.create_buffer<float4>(std::max<size_t>(1u,
             shared_capacity ? shared_capacity : s.cluster_bounds.size()))),
         instance_lease(s.basic_flat&&env_enabled("NANITE_BASIC_PERSISTENT_INSTANCES")?
             make_basic_instance_lease(s,gpu,stream,previous&&previous->instance_lease?previous->instance_lease->pool:nullptr):nullptr),
@@ -14275,21 +14277,32 @@ struct Visibility {
         if(basic_frame&&previous&&basic_frame==previous->basic_frame)
             std::fprintf(stderr,"[basic] retained %ux%u frame targets and HZB storage\n",width,height);
         if (shared_capacity) return;
-        if (!s.clusters.empty())
-            stream << clusters.copy_from(s.clusters.data());
         std::vector<uint4> remapped_info;
-        if(!s.cluster_info.empty()) {
-            if(instance_lease) {
-                remapped_info=s.cluster_info;
-                for(auto &info:remapped_info) {
-                    require(info.y<instance_lease->slots.size(),"Invalid basic transform index");
-                    info.y=instance_lease->slots[info.y];
-                }
-                stream << cluster_info.copy_from(remapped_info.data());
-            } else stream << cluster_info.copy_from(s.cluster_info.data());
+        if(instance_lease&&!s.cluster_info.empty()) {
+            remapped_info=s.cluster_info;
+            for(auto &info:remapped_info) {
+                require(info.y<instance_lease->slots.size(),"Invalid basic transform index");
+                info.y=instance_lease->slots[info.y];
+            }
         }
-        if (!s.cluster_bounds.empty())
-            stream << cluster_bounds.copy_from(s.cluster_bounds.data());
+        const auto &info=instance_lease?remapped_info:s.cluster_info;
+        if(retain_visibility_tables) {
+            BasicSetupUploads batch(gpu,stream,env_enabled("NANITE_BASIC_BATCH_SETUP_UPLOADS"));
+            auto table=[&]<class T>(const char *name,const std::vector<T> &values) {
+                // Preserve exact capacity: the preview API exposes these
+                // buffers directly. Only patch equal-sized allocations.
+                return metadata->get(name,gpu,stream,values,previous_metadata.get(),
+                    env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"),&batch,false);
+            };
+            clusters=table("visibility_clusters",s.clusters);
+            cluster_info=table("visibility_cluster_info",info);
+            cluster_bounds=table("visibility_cluster_bounds",s.cluster_bounds);
+            batch.flush();
+        } else {
+            if(!s.clusters.empty())stream << clusters.copy_from(s.clusters.data());
+            if(!info.empty())stream << cluster_info.copy_from(info.data());
+            if(!s.cluster_bounds.empty())stream << cluster_bounds.copy_from(s.cluster_bounds.data());
+        }
         if (!instance_lease&&!s.transforms.empty())
             stream << transforms.copy_from(s.transforms.data());
         if (!instance_lease&&!s.colors.empty())
