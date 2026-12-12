@@ -14003,13 +14003,14 @@ static_assert(sizeof(BasicRasterCameraConstants)==112u);
 
 static std::shared_ptr<lcompute::NativeRasterShader>
 create_hardware_raster_shader(
-    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false)
+    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false,bool compact_basic=false)
 {
     using namespace lcompute;
     std::string vertex_source = "#version 450\n#define NANITE_INDIRECT_BASE_INSTANCE ";
     vertex_source += indirect_base_instance ? "1\n" : "0\n";
     vertex_source += basic_cells ? "#define NANITE_BASIC_CELLS 1\n" : "#define NANITE_BASIC_CELLS 0\n";
     vertex_source += basic_voxels ? "#define NANITE_BASIC_VOXELS 1\n" : "#define NANITE_BASIC_VOXELS 0\n";
+    vertex_source += compact_basic ? "#define NANITE_COMPACT_BASIC 1\n" : "#define NANITE_COMPACT_BASIC 0\n";
     vertex_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -14050,6 +14051,12 @@ void main() {
     uint triangle = uint(gl_VertexIndex) / 3u;
     uint corner = uint(gl_VertexIndex) % 3u;
 #if NANITE_BASIC_CELLS
+#if NANITE_COMPACT_BASIC
+    uint bucket = triangle / 128u;
+    triangle %= 128u;
+    uint ref_index = 32u + 2u * (bucket_offsets.values[bucket] + uint(gl_InstanceIndex));
+    uint raster_index = bucket_offsets.values[ref_index];
+#else
     // Resolve the exact triangle stream from a compact run directory.
     // One run per cluster, one directory entry per 64 triangles. The
     // second directory entry bounds the search, even for tiny clusters.
@@ -14065,6 +14072,7 @@ void main() {
     uint run = camera.padding.x + lo * 2u;
     uint raster_index = bucket_offsets.values[run + 1u];
     triangle -= bucket_offsets.values[run];
+#endif
 #else
 #if NANITE_INDIRECT_BASE_INSTANCE
     uint raster_index = uint(gl_InstanceIndex);
@@ -14074,7 +14082,11 @@ void main() {
 #endif
     uvec4 raster_cluster = raster_clusters.values[raster_index];
 #if NANITE_BASIC_CELLS
+#if NANITE_COMPACT_BASIC
+    uint transform_index = bucket_offsets.values[ref_index + 1u];
+#else
     uint transform_index = bucket_offsets.values[raster_cluster.y + uint(gl_InstanceIndex)];
+#endif
 #else
     uint transform_index = raster_cluster.y;
 #endif
@@ -16356,6 +16368,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     uint extra_draws=0u,extra_slots=0u;
     std::vector<uint> raster_args_cpu,split_batch_ids;
     std::vector<uint4> raster_batch_meta_cpu;
+    std::vector<uint2> raster_batch_ranges_cpu;
+    uint64_t max_compact_candidates=0u;
     std::vector<float4> raster_batch_bounds_cpu;
     std::vector<uint64_t> raster_triangle_cost;
     for(uint draw=0u;draw<scene.basic_draws.size();++draw) {
@@ -16417,6 +16431,8 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             }
             raster_batch_bounds_cpu.push_back(bound);
             raster_batch_meta_cpu.push_back(u4(draw,base,original_base,uint(batches>1u)));
+            raster_batch_ranges_cpu.push_back(u2(begin,count));
+            max_compact_candidates+=uint64_t(count)*n;
             raster_args_cpu.insert(raster_args_cpu.end(),{verts,batches>1u?0u:args[draw*4u+1u],vertex,0u});
             raster_triangle_cost.push_back(verts/3u);
             vertex+=verts;
@@ -16486,6 +16502,34 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         vis.depth->write(i, value.y);
     });
     #include "nanite-basic-visibility.inl"
+    #include "nanite-basic-compact.inl"
+#if NANITE_DEBUG_TIMING
+    auto label_basic=[&](const char *name,uint64_t handle) {
+        const std::string query="vk_timeline_label:shader:"+std::to_string(handle)+":"+name;
+        (void)gpu.query(luisa::string_view{query});
+    };
+    label_basic("BasicClear",clear.handle());
+    label_basic("BasicVisibilityResolve",copy.handle());
+    label_basic("BasicPrepareCuts",prepare_cuts.handle());
+    label_basic("BasicBVHDispatch",prepare_hierarchy.handle());
+    label_basic("BasicBVHTraverse",cull_blocks.handle());
+    label_basic("BasicInstanceCull",cull_first.handle());
+    label_basic("BasicInstanceRecovery",recover.handle());
+    label_basic("BasicAdaptiveLOD",select_dag_groups.handle());
+    label_basic("BasicAdaptiveDraws",select_dag_draws.handle());
+    label_basic("BasicRasterBatchCull",cull_raster_batches.handle());
+    label_basic("BasicRaster",raster_shader->handle());
+    label_basic("BasicHZBBase",hzb_base.handle());
+    label_basic("BasicHZBReduce",hzb_reduce.handle());
+    label_basic("BasicPageRequests",request_cut_pages.handle());
+    label_basic("BasicCompactRequests",compact_page_requests.handle());
+    if(compact_enabled) {
+        label_basic("BasicClusterEmit",compact_emit.handle());
+        label_basic("BasicClusterBin",compact_scatter.handle());
+        label_basic("BasicClusterDraw",compact_shader->handle());
+        label_basic("BasicClusterArgs",compact_prepare.handle());
+    }
+#endif
     const bool profile=env_enabled("NANITE_BASIC_PROFILE");
     // Sparse screen samples are strictly diagnostic. The render path never
     // waits for them and no dense world-space occupancy buffer is needed.
@@ -16511,6 +16555,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             history_valid=false,previous=nanite_camera{},request_epoch=0u,diagnostic_frame=0u]
            (const nanite_camera &camera, float lod_pixels, float, uint32_t, float) mutable {
         (void)visibility_resources;
+        (void)compact_resources;
         ++diagnostic_frame;
         if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
@@ -16568,7 +16613,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         auto prev_fwd=f4(previous.forward[0],previous.forward[1],previous.forward[2]);
         auto prev_right=f4(previous.right[0],previous.right[1],previous.right[2],previous.tan_half_fov_y*float(width)/float(height));
         auto prev_up=f4(previous.up[0],previous.up[1],previous.up[2],previous.tan_half_fov_y);
-        auto draw=[&] {
+        auto draw=[&](bool compact) {
             BasicRasterCameraConstants uniform{};
             auto &constants=uniform.camera;
             uniform.render_center[0]=volume_center.x;
@@ -16588,8 +16633,9 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             constants.height = height;
             constants.padding[0] = triangle_offset;
             constants.padding[1] = directory_offset;
-            auto launcher = raster_shader->launcher();
-            auto bindings = raster_shader->bindings();
+            const auto &shader=compact?compact_shader:raster_shader;
+            auto launcher = shader->launcher();
+            auto bindings = shader->bindings();
             for (uint i = 0u; i < bindings.size(); ++i) {
                 const auto &binding = bindings[i];
                 if (binding.kind == NativeShaderResourceKind::StructuredBuffer) {
@@ -16597,7 +16643,10 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                         case 0u: launcher.add_buffer_by_index(i, raster_list.view(), Usage::READ); break;
                         case 4u: launcher.add_buffer_by_index(i, pages.pool.view(), Usage::READ); break;
                         case 5u: launcher.add_buffer_by_index(i, vis.transforms.view(), Usage::READ); break;
-                        case 8u: launcher.add_buffer_by_index(i, instance_ids.view(), Usage::READ); break;
+                        case 8u:
+                            if(compact)launcher.add_buffer_by_index(i,compact_work.view(),Usage::READ);
+                            else launcher.add_buffer_by_index(i,instance_ids.view(),Usage::READ);
+                            break;
                         case 9u: launcher.add_buffer_by_index(i, pages.table.view(), Usage::READ); break;
                         case 10u: launcher.add_buffer_by_index(i, voxel_meta.view(), Usage::READ); break;
                         case 11u: launcher.add_buffer_by_index(i, voxel_bricks.view(), Usage::READ); break;
@@ -16610,9 +16659,22 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             launcher.add_uniform(uniform);
             luisa::vector<RasterMesh> meshes;
             meshes.emplace_back(luisa::span<VertexBufferView const>{}, LANES * 3u, 1u, 0u);
+            auto selected_args=compact?compact_args.view():(compact_enabled?compact_fallback.view():raster_args.view());
             commands << std::move(launcher).draw_indirect_batch(std::move(meshes),
-                raster_args.view(), raster_batch_count, 4u*sizeof(uint32_t), format,
+                selected_args, compact?32u:raster_batch_count, 4u*sizeof(uint32_t), format,
                 Viewport{0u, 0u, width, height}, state, &depth, target.view());
+        };
+        auto draw_selected=[&](bool current_hzb) {
+            if(compact_enabled) {
+                commands << compact_reset().dispatch(32u);
+                commands << compact_emit(eye,fwd,right,up,volume_center,volume_inv,current_hzb)
+                    .dispatch(raster_batch_count*64u);
+                commands << compact_prepare(compact_dispatch).dispatch(1u);
+                commands << compact_scatter().dispatch(compact_dispatch,0u,1u);
+                commands << compact_fallback_args().dispatch(raster_batch_count);
+                draw(true);
+            }
+            draw(false);
         };
         auto pyramid=[&]{
             commands << hzb_base().dispatch(mip_cpu[0].y,mip_cpu[0].z);
@@ -16655,7 +16717,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
             commands << prepare_raster_batches().dispatch(raster_batch_count);
             if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
         }
-        draw();
+        draw_selected(false);
         if(measure)commands << snapshot_counts(false).dispatch(std::max(draw_count,raster_batch_count));
         if(occlusion) {
             if(history_valid) {
@@ -16665,7 +16727,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
                 refine_dag();
                 commands << prepare_raster_batches().dispatch(raster_batch_count);
                 if(split_batch_count)commands << cull_raster_batches(eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
-                draw();
+                draw_selected(true);
                 if(measure)commands << snapshot_counts(true).dispatch(std::max(draw_count,raster_batch_count));
             }
             pyramid();
