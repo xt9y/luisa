@@ -96,48 +96,84 @@
     std::vector<float4> node_bounds_cpu;
     std::vector<uint2> node_meta_cpu;
     std::vector<uint2> hierarchy_levels;
-    for(uint block:spatial_order) {
+    auto leaf_bound=[&](uint block) {
         const auto range=block_ranges_cpu[block];
-        node_bounds_cpu.push_back(fit_bvh(range.y,[&](uint i) {
+        return fit_bvh(range.y,[&](uint i) {
             return scene.basic_instance_bounds[source_cpu[range.x+i]];
-        }));
-        node_meta_cpu.push_back(u2(INVALID,block));
-    }
-    hierarchy_levels.push_back(u2(0u,block_count));
-    // Fixed-prefix groups avoid reparenting unrelated Morton tiles when
-    // an earlier tile changes population. The dense level layout is kept
-    // for the existing GPU queue traversal and metadata patch publication.
-    std::vector<uint64_t> level_keys;
-    if(prefix_bvh) {
-        level_keys.reserve(block_count);
-        for(uint block:spatial_order)level_keys.push_back(spatial_keys[block]);
-    }
-    unsigned prefix_shift=0u;
-    while(hierarchy_levels.back().y>1u) {
-        const auto level=hierarchy_levels.back();
-        const uint first_parent=narrow(node_bounds_cpu.size());
-        auto append_parent=[&](uint begin,uint children) {
-            node_bounds_cpu.push_back(fit_bvh(children,[&](uint j) {
-                return node_bounds_cpu[level.x+begin+j];
-            }));
-            node_meta_cpu.push_back(u2(level.x+begin,children));
-        };
-        if(prefix_bvh) {
-            const auto ranges=basic_bvh_parent_ranges(level_keys,prefix_shift);
-            std::vector<uint64_t> next_keys;
-            next_keys.reserve(ranges.size());
-            for(auto [begin,end]:ranges) {
-                append_parent(narrow(begin),narrow(end-begin));
-                next_keys.push_back(level_keys[begin]);
+        });
+    };
+    bool retained_topology=false;
+    if(prefix_bvh&&env_enabled("NANITE_BASIC_RETAIN_BVH_TOPOLOGY")&&block_count<=BasicBvhTopology::limit) {
+        auto topology=std::make_shared<BasicBvhTopology>();
+        std::vector<uint64_t> sorted_keys;sorted_keys.reserve(block_count);
+        for(uint block:spatial_order)sorted_keys.push_back(spatial_keys[block]);
+        if(topology->update(sorted_keys,vis.previous_bvh_topology.get())) {
+            std::vector<BasicBvhTopology::Flat> nodes;
+            std::vector<std::pair<uint32_t,uint32_t>> levels;
+            topology->flatten(nodes,levels);
+            node_bounds_cpu.resize(nodes.size());node_meta_cpu.resize(nodes.size());
+            for(size_t i=nodes.size();i-- >0u;) {
+                const auto &node=nodes[i];
+                if(node.ordinal!=BasicBvhTopology::invalid) {
+                    const uint block=spatial_order[node.ordinal];
+                    node_bounds_cpu[i]=leaf_bound(block);
+                    node_meta_cpu[i]=u2(INVALID,block);
+                } else {
+                    node_bounds_cpu[i]=fit_bvh(node.count,[&](uint j) {
+                        return node_bounds_cpu[node.first+j];
+                    });
+                    node_meta_cpu[i]=u2(node.first,node.count);
+                }
             }
-            level_keys=std::move(next_keys);
-        } else {
-            for(uint begin=0u;begin<level.y;begin+=8u)
-                append_parent(begin,std::min(8u,level.y-begin));
+            for(auto it=levels.rbegin();it!=levels.rend();++it)
+                hierarchy_levels.push_back(u2(it->first,it->second));
+            std::fprintf(stderr,"[basic-bvh-topology] %zu changed buckets, %zu path allocations, %zu levels\n",
+                topology->edits,topology->copies,levels.size());
+            vis.bvh_topology=std::move(topology);
+            retained_topology=true;
         }
-        hierarchy_levels.push_back(u2(first_parent,narrow(node_bounds_cpu.size())-first_parent));
     }
-    if(prefix_bvh)std::fprintf(stderr,"[basic-bvh] fixed-prefix hierarchy: %zu levels, %zu nodes\n",
+    if(!retained_topology) {
+        for(uint block:spatial_order) {
+            node_bounds_cpu.push_back(leaf_bound(block));
+            node_meta_cpu.push_back(u2(INVALID,block));
+        }
+        hierarchy_levels.push_back(u2(0u,block_count));
+        // Fixed-prefix groups avoid reparenting unrelated Morton tiles when
+        // an earlier tile changes population. The dense level layout is kept
+        // for the existing GPU queue traversal and metadata patch publication.
+        std::vector<uint64_t> level_keys;
+        if(prefix_bvh) {
+            level_keys.reserve(block_count);
+            for(uint block:spatial_order)level_keys.push_back(spatial_keys[block]);
+        }
+        unsigned prefix_shift=0u;
+        while(hierarchy_levels.back().y>1u) {
+            const auto level=hierarchy_levels.back();
+            const uint first_parent=narrow(node_bounds_cpu.size());
+            auto append_parent=[&](uint begin,uint children) {
+                node_bounds_cpu.push_back(fit_bvh(children,[&](uint j) {
+                    return node_bounds_cpu[level.x+begin+j];
+                }));
+                node_meta_cpu.push_back(u2(level.x+begin,children));
+            };
+            if(prefix_bvh) {
+                const auto ranges=basic_bvh_parent_ranges(level_keys,prefix_shift);
+                std::vector<uint64_t> next_keys;
+                next_keys.reserve(ranges.size());
+                for(auto [begin,end]:ranges) {
+                    append_parent(narrow(begin),narrow(end-begin));
+                    next_keys.push_back(level_keys[begin]);
+                }
+                level_keys=std::move(next_keys);
+            } else {
+                for(uint begin=0u;begin<level.y;begin+=8u)
+                    append_parent(begin,std::min(8u,level.y-begin));
+            }
+            hierarchy_levels.push_back(u2(first_parent,narrow(node_bounds_cpu.size())-first_parent));
+        }
+    }
+    if(prefix_bvh)std::fprintf(stderr,"[basic-bvh] spatial hierarchy: %zu levels, %zu nodes\n",
         hierarchy_levels.size(),node_bounds_cpu.size());
     if(bounds_cache) {
         std::fprintf(stderr,"[basic-bvh-bounds] %zu hits, %zu fits, %zu uncached, %.2f MiB nominal CPU cache\n",
@@ -145,8 +181,8 @@
         vis.bvh_bounds_cache=std::move(bounds_cache);
     }
     // Keep dense queue offsets separate from persistent node addresses.
-    // The full CPU topology is still built above; only the GPU storage
-    // layout is stabilized here. Candidate tables are published using the
+    // Materialize the retained topology into GPU tables; the CPU trie
+    // itself changes only along edited paths. Publish using the
     // existing deferred metadata update protocol on the runtime stream.
     const uint hierarchy_level_count=narrow(hierarchy_levels.size());
     const uint hierarchy_root=hierarchy_levels.back().x;
