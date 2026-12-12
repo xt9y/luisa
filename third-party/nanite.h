@@ -13107,8 +13107,11 @@ struct Residency {
     uint slot_words() const noexcept {return packed_geometry?1u:WORDS_PER_CLUSTER;}
     uint estimated_slots(uint page) const noexcept {
         const auto count=scene.pages[page].count;
-        const uint64_t units=packed_geometry?nanite_packed::worst_units(count):count;
-        return uint(std::min<uint64_t>(units,INVALID));
+        if(!packed_geometry)return count;
+        // A newly requested page has not been transcoded yet. Use a
+        // lower bound until its actual encoded size is known.
+        if(encoded_sizes[page])return encoded_sizes[page];
+        return uint(std::min<uint64_t>((uint64_t(count)*(nanite_packed::packed_header+1u)+4u)/4u,INVALID));
     }
 
     std::shared_ptr<BasicPoolLease> basic_lease;
@@ -13130,6 +13133,7 @@ struct Residency {
 
     std::vector<uint> offsets;
     std::vector<uint> resident_sizes;
+    std::vector<uint> encoded_sizes;
     std::vector<uint> priority;
     std::vector<uint> view_priority, near_priority, world_priority;
     std::vector<uint> last_view_requests, last_near_requests, last_world_requests;
@@ -13189,6 +13193,7 @@ struct Residency {
         request_readback_event(gpu.create_event()),
         offsets(s.pages.size(), INVALID),
         resident_sizes(s.pages.size(),0u),
+        encoded_sizes(packed_geometry?s.pages.size():0u,0u),
         priority(s.pages.size(), 0u),
         view_priority(s.pages.size(), 0u), near_priority(s.pages.size(), 0u),
         world_priority(s.pages.size(), 0u),
@@ -13221,19 +13226,31 @@ struct Residency {
         if(packed_geometry) {
             uint64_t raw_bytes=0u,packed_bytes=0u;
             size_t roots=0u;
+            constexpr size_t batch_units=4u*1024u*1024u/sizeof(uint4);
+            std::vector<uint4> staging;staging.reserve(batch_units);
+            uint batch_slot=0u;
+            auto flush=[&] {
+                if(staging.empty())return;
+                stream << pool.view(batch_slot,staging.size()).copy_from(staging.data()) << lcompute::synchronize();
+                staging.clear();
+            };
             for(uint page=0u;page<s.pages.size();++page) {
                 if(!pinned(page))continue;
                 auto payload=decode_geometry_page(s.pages[page],true);
                 const uint count=narrow(payload.size());
                 const uint slot=allocate(count);
                 require(slot!=INVALID,"Packed root geometry exceeds configured page pool");
+                encoded_sizes[page]=count;
                 mark_resident(page,slot,count);
-                stream << pool.view(slot,payload.size()).copy_from(payload.data())
-                       << lcompute::synchronize();
+                if(!staging.empty()&&(staging.size()+payload.size()>batch_units||
+                    size_t(batch_slot)+staging.size()!=slot))flush();
+                if(staging.empty())batch_slot=slot;
+                staging.insert(staging.end(),payload.begin(),payload.end());
                 raw_bytes+=uint64_t(s.pages[page].count)*WORDS_PER_CLUSTER*sizeof(uint4);
                 packed_bytes+=uint64_t(payload.size())*sizeof(uint4);
                 ++roots;
             }
+            flush();
             std::vector<uint> zeros(std::max<size_t>(1u,s.pages.size()),0u);
             stream << table.copy_from(offsets.data())
                    << requests.copy_from(zeros.data())
@@ -13582,7 +13599,7 @@ struct Residency {
     void queue_page_upload(uint page, uint slot, std::vector<uint4> &&words,
                            std::vector<uint> &upload_slots)
     {
-        require(packed_geometry?(!words.empty()&&words.size()<=estimated_slots(page)):
+        require(packed_geometry?(!words.empty()&&words.size()<=nanite_packed::worst_units(scene.pages[page].count)):
                     words.size()==size_t(scene.pages[page].count)*WORDS_PER_CLUSTER,
                 "Decoded page has an invalid word count");
         const uint allocated=packed_geometry?narrow(words.size()):scene.pages[page].count;
@@ -13696,6 +13713,7 @@ struct Residency {
             if (priority[page] == 0u) continue;
             decoded.priority = priority[page];
             const uint count = packed_geometry?narrow(decoded.words.size()):scene.pages[page].count;
+            if(packed_geometry)encoded_sizes[page]=count;
             uint slot = allocate(count);
             while (slot == INVALID && !evictable_pages.empty() &&
                    evictable_pages.begin()->priority < decoded.priority) {
@@ -20509,6 +20527,7 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
             if(slot==INVALID)continue;
             // Do not copy stale view priorities. The new view's requests
             // will reprioritize retained detail or evict it as appropriate.
+            if(dst.packed_geometry)dst.encoded_sizes[page]=units;
             dst.mark_resident(page,slot,units);
             copies.push_back({src.offsets[old],slot,units});
         }
