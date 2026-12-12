@@ -829,12 +829,12 @@ namespace init
         const bool jungle_spawn = !benchmark &&
             std::string(MODEL_PATH).find("JungleRuins") != std::string::npos;
         if (jungle_spawn) {
-            spawn = {581.109253f, 21.304462f, -789.144287f};
+            spawn = {543.822876f, 10.704357f, -809.086304f};
             EXPLICIT_SPAWN = true;
         }
         float spawn_yaw = jungle_spawn ?
-            std::remainder(-784.722900f, 360.f) * 0.01745329252f : 0.f;
-        float spawn_pitch = jungle_spawn ? -25.324736f * 0.01745329252f : 0.f;
+            -270.300201f * 0.01745329252f : 0.f;
+        float spawn_pitch = jungle_spawn ? 3.093978f * 0.01745329252f : 0.f;
         bool spawn_rotation = jungle_spawn;
         if (const char *value = std::getenv("NANITE_START_ROTATION"); value && *value && !benchmark) {
             char *end = nullptr;
