@@ -305,13 +305,17 @@ namespace init
              world_bounds = WORLD_BOUNDS, cancelled = REGION_CANCEL, progress = LOAD_PROGRESS]() mutable {
                 const uint64_t process_budget=archive_path.empty()?0u:
                     nanite_detail::basic_budget_bytes("NANITE_BASIC_PROCESS_BUDGET_MIB");
-                auto last_memory_check=std::chrono::steady_clock::now()-std::chrono::seconds(1);
-                auto checkpoint = [cancelled,process_budget,&last_memory_check] {
+                // The checkpoint may outlive this worker through the
+                // imported scene. Retain its throttle state by value.
+                auto last_memory_check=std::make_shared<std::atomic<int64_t>>(-1000);
+                auto checkpoint = [cancelled,process_budget,last_memory_check] {
                     if (cancelled->load(std::memory_order_relaxed))
                         throw world_chunks::Cancelled{};
-                    const auto now=std::chrono::steady_clock::now();
-                    if(process_budget&&now-last_memory_check>=std::chrono::milliseconds(100)) {
-                        last_memory_check=now;
+                    if(!process_budget)return;
+                    const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    int64_t last=last_memory_check->load(std::memory_order_relaxed);
+                    if(now-last>=100&&last_memory_check->compare_exchange_strong(last,now,std::memory_order_relaxed)) {
                         const double footprint=loading::memory_mib();
                         if(footprint>0.&&footprint*1048576.>=double(process_budget))
                             throw std::runtime_error("Regional load exceeded NANITE_BASIC_PROCESS_BUDGET_MIB");

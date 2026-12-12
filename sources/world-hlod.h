@@ -11,7 +11,7 @@ constexpr size_t member_limit=262144u,tile_limit=4096u,triangle_limit=65536u;
 struct Tile {BasicCell cell;uint64_t first,count;};
 struct Header {
     uint64_t tag=magic,base_size{},base_stamp{},proxy_size{},proxy_stamp{};
-    uint32_t version=1u,factor{};
+    uint32_t version=2u,factor{};
     uint64_t tiles{},members{};
 };
 inline uint64_t stamp(const std::string &path) {
@@ -238,7 +238,7 @@ inline Plan select(const std::string &path,const BasicArchive &base,std::span<co
     Header header;
     std::ifstream in(manifest,std::ios::binary);
     in.read(reinterpret_cast<char *>(&header),sizeof(header));
-    if(!in||header.tag!=magic||header.version!=1u||
+    if(!in||header.tag!=magic||header.version!=2u||
         (header.factor!=2u&&header.factor!=4u&&header.factor!=8u)||
         header.tiles>tile_limit||header.members>member_limit||
         header.base_size!=base.mapping.size||header.base_stamp!=stamp(path)||
@@ -249,6 +249,8 @@ inline Plan select(const std::string &path,const BasicArchive &base,std::span<co
     in.read(reinterpret_cast<char *>(tiles.data()),std::streamsize(tiles.size()*sizeof(Tile)));
     in.read(reinterpret_cast<char *>(members.data()),std::streamsize(members.size()*sizeof(BasicHlodPlacementKey)));
     if(!in)return {};
+    if(!std::is_sorted(tiles.begin(),tiles.end(),[](const Tile &a,const Tile &b){return a.cell<b.cell;})||
+        std::adjacent_find(tiles.begin(),tiles.end(),[](const Tile &a,const Tile &b){return a.cell==b.cell;})!=tiles.end())return {};
     std::set<BasicCell> wanted;
     for(auto cell:active)wanted.insert(parent(cell,header.factor));
     auto suppressed=std::make_shared<std::set<BasicHlodPlacementKey>>();
@@ -272,8 +274,14 @@ inline Plan select(const std::string &path,const BasicArchive &base,std::span<co
                 for(uint z=0u;z<header.factor;++z)
                     if(!stream_cell_intersects({lo[0]+x,lo[1]+y,lo[2]+z},center,radius,axes)){valid=false;break;}
         if(!valid||tile.count>131072u-suppressed->size())continue;
+        // A manifest must never suppress an invalid base asset or reuse
+        // a placement in two simultaneously selected parent tiles.
+        for(size_t i=0u;i<tile.count;++i) {
+            const auto &key=members[tile.first+i];
+            if(key.mesh>=base.assets.size()||suppressed->count(key))return {};
+            suppressed->insert(key);
+        }
         result.cells.push_back(tile.cell);
-        for(size_t i=0u;i<tile.count;++i)suppressed->insert(members[tile.first+i]);
     }
     if(result.cells.empty())return {};
     // Reuse a live sidecar mapping across adjacent region generations.

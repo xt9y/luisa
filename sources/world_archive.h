@@ -572,10 +572,17 @@ namespace world_archive {
         }
         return q<=1.+1.e-12;
     }
-    using BasicHlodPlacementKey=std::pair<uint32_t,std::array<uint32_t,12>>;
+    struct BasicHlodPlacementKey {
+        uint32_t mesh{};
+        std::array<uint32_t,12> transform{};
+        bool operator<(const BasicHlodPlacementKey &b) const noexcept {
+            return mesh==b.mesh?transform<b.transform:mesh<b.mesh;
+        }
+    };
+    static_assert(std::is_trivially_copyable_v<BasicHlodPlacementKey>);
     inline BasicHlodPlacementKey basic_hlod_key(const ChunkInstance &p) {
         BasicHlodPlacementKey result{p.mesh,{}};
-        for(unsigned i=0u;i<12u;++i)result.second[i]=std::bit_cast<uint32_t>(p.transform[i]);
+        for(unsigned i=0u;i<12u;++i)result.transform[i]=std::bit_cast<uint32_t>(p.transform[i]);
         return result;
     }
     struct BasicSelection {
