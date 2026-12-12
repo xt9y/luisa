@@ -20,13 +20,13 @@ static auto acquire_basic_hierarchy_programs(lcompute::Device &gpu) {
             draws->write(i*4u+1u,0u);
         });
         auto reset_blocks=gpu.compile<1>([](BufferVar<uint> active_count,
-            BufferVar<uint> counts,BufferVar<uint> queue,UInt levels,UInt root_index) {
+            BufferVar<uint> counts,BufferVar<uint> queue,UInt levels,UInt root_index,UInt root_node) {
             UInt i=dispatch_id().x;
             if_(i>=levels,[&]{return_();});
             if_(i==0u,[&]{active_count->write(0u,0u);});
             Bool root=i==levels-1u;
             counts->write(i,cast<uint>(root));
-            if_(root,[&]{queue->write(root_index,root_index);});
+            if_(root,[&]{queue->write(root_index,root_node);});
         });
         auto prepare_hierarchy=gpu.compile<1>([](IndirectDispatchBufferVar args,
             BufferVar<uint> counts,UInt level) {
@@ -37,9 +37,9 @@ static auto acquire_basic_hierarchy_programs(lcompute::Device &gpu) {
             set_indirect_candidate_blocks64(args,count->read(0u));
         });
         auto cull=gpu.compile<2>([](BufferVar<uint> counts,BufferVar<uint> queue,
-            BufferVar<float4> bounds,BufferVar<uint2> metadata,
+            BufferVar<float4> bounds,BufferVar<uint2> metadata,BufferVar<uint> children,
             BufferVar<uint> active_count,BufferVar<uint> active,
-            UInt level,UInt first,UInt next_first,
+            Bool indexed,UInt level,UInt first,UInt next_first,
             Float4 eye,Float4 fwd,Float4 right,Float4 up,Float4 volume_center,Float4 volume_inv) {
             set_block_size(64u,1u,1u);
             UInt i=dispatch_id().x+dispatch_id().y*(65535u*64u);
@@ -54,7 +54,11 @@ static auto acquire_basic_hierarchy_programs(lcompute::Device &gpu) {
                 active->write(slot,meta.y);
             }).else_([&]{
                 UInt slot=counts->atomic(level-1u).fetch_add(meta.y);
-                for(auto j:dynamic_range(meta.y))queue->write(next_first+slot+j,meta.x+j);
+                for(auto j:dynamic_range(meta.y)) {
+                    UInt child=meta.x+j;
+                    if_(indexed,[&]{child=children->read(child);});
+                    queue->write(next_first+slot+j,child);
+                }
             });
         });
         return std::tuple{reset_draws,reset_blocks,prepare_hierarchy,prepare_visible,cull};

@@ -14155,10 +14155,12 @@ struct BasicFrameTargets {
 #include "nanite-basic-metadata.inl"
 #include "nanite-basic-scratch.inl"
 #include "nanite-basic-memory.inl"
+#include "nanite-basic-bvh-slots.inl"
 
 // Shared per-pixel visibility data
 struct Visibility {
     BasicGpuInventory inventory;
+    std::shared_ptr<const BasicBvhSlots> bvh_slots,previous_bvh_slots;
     std::shared_ptr<BasicMetadataCache> metadata;
     std::shared_ptr<const BasicMetadataCache> previous_metadata;
     std::shared_ptr<BasicScratch> scratch;
@@ -14185,6 +14187,7 @@ struct Visibility {
                uint pixels, uint shared_capacity = 0u,
                uint shared_transform_count = 0u,const Visibility *previous=nullptr,
                uint width=0u,uint height=0u) :
+        previous_bvh_slots(s.basic_flat&&previous?previous->bvh_slots:nullptr),
         metadata(s.basic_flat&&(env_enabled("NANITE_BASIC_RETAIN_METADATA")||
             env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES"))?
             std::make_shared<BasicMetadataCache>():nullptr),
@@ -17135,6 +17138,7 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
     std::fprintf(stderr,"[basic-memory] nominal GPU %.2f MiB across %zu resources (%zu unpriced indirect buffers)\n",
         double(vis.inventory.total)/1048576.,vis.inventory.resources.size(),vis.inventory.unknown);
     vis.previous_scratch.reset();
+    vis.previous_bvh_slots.reset();
     vis.previous_metadata.reset(); // no chain of retired metadata directories
     return [=, &stream = runtime_stream, &pages, &vis, sample_count=0u, sum_ms=0., max_ms=0.,
             history_valid=false,previous=nanite_camera{},request_epoch=0u,diagnostic_frame=0u]
@@ -17290,12 +17294,12 @@ setup_basic(const Scene &scene, lcompute::Device &gpu,
         }
         if(culling) {
             commands << reset_draws(draw_args,draw_count).dispatch(draw_count);
-            commands << reset_blocks(active_block_count,hierarchy_counts,hierarchy_queue,hierarchy_level_count,hierarchy_root).dispatch(hierarchy_level_count);
+            commands << reset_blocks(active_block_count,hierarchy_counts,hierarchy_queue,hierarchy_level_count,hierarchy_root,hierarchy_root_node).dispatch(hierarchy_level_count);
             for(uint level=hierarchy_level_count;level-- >0u;) {
                 const uint next_first=level?hierarchy_levels[level-1u].x:0u;
                 commands << prepare_hierarchy(hierarchy_dispatch,hierarchy_counts,level).dispatch(1u);
-                commands << cull_blocks(hierarchy_counts,hierarchy_queue,coarse_bounds,node_meta,active_block_count,active_blocks,
-                    level,hierarchy_levels[level].x,next_first,eye,fwd,right,up,volume_center,volume_inv)
+                commands << cull_blocks(hierarchy_counts,hierarchy_queue,coarse_bounds,node_meta,node_children,active_block_count,active_blocks,
+                    indexed_bvh,level,hierarchy_levels[level].x,next_first,eye,fwd,right,up,volume_center,volume_inv)
                     .dispatch(hierarchy_dispatch,0u,1u);
             }
             commands << prepare_visible_blocks(visible_dispatch,active_block_count).dispatch(1u);

@@ -133,13 +133,64 @@
     }
     if(prefix_bvh)std::fprintf(stderr,"[basic-bvh] fixed-prefix hierarchy: %zu levels, %zu nodes\n",
         hierarchy_levels.size(),node_bounds_cpu.size());
-    auto coarse_bounds=immutable_upload("coarse_bounds",node_bounds_cpu);
-    auto node_meta=immutable_upload("node_meta",node_meta_cpu);
-    // Each level owns a disjoint queue slice exactly as large as its
-    // node population. Unique parentage bounds all atomic reservations.
+    // Keep dense queue offsets separate from persistent node addresses.
+    // The full CPU topology is still built above; only the GPU storage
+    // layout is stabilized here. Candidate tables are published using the
+    // existing deferred metadata update protocol on the runtime stream.
     const uint hierarchy_level_count=narrow(hierarchy_levels.size());
     const uint hierarchy_root=hierarchy_levels.back().x;
-    auto hierarchy_queue=scratch_buffer.operator()<uint>("hierarchy_queue",node_bounds_cpu.size());
+    uint hierarchy_root_node=hierarchy_root;
+    const size_t hierarchy_node_count=node_bounds_cpu.size();
+    std::vector<uint> node_children_cpu;
+    bool indexed_bvh=false;
+    if(prefix_bvh&&vis.metadata&&env_enabled("NANITE_BASIC_INCREMENTAL_GPU_TABLES")&&
+        env_enabled("NANITE_BASIC_SPARSE_BVH")&&hierarchy_node_count<=BasicBvhSlots::limit) {
+        std::vector<BasicBvhSlots::Key> keys(hierarchy_node_count);
+        for(uint level=0u;level<hierarchy_level_count;++level) {
+            const auto range=hierarchy_levels[level];
+            for(uint j=0u;j<range.y;++j) {
+                const uint id=range.x+j;
+                const auto b=node_bounds_cpu[id];
+                keys[id]={level,std::bit_cast<uint32_t>(b.x),std::bit_cast<uint32_t>(b.y),
+                    std::bit_cast<uint32_t>(b.z),std::bit_cast<uint32_t>(b.w)};
+            }
+        }
+        std::vector<uint32_t> mapping;
+        size_t retained=0u;
+        auto slots=BasicBvhSlots::assign(keys,vis.previous_bvh_slots.get(),mapping,retained);
+        if(!slots.keys.empty()) {
+            const size_t capacity=slots.keys.size();
+            std::vector<float4> bounds(capacity,f4(0.f,0.f,0.f,0.f));
+            std::vector<uint2> meta(capacity,u2(INVALID,INVALID));
+            node_children_cpu.resize(capacity*8u,INVALID);
+            for(size_t id=0u;id<hierarchy_node_count;++id) {
+                const uint slot=mapping[id];
+                bounds[slot]=node_bounds_cpu[id];
+                const auto m=node_meta_cpu[id];
+                if(m.x==INVALID)meta[slot]=m;
+                else {
+                    require(m.y>0u&&m.y<=8u&&size_t(m.x)+m.y<=mapping.size(),
+                        "Invalid persistent BVH child range");
+                    const uint first=slot*8u;
+                    meta[slot]=u2(first,m.y);
+                    for(uint j=0u;j<m.y;++j)node_children_cpu[first+j]=mapping[m.x+j];
+                }
+            }
+            hierarchy_root_node=mapping[hierarchy_root];
+            node_bounds_cpu=std::move(bounds);
+            node_meta_cpu=std::move(meta);
+            vis.bvh_slots=std::make_shared<BasicBvhSlots>(std::move(slots));
+            indexed_bvh=true;
+            std::fprintf(stderr,"[basic-bvh-slots] %zu retained / %zu active nodes, %zu slots\n",
+                retained,hierarchy_node_count,capacity);
+        }
+    }
+    auto coarse_bounds=immutable_upload("coarse_bounds",node_bounds_cpu);
+    auto node_meta=immutable_upload("node_meta",node_meta_cpu);
+    auto node_children=immutable_upload("node_children",node_children_cpu);
+    // Each level owns a disjoint queue slice exactly as large as its
+    // node population. Unique parentage bounds all atomic reservations.
+    auto hierarchy_queue=scratch_buffer.operator()<uint>("hierarchy_queue",hierarchy_node_count);
     auto hierarchy_counts=scratch_buffer.operator()<uint>("hierarchy_counts",hierarchy_level_count);
     auto hierarchy_dispatch=scratch_indirect("hierarchy_dispatch");
     auto draw_base=immutable_upload("draw_base",draw_base_cpu);
@@ -543,7 +594,7 @@
         });
     });
     const auto visibility_resources=std::tuple{source_instances,instance_metadata,instance_bounds,transform_slots,
-        coarse_bounds,node_meta,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_args,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
+        coarse_bounds,node_meta,node_children,hierarchy_queue,hierarchy_counts,hierarchy_dispatch,draw_args,draw_base,block_ranges,active_blocks,active_block_count,visible_dispatch,deferred,mip_info,hzb,profile_counts,raster_profile_counts,raster_batch_meta,raster_batch_bounds,split_batches,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority,
         dag_kind,dag_group_meta,dag_group_bases,dag_group_order,dag_group_bounds,dag_group_errors,
         dag_parents,dag_draw_meta,dag_draw_bounds,dag_state,overflow_rank_dispatch};
