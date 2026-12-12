@@ -14124,6 +14124,26 @@ create_hardware_raster_shader(
     lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false,bool compact_basic=false,bool packed_basic=false,bool instance_slots=false)
 {
     using namespace lcompute;
+    // The native raster programs bind all scene buffers at launch time.
+    // Share an immutable program while any region still owns it; a weak
+    // cache never keeps a shader (or its device) alive after shutdown.
+    using ShaderKey=std::pair<lcompute::Device *,uint>;
+    static std::mutex shader_mutex;
+    static std::map<ShaderKey,std::weak_ptr<NativeRasterShader>> shader_cache;
+    const uint variant=uint(indirect_base_instance)|(uint(basic_cells)<<1u)|
+        (uint(basic_voxels)<<2u)|(uint(compact_basic)<<3u)|
+        (uint(packed_basic)<<4u)|(uint(instance_slots)<<5u);
+    std::unique_lock lock(shader_mutex);
+    for(auto it=shader_cache.begin();it!=shader_cache.end();) {
+        if(it->second.expired())it=shader_cache.erase(it);
+        else ++it;
+    }
+    const ShaderKey key{&gpu,variant};
+    if(auto it=shader_cache.find(key);it!=shader_cache.end())
+        if(auto program=it->second.lock()) {
+            std::fprintf(stderr,"[nanite] retained native raster shader variant %u\n",variant);
+            return program;
+        }
     std::string vertex_source = "#version 450\n#define NANITE_INDIRECT_BASE_INSTANCE ";
     vertex_source += indirect_base_instance ? "1\n" : "0\n";
     vertex_source += basic_cells ? "#define NANITE_BASIC_CELLS 1\n" : "#define NANITE_BASIC_CELLS 0\n";
@@ -14460,7 +14480,9 @@ void main() {
     if (!metadata.valid())
         throw std::runtime_error(
             "Nanite hardware raster shader could not be loaded");
-    return std::make_shared<NativeRasterShader>(*ext, std::move(metadata));
+    auto program=std::make_shared<NativeRasterShader>(*ext,std::move(metadata));
+    shader_cache[key]=program;
+    return program;
 }
 
 #if NANITE_DEBUG_TIMING
@@ -20564,7 +20586,12 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
             if(!units)continue;
             const uint slot=same_pool?src.offsets[old]:dst.allocate(units,true);
             if(slot==INVALID)continue;
-            if(same_pool)dst.virtual_lease->retain(slot,units);
+            // A repeated archive offset may appear in multiple local
+            // page records. Do not retain the same lease slot twice.
+            if(same_pool) {
+                if(dst.virtual_lease->owned.count(slot))continue;
+                dst.virtual_lease->retain(slot,units);
+            }
             // Do not copy stale view priorities. The new view's requests
             // will reprioritize retained detail or evict it as appropriate.
             if(dst.packed_geometry)dst.encoded_sizes[page]=units;
