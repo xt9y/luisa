@@ -1,0 +1,13 @@
+diff --git a/src/backends/vk/device.cpp b/src/backends/vk/device.cpp
+--- a/src/backends/vk/device.cpp
++++ b/src/backends/vk/device.cpp
+@@ -4224,4 +4224,9 @@
+ luisa::string Device::query(luisa::string_view property) noexcept {
++    // Both numeric operations and buffer atomics must have been enabled
++    // on this logical device, not merely supported by the physical GPU.
++    if (property == "vk_buffer_int64_atomics") {
++        return (_numeric_features.shader_int64 && _int64_atomic_features.shader_buffer_int64_atomics) ? "1" : "0";
++    }
+     // Plan P6.1: the 14 core Vulkan limits. Answered from the one capability
+     // record captured at creation, which is also what
+     // VulkanExtensionStatusExt::capability_status() reports, so a query answer and

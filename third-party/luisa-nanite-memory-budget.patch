@@ -1,0 +1,40 @@
+diff --git a/src/backends/vk/device.cpp b/src/backends/vk/device.cpp
+--- a/src/backends/vk/device.cpp
++++ b/src/backends/vk/device.cpp
+@@ -4228,5 +4228,36 @@
+         return (_numeric_features.shader_int64 && _int64_atomic_features.shader_buffer_int64_atomics) ? "1" : "0";
+     }
++    if (property == "vk_nanite_available_device_bytes") {
++        uint32_t count = 0u;
++        bool memory_budget = false;
++        if (vkEnumerateDeviceExtensionProperties(physical_device(), nullptr, &count, nullptr) == VK_SUCCESS) {
++            vstd::vector<VkExtensionProperties> extensions(count);
++            if (vkEnumerateDeviceExtensionProperties(physical_device(), nullptr, &count, extensions.data()) == VK_SUCCESS) {
++                for (uint32_t i = 0u; i < count; ++i) {
++                    if (luisa::string_view{extensions[i].extensionName} == VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) {
++                        memory_budget = true;
++                        break;
++                    }
++                }
++            }
++        }
++        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
++        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
++        VkPhysicalDeviceMemoryProperties2 props{};
++        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
++        props.pNext = memory_budget ? &budget : nullptr;
++        vkGetPhysicalDeviceMemoryProperties2(physical_device(), &props);
++        VmaBudget fallback[VK_MAX_MEMORY_HEAPS]{};
++        if (!memory_budget) vmaGetHeapBudgets(allocator().allocator(), fallback);
++        uint64_t available = 0u;
++        for (uint32_t i = 0u; i < props.memoryProperties.memoryHeapCount; ++i) {
++            if (!(props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
++            const uint64_t cap = memory_budget ? budget.heapBudget[i] : fallback[i].budget;
++            const uint64_t used = memory_budget ? budget.heapUsage[i] : fallback[i].usage;
++            if (cap > used && cap - used > available) available = cap - used;
++        }
++        return luisa::format("{}", available);
++    }
+     // Plan P6.1: the 14 core Vulkan limits. Answered from the one capability
+     // record captured at creation, which is also what
+     // VulkanExtensionStatusExt::capability_status() reports, so a query answer and

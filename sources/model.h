@@ -1,167 +1,59 @@
 #pragma once
-
 #include "sources/scene.h"
-
 #include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <stdexcept>
-#include <string>
-#include <utility>
 #include <vector>
 
 #define NANITE_IMPLEMENTATION
 #include <nanite.h>
 #undef NANITE_IMPLEMENTATION
-
 #define OPENUSD_IMPLEMENTATION
 #include <openusd.h>
 #undef OPENUSD_IMPLEMENTATION
 
-namespace model
-{
-    using NaniteScene = std::unique_ptr<nanite_scene, decltype(&nanite_scene_destroy)>;
-
-    static void check(int ok)
-    {
-        if (!ok) throw std::runtime_error(nanite_error());
-    }
-
-    class Scene
-    {
-    private:
-        std::string _path;
-        NaniteScene _nanite{nullptr, nanite_scene_destroy};
-
-        void _build_nanite()
-        {
-            if (_nanite) return;
-
-            float spatial_chunk_size = 2.0f;
-            if (const char *value = std::getenv(
-                    "NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
-                char *end = nullptr;
-                spatial_chunk_size = std::strtof(value, &end);
-                if (end == value || *end != '\0' ||
-                    !std::isfinite(spatial_chunk_size) ||
-                    spatial_chunk_size <= 0.0f)
-                    throw std::runtime_error(
-                        "NANITE_DEBUG_SPATIAL_CHUNK_SIZE must be a finite positive number");
+namespace model {
+using Scene = std::unique_ptr<nanite_scene, decltype(&nanite_scene_destroy)>;
+inline void check(bool ok) {
+    if (!ok) throw std::runtime_error(nanite_error());
+}
+inline Scene load_scene(const char *path) {
+    Scene result(nanite_scene_create_resident(), nanite_scene_destroy);
+    check(bool(result));
+    std::vector<uint32_t> meshes, assemblies;
+    // Synchronous import callbacks release raw mesh arrays immediately.
+    // The full model must be prepared before the renderer is created.
+    openusd::stream_scene_hierarchical(path,
+        [&](uint32_t id, scene::Mesh &&source, const scene::Material &material) {
+            if (id != meshes.size()) throw std::runtime_error("Invalid mesh ID");
+            nanite_mesh mesh{};
+            mesh.vertex_count = source.positions.size()/3u;
+            mesh.positions = source.positions.data();
+            mesh.normals = source.normals.empty()?nullptr:source.normals.data();
+            mesh.uvs = source.uvs.empty()?nullptr:source.uvs.data();
+            mesh.index_count = source.indices.size();
+            mesh.indices = source.indices.empty()?nullptr:source.indices.data();
+            mesh.material_id = source.material_id;
+            std::copy(material.base_color.begin(),material.base_color.end(),mesh.base_color);
+            auto cooked = nanite_add_mesh(result.get(),&mesh);
+            check(cooked != NANITE_INVALID_ID);
+            meshes.push_back(cooked);
+        }, [&](uint32_t id, const std::array<float,12> &m) {
+            check(nanite_add_resident_instance(result.get(),meshes.at(id),m.data()));
+        }, [&](uint32_t id, std::vector<openusd::AssemblyPart> &&source) {
+            if (id != assemblies.size()) throw std::runtime_error("Invalid assembly ID");
+            std::vector<nanite_assembly_part> parts(source.size());
+            for (size_t i=0;i<source.size();++i) {
+                parts[i].mesh_id=meshes.at(source[i].mesh_id);
+                std::copy(source[i].transform.begin(),source[i].transform.end(),parts[i].transform);
             }
-
-            NaniteScene built(nanite_scene_create(), nanite_scene_destroy);
-            check(bool(built));
-
-            std::vector<uint32_t> meshIds;
-            std::vector<uint32_t> assemblyIds;
-            uint64_t streamed_instances = 0u;
-            openusd::stream_scene_hierarchical(_path.c_str(),
-                [&](uint32_t source_id, scene::Mesh &&source,
-                    const scene::Material &material) {
-                if (source_id != meshIds.size())
-                    throw std::runtime_error(
-                        "USD streamed mesh IDs are not sequential");
-                nanite_mesh mesh{};
-                mesh.vertex_count = source.positions.size() / 3u;
-                mesh.positions = source.positions.data();
-                mesh.normals = source.normals.empty() ? nullptr : source.normals.data();
-                mesh.uvs = source.uvs.empty() ? nullptr : source.uvs.data();
-                mesh.index_count = source.indices.size();
-                mesh.indices = source.indices.empty() ? nullptr : source.indices.data();
-                mesh.material_id = source.material_id;
-                std::copy(material.base_color.begin(), material.base_color.end(),
-                          mesh.base_color);
-
-                uint32_t id = nanite_add_mesh(built.get(), &mesh);
-                check(id != NANITE_INVALID_ID);
-                meshIds.push_back(id);
-            }, [&](uint32_t source_mesh_id,
-                   const std::array<float, 12> &m) {
-                if (source_mesh_id >= meshIds.size())
-                    throw std::runtime_error(
-                        "USD importer produced an invalid streamed mesh reference");
-                const float transform[16] = {
-                    m[0], m[4], m[8], 0.f,
-                    m[1], m[5], m[9], 0.f,
-                    m[2], m[6], m[10], 0.f,
-                    m[3], m[7], m[11], 1.f};
-                check(nanite_add_spatial_instance(
-                    built.get(), meshIds[source_mesh_id], transform,
-                    spatial_chunk_size));
-                ++streamed_instances;
-            }, [&](uint32_t assembly_id,
-                   std::vector<openusd::AssemblyPart> &&source_parts) {
-                if (assembly_id != assemblyIds.size())
-                    throw std::runtime_error(
-                        "USD assembly IDs are not sequential");
-                std::vector<nanite_assembly_part> parts(source_parts.size());
-                for (size_t i = 0u; i < source_parts.size(); ++i) {
-                    const auto &source = source_parts[i];
-                    if (source.mesh_id >= meshIds.size())
-                        throw std::runtime_error(
-                            "USD assembly references an invalid streamed mesh");
-                    parts[i].mesh_id = meshIds[source.mesh_id];
-                    std::copy(source.transform.begin(),
-                              source.transform.end(), parts[i].transform);
-                }
-                const uint32_t id = nanite_add_assembly(
-                    built.get(), parts.data(), parts.size());
-                check(id != NANITE_INVALID_ID);
-                assemblyIds.push_back(id);
-            }, [&](uint32_t source_assembly_id,
-                   const std::array<float, 12> &m) {
-                if (source_assembly_id >= assemblyIds.size())
-                    throw std::runtime_error(
-                        "USD importer produced an invalid assembly reference");
-                const float transform[16] = {
-                    m[0], m[4], m[8], 0.f,
-                    m[1], m[5], m[9], 0.f,
-                    m[2], m[6], m[10], 0.f,
-                    m[3], m[7], m[11], 1.f};
-                check(nanite_add_spatial_assembly_instance(
-                    built.get(), assemblyIds[source_assembly_id],
-                    transform, spatial_chunk_size));
-                ++streamed_instances;
-            });
-            if (meshIds.empty() || streamed_instances == 0u)
-                throw std::runtime_error(
-                    "USD scene contains no supported mesh instances");
-            _nanite = std::move(built);
-            _path.clear();
-        }
-
-    public:
-        explicit Scene(std::string path) : _path(std::move(path)) {}
-        Scene(Scene &&) noexcept = default;
-        Scene &operator=(Scene &&) noexcept = default;
-        Scene(const Scene &) = delete;
-        Scene &operator=(const Scene &) = delete;
-
-        nanite_scene *get()
-        {
-            _build_nanite();
-            return _nanite.get();
-        }
-
-        void reset()
-        {
-            _nanite.reset();
-            _path.clear();
-        }
-    };
-
-    static void register_usd_plugins(const char *executable)
-    {
-        openusd::register_plugins(executable);
-    }
-
-    static Scene load_scene(const char *path)
-    {
-        if (!path || !*path)
-            throw std::runtime_error("A USD scene path is required");
-        return Scene(path);
-    }
+            auto cooked=nanite_add_assembly(result.get(),parts.data(),parts.size());
+            check(cooked!=NANITE_INVALID_ID);
+            assemblies.push_back(cooked);
+        }, [&](uint32_t id, const std::array<float,12> &m) {
+            check(nanite_add_resident_assembly_instance(result.get(),assemblies.at(id),m.data()));
+        });
+    check(nanite_prepare_scene(result.get()));
+    return result;
+}
 }

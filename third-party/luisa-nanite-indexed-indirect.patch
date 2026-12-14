@@ -1,0 +1,83 @@
+diff --git a/include/luisa/backends/ext/native_shader_ext.h b/include/luisa/backends/ext/native_shader_ext.h
+--- a/include/luisa/backends/ext/native_shader_ext.h
++++ b/include/luisa/backends/ext/native_shader_ext.h
+@@ -886,9 +886,12 @@
+                         MeshFormat const &mesh_format, Viewport viewport,
+                         const RasterState &raster_state,
+                         DepthBuffer const *dsv, Rtv const &...rtv) && noexcept {
+-        constexpr uint32_t command_size = 4u * sizeof(uint32_t);
+-        LUISA_ASSERT(scene.size() == 1u,
+-                     "A GPU-driven raster draw needs exactly one RasterMesh.");
++        LUISA_ASSERT(scene.size() == 1u,
++                     "A GPU-driven raster draw needs exactly one RasterMesh.");
++        const bool indexed = luisa::visit([]<typename T>(T const &) {
++            return !std::is_integral_v<T>;
++        }, scene.front().index());
++        const uint32_t command_size = (indexed ? 5u : 4u) * sizeof(uint32_t);
+         LUISA_ASSERT(draw_count != 0u,
+                      "A batched GPU-driven raster draw needs at least one command.");
+         LUISA_ASSERT(stride >= command_size && stride % alignof(uint32_t) == 0u,
+diff --git a/src/backends/vk/stream.cpp b/src/backends/vk/stream.cpp
+--- a/src/backends/vk/stream.cpp
++++ b/src/backends/vk/stream.cpp
+@@ -7284,28 +7284,38 @@
+                                     auto const &arguments = cmd->indirect_arguments();
+                                     auto buffer = reinterpret_cast<Buffer *>(
+                                         arguments.handle);
+-                                    before_draw();
+-                                    auto draw_count = cmd->indirect_draw_count();
+-                                    auto draw_stride = cmd->indirect_draw_stride();
+-                                    auto const &features = device()->enabled_features();
+-                                    auto max_draw_count = features.multiDrawIndirect == VK_TRUE
+-                                        ? device()->properties().limits.maxDrawIndirectCount
+-                                        : 1u;
+-                                    max_draw_count = std::max(max_draw_count, 1u);
+-                                    for (uint32_t first = 0u; first < draw_count;) {
+-                                        auto count = std::min(max_draw_count,
+-                                                              draw_count - first);
+-                                        if (count > 1u &&
+-                                            features.multiDrawIndirect != VK_TRUE) {
+-                                            count = 1u;
+-                                        }
+-                                        vkCmdDrawIndirect(
+-                                            _cmdbuffer, buffer->vk_buffer(),
+-                                            arguments.offset +
+-                                                VkDeviceSize(first) * draw_stride,
+-                                            count, draw_stride);
+-                                        first += count;
+-                                    }
++                                    const bool indexed = luisa::visit([&]<typename T>(T const &index) {
++                                        if constexpr (std::is_integral_v<T>) {
++                                            return false;
++                                        } else {
++                                            auto index_buffer = reinterpret_cast<Buffer *>(index.handle());
++                                            vkCmdBindIndexBuffer(_cmdbuffer, index_buffer->vk_buffer(),
++                                                index.offset_bytes(), VK_INDEX_TYPE_UINT32);
++                                            return true;
++                                        }
++                                    }, mesh.index());
++                                    before_draw();
++                                    auto draw_count = cmd->indirect_draw_count();
++                                    auto draw_stride = cmd->indirect_draw_stride();
++                                    auto const &features = device()->enabled_features();
++                                    auto max_draw_count = features.multiDrawIndirect == VK_TRUE
++                                        ? device()->properties().limits.maxDrawIndirectCount
++                                        : 1u;
++                                    max_draw_count = std::max(max_draw_count, 1u);
++                                    for (uint32_t first = 0u; first < draw_count;) {
++                                        auto count = std::min(max_draw_count,
++                                                              draw_count - first);
++                                        if (count > 1u &&
++                                            features.multiDrawIndirect != VK_TRUE) {
++                                            count = 1u;
++                                        }
++                                        const auto offset = arguments.offset + VkDeviceSize(first) * draw_stride;
++                                        if (indexed)
++                                            vkCmdDrawIndexedIndirect(_cmdbuffer, buffer->vk_buffer(), offset, count, draw_stride);
++                                        else
++                                            vkCmdDrawIndirect(_cmdbuffer, buffer->vk_buffer(), offset, count, draw_stride);
++                                        first += count;
++                                    }
+                                 } else {
+                                     luisa::visit([&]<typename T>(T const &t) {
+                                         if constexpr (std::is_integral_v<T>) {

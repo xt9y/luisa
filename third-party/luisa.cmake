@@ -28,16 +28,68 @@ endif()
 
 set(nanite_vk_patch
     "${root}/third-party/luisa-nanite-vulkan.patch")
+set(nanite_indexed_patch
+    "${root}/third-party/luisa-nanite-indexed-indirect.patch")
+# Check the incremental patch first because it modifies older patch hunks.
 execute_process(
-    COMMAND git apply --check --reverse "${nanite_vk_patch}"
+    COMMAND git apply --check --reverse "${nanite_indexed_patch}"
     WORKING_DIRECTORY "${source}"
-    RESULT_VARIABLE nanite_vk_patch_already_applied
+    RESULT_VARIABLE nanite_indexed_patch_already_applied
     OUTPUT_QUIET ERROR_QUIET)
-if(NOT nanite_vk_patch_already_applied EQUAL 0)
+if(NOT nanite_indexed_patch_already_applied EQUAL 0)
     execute_process(
-        COMMAND git apply "${nanite_vk_patch}"
+        COMMAND git apply --check --reverse "${nanite_vk_patch}"
+        WORKING_DIRECTORY "${source}"
+        RESULT_VARIABLE nanite_vk_patch_already_applied
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT nanite_vk_patch_already_applied EQUAL 0)
+        execute_process(
+            COMMAND git apply "${nanite_vk_patch}"
+            WORKING_DIRECTORY "${source}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+    execute_process(
+        COMMAND git apply "${nanite_indexed_patch}"
         WORKING_DIRECTORY "${source}"
         COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
+# Separate from the existing indirect-draw patch so already-patched
+# submodule worktrees can apply this correction without reverting local changes.
+set(nanite_visibility_patch
+    "${root}/third-party/luisa-nanite-visibility-preserve.patch")
+execute_process(
+    COMMAND git apply --check --reverse "${nanite_visibility_patch}"
+    WORKING_DIRECTORY "${source}"
+    RESULT_VARIABLE nanite_visibility_patch_already_applied
+    OUTPUT_QUIET ERROR_QUIET)
+if(NOT nanite_visibility_patch_already_applied EQUAL 0)
+    execute_process(
+        COMMAND git apply "${nanite_visibility_patch}"
+        WORKING_DIRECTORY "${source}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
+# The software visibility path uses 64-bit atomics only when the logical
+# Vulkan device explicitly attests both integer and buffer atomic features.
+set(nanite_atomic_patch "${root}/third-party/luisa-nanite-atomic-capability.patch")
+execute_process(
+    COMMAND git apply --check --reverse "${nanite_atomic_patch}"
+    WORKING_DIRECTORY "${source}"
+    RESULT_VARIABLE nanite_atomic_patch_already_applied
+    OUTPUT_QUIET ERROR_QUIET)
+if(NOT nanite_atomic_patch_already_applied EQUAL 0)
+    execute_process(
+        COMMAND git apply "${nanite_atomic_patch}"
+        WORKING_DIRECTORY "${source}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
+set(memory_patch "${root}/third-party/luisa-nanite-memory-budget.patch")
+execute_process(COMMAND git apply --check --reverse "${memory_patch}"
+    WORKING_DIRECTORY "${source}" RESULT_VARIABLE memory_applied OUTPUT_QUIET ERROR_QUIET)
+if(NOT memory_applied EQUAL 0)
+    execute_process(COMMAND git apply "${memory_patch}" WORKING_DIRECTORY "${source}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
 set(options

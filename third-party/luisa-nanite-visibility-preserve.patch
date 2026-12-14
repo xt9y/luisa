@@ -1,0 +1,48 @@
+diff --git a/src/backends/vk/raster_pipeline.cpp b/src/backends/vk/raster_pipeline.cpp
+--- a/src/backends/vk/raster_pipeline.cpp
++++ b/src/backends/vk/raster_pipeline.cpp
+@@ -60,11 +60,15 @@
+         auto tex = reinterpret_cast<Texture *>(i.handle);
+         a.format = Texture::to_vk_format(tex->format());
+         a.samples = VK_SAMPLE_COUNT_1_BIT;
+-        a.loadOp = color_attachment_load_op;
+-        a.storeOp = color_attachment_store_op;
+-        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+-        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+-        a.initialLayout = color_attachment_image_layout;
++        // Nanite's R32G32_UINT visibility attachment is cleared by compute,
++        // then incrementally updated by depth-tested indirect draws. Integer
++        // attachments cannot enable blending merely to request preservation.
++        const bool preserve_visibility = a.format == VK_FORMAT_R32G32_UINT;
++        a.loadOp = preserve_visibility ? VK_ATTACHMENT_LOAD_OP_LOAD : color_attachment_load_op;
++        a.storeOp = color_attachment_store_op;
++        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++        a.initialLayout = preserve_visibility ? VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL : color_attachment_image_layout;
+         a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+         auto &color_reference = color_references.emplace_back();
+         color_reference.attachment = attach_idx;
+diff --git a/src/backends/vk/resource_barrier.cpp b/src/backends/vk/resource_barrier.cpp
+--- a/src/backends/vk/resource_barrier.cpp
++++ b/src/backends/vk/resource_barrier.cpp
+@@ -43,13 +43,13 @@
+     VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,                           // kCopyAccelSrc
+     VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,                          // kCopyAccelDst
+     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,                             //kDepthRead
+-    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,                            //kDepthWrite
+-    VK_ACCESS_2_TRANSFER_WRITE_BIT,                                            //kDepthClear
+-    VK_ACCESS_2_TRANSFER_WRITE_BIT,                                            //kRenderTargetClear
+-    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,                                     // kIndirectArgs
+-    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,                                     //kVertexRead,
+-    VK_ACCESS_2_INDEX_READ_BIT,                                                //  kIndexRead,
+-    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,                                    //kRenderTarget
++    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, //kDepthWrite
++    VK_ACCESS_2_TRANSFER_WRITE_BIT,                                            //kDepthClear
++    VK_ACCESS_2_TRANSFER_WRITE_BIT,                                            //kRenderTargetClear
++    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,                                     // kIndirectArgs
++    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,                                     //kVertexRead,
++    VK_ACCESS_2_INDEX_READ_BIT,                                                //  kIndexRead,
++    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, //kRenderTarget
+     VK_ACCESS_2_SHADER_READ_BIT,                                               //kAccelInstanceBuffer
+     VK_ACCESS_2_SHADER_READ_BIT,                                               // kRasterRead
+     VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,                           // kRasterAccelRead,
