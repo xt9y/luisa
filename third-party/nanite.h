@@ -32192,7 +32192,7 @@ nanite_renderer *nanite_create_reusing(nanite_scene *scene, void *device,
                 "Invalid world chunk size");
         if (!nanite_prepare_scene(scene))
             throw std::runtime_error(nanite_error());
-        ResidentBudgetScope resident_budget(resident?resident_gpu_budget(*static_cast<lcompute::Device *>(device)):0u);
+        ResidentBudgetScope resident_budget_scope(resident?resident_gpu_budget(*static_cast<lcompute::Device *>(device)):0u);
         if(resident) {
             shared=false;
             uint64_t bytes=0;
