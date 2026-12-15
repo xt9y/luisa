@@ -3,6 +3,7 @@
 #include "sources/cubemap.h"
 #include "sources/cam.h"
 #include <cstdint>
+#include <chrono>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
@@ -21,6 +22,7 @@ struct Shader
     const char *name = nullptr;
     luisa::compute::Image<float> viewport_image;
     uint64_t viewport_texture = 0;
+    uint64_t revision = UINT64_MAX;
     luisa::compute::Shader2D<luisa::compute::Image<float>, Args...> viewport_shader;
 
     template<typename... Values>
@@ -137,6 +139,12 @@ namespace renderer
     static uint32_t FRAME_LIMIT = 0;
     static std::optional<nanite_camera> LAST_VIEW;
     static float LAST_LOD = -1.f;
+    static uint64_t VISIBILITY_REVISION=0u,COLOR_REVISION=0u,MOVING_FRAMES=0u;
+    static uint32_t PROFILE_INTERVAL=0u;
+    static bool PROFILE_FRAME=false;
+    using Clock=std::chrono::steady_clock;
+    static Clock::time_point PRESENT_BEGIN;
+    static double NANITE_MS=0.,SHADING_MS=0.;
 
     static void update()
     {
@@ -161,10 +169,23 @@ namespace renderer
 
         // The entire scene is resident and immutable. Keep the primary
         // visibility stable while exact reflection strips are restored.
-        if (changed || FRAME_LIMIT)
+        PROFILE_FRAME=changed&&PROFILE_INTERVAL&&++MOVING_FRAMES%PROFILE_INTERVAL==0u;
+        if(PROFILE_FRAME)init::STREAM.synchronize();
+        auto started=Clock::now();
+        if (changed || FRAME_LIMIT) {
             model::check(nanite_render(init::NANITE->renderer, &view));
+            ++VISIBILITY_REVISION;
+        }
+        if(PROFILE_FRAME)init::STREAM.synchronize();
+        auto shaded_begin=Clock::now();
 
-        init::CUBEMAP->render(init::STREAM, view, changed);
+        if(init::CUBEMAP->render(init::STREAM,view,changed,PROFILE_FRAME))++COLOR_REVISION;
+        if(PROFILE_FRAME) {
+            init::STREAM.synchronize();
+            PRESENT_BEGIN=Clock::now();
+            NANITE_MS=std::chrono::duration<double,std::milli>(shaded_begin-started).count();
+            SHADING_MS=std::chrono::duration<double,std::milli>(PRESENT_BEGIN-shaded_begin).count();
+        }
         LAST_VIEW = view;
         LAST_LOD = init::NANITE->config.lod_pixels;
 
@@ -195,7 +216,14 @@ namespace renderer
 
             if (ImGui::Begin(shader.name))
             {
-                init::STREAM << shader.dispatch();
+                // Retain already generated viewport images until their source changes.
+                // A collapsed window catches up on the next visible frame.
+                auto index=&shader-init::SHADERS;
+                uint64_t revision=index==1||index==2?VISIBILITY_REVISION:COLOR_REVISION;
+                if(index>3||shader.revision!=revision) {
+                    init::STREAM << shader.dispatch();
+                    shader.revision=revision;
+                }
                 image(shader);
             }
 
@@ -395,6 +423,7 @@ int main(int argc, char **argv)
         if (!init::MODEL_PATH || !*init::MODEL_PATH) abort();
 
         renderer::FRAME_LIMIT = init::env_uint("NANITE_BENCHMARK_FRAMES", 0u, 1u, UINT32_MAX);
+        renderer::PROFILE_INTERVAL=init::env_uint("LUISA_MOVING_PROFILE",0u,1u,UINT32_MAX);
         luisa::log_level_warning();
 
         init::luisa(argv);
@@ -413,6 +442,12 @@ int main(int argc, char **argv)
             renderer::imgui();
 
             init::WINDOW->render_frame();
+            if(renderer::PROFILE_FRAME) {
+                init::STREAM.synchronize();
+                double present=std::chrono::duration<double,std::milli>(renderer::Clock::now()-renderer::PRESENT_BEGIN).count();
+                std::fprintf(stderr,"[moving-frame] Nanite %.3f ms | shading %.3f ms | UI/presentation %.3f ms\n",
+                    renderer::NANITE_MS,renderer::SHADING_MS,present);
+            }
             ++renderer::FRAME;
         }
 
