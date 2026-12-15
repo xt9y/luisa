@@ -24617,7 +24617,31 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         raster_cluster_count+=d.cluster_count;
         ++planned_raster_count;
     }
-    const bool cluster_visibility=env_enabled("NANITE_CLUSTER_VISIBILITY")&&
+    // For a small immutable resident scene the fixed cost of cluster
+    // compaction and HZB recovery outweighs the saved raster work.
+    // Count expanded source triangles (not just unique mesh triangles).
+    constexpr uint64_t small_triangle_limit=32768u;
+    uint64_t small_source_triangles=0u;
+    bool single_cut=scene.basic_dag_groups.empty();
+    bool small_resident=scene.basic_resident_only&&planned_raster_count<=128u&&
+        !std::getenv("NANITE_CLUSTER_VISIBILITY")&&!std::getenv("NANITE_BASIC_COMPACT_RASTER")&&
+        !std::getenv("NANITE_BASIC_NO_HZB")&&!env_enabled("NANITE_BASIC_REFERENCE")&&
+        !env_enabled("NANITE_BASIC_FORCE_FULL_SCHEDULER");
+    if(small_resident)for(size_t i=0u;i<scene.basic_draws.size();++i) {
+        const auto &d=scene.basic_draws[i];
+        if(d.source_draw!=i||d.cut_count!=1u||d.adaptive_source||d.dag_group!=INVALID||d.kind!=0u)
+            single_cut=false;
+        if(d.source_draw!=i)continue;
+        if(d.triangles>small_triangle_limit||d.instances.size()>small_triangle_limit||
+            d.triangles*d.instances.size()>small_triangle_limit-small_source_triangles) {
+            small_resident=false;break;
+        }
+        small_source_triangles+=d.triangles*d.instances.size();
+    }
+    const bool direct_resident=small_resident&&single_cut;
+    if(small_resident)std::fprintf(stderr,"[basic-small-resident] %llu source triangles; %s; no HZB recovery\n",
+        (unsigned long long)small_source_triangles,direct_resident?"immutable direct raster":"LOD selection + direct raster");
+    const bool cluster_visibility=!small_resident&&env_enabled("NANITE_CLUSTER_VISIBILITY")&&
         !env_enabled("NANITE_BASIC_REFERENCE")&&scene.basic_cluster_bound_count()==record_count;
     // Admission mirrors the later compact/direct-DAG predicates. This
     // path uses tagged raster records only for the conventional overflow
@@ -24646,7 +24670,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     // The visibility pass overwrites every live instance-list entry before
     // publishing its count. The cluster-addressed path has no immutable
     // triangle lookup appended to this arena, so it needs no host seed.
-    const bool gpu_owned_draws=env_enabled("NANITE_BASIC_GPU_OWNED_DRAW_LISTS")&&
+    const bool gpu_owned_draws=!direct_resident&&env_enabled("NANITE_BASIC_GPU_OWNED_DRAW_LISTS")&&
         !env_enabled("NANITE_BASIC_REFERENCE");
     const bool gpu_owned_instances=gpu_owned_draws&&cluster_address_fallback;
     // Identity-mapped initial instances already are physical IDs.
@@ -25230,7 +25254,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     // Extra instance-list storage and draw fanout are strictly bounded.
     // Replacement visibility path: retain source cut lists only;
     // cluster work is generated on GPU, not copied per raster split.
-    const bool cluster_batching=!cluster_visibility&&!env_enabled("NANITE_BASIC_REFERENCE")&&
+    const bool cluster_batching=!small_resident&&!cluster_visibility&&!env_enabled("NANITE_BASIC_REFERENCE")&&
         !env_enabled("NANITE_BASIC_NO_CLUSTER_CULL")&&
         scene.basic_cluster_bound_count()==record_count;
     constexpr uint extra_draw_limit=2048u;
@@ -27076,8 +27100,8 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         cut_counts,cut_errors,cut_kinds,instance_scales,cut_pages,cut_ranges,cut_ready,cut_priority,
         dag_kind,dag_group_meta,dag_group_bases,dag_group_order,dag_group_bounds,dag_group_errors,
         dag_parents,dag_draw_meta,dag_draw_bounds,dag_state,dag_work_count,dag_work_queue,dag_work_dispatch,overflow_rank_dispatch,fused_dag_sources,fused_dag_groups,fused_dag_external};
-    const bool culling=!env_enabled("NANITE_BASIC_REFERENCE");
-    const bool occlusion=culling&&!env_enabled("NANITE_BASIC_NO_HZB");
+    const bool culling=!direct_resident&&!env_enabled("NANITE_BASIC_REFERENCE");
+    const bool occlusion=culling&&!small_resident&&!env_enabled("NANITE_BASIC_NO_HZB");
     const bool detail_selection=culling&&!env_enabled("NANITE_BASIC_NO_LOD");
 
 // ---- end nanite-basic-visibility.inl ----
@@ -27675,7 +27699,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     // A soft workload target, never a hard geometry drop. The requested
     // projected error is the finest allowed cut; explicit zero disables
     // adaptation, and reference/strict-LOD modes stay unchanged.
-    const bool adaptive_default=detail_selection&&env_enabled("NANITE_CLUSTER_NEXT")&&
+    const bool adaptive_default=detail_selection&&!small_resident&&env_enabled("NANITE_CLUSTER_NEXT")&&
         !env_enabled("NANITE_STRICT_LOD")&&!env_enabled("NANITE_BASIC_REFERENCE");
     uint64_t triangle_budget=adaptive_default?4000000u:0u;
     if(const char *v=std::getenv("NANITE_BASIC_TRIANGLE_BUDGET");v&&*v) {
