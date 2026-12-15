@@ -376,9 +376,10 @@ namespace cubemap
     struct Geometry
     {
         struct Item { F3 lo, hi; U value, count, child; };
-        std::vector<F4> boxes;
+        static constexpr U TRIANGLES_PER_BOX=8u;
+        std::vector<F4> boxes,triangle_boxes;
         std::vector<I4> nodes;
-        Buffer<F4> bounds;
+        Buffer<F4> bounds,triangle_bounds;
         Buffer<I4> metadata;
         U root = 0u;
         F3 lo, hi;
@@ -394,43 +395,100 @@ namespace cubemap
         static F3 lower(F3 a, F3 b) { return f3(std::min(a.x,b.x),std::min(a.y,b.y),std::min(a.z,b.z)); }
         static F3 upper(F3 a, F3 b) { return f3(std::max(a.x,b.x),std::max(a.y,b.y),std::max(a.z,b.z)); }
 
-        U build(std::vector<Item> &items, size_t first, size_t end)
+        static float area(F3 lo,F3 hi)
         {
-            U id = U(nodes.size());
-            if (nodes.size() >= INVALID-1u) throw std::runtime_error("Cubemap node capacity exceeded");
-            nodes.emplace_back();
-            boxes.resize(boxes.size()+2u);
-            auto a = items[first].lo, b = items[first].hi;
-            for (size_t i = first+1u; i<end; ++i)
-            {
-                a = lower(a, items[i].lo); b = upper(b, items[i].hi);
+            auto d=hi-lo;
+            return d.x*d.y+d.y*d.z+d.z*d.x;
+        }
+
+        static Item padded(F3 lo,F3 hi,U value,U count,U child)
+        {
+            float eps=std::max(1e-5f,1e-6f*std::max({std::abs(lo.x),std::abs(lo.y),std::abs(lo.z),
+                std::abs(hi.x),std::abs(hi.y),std::abs(hi.z)}));
+            auto pad=f3(eps,eps,eps);
+            return {lo-pad,hi+pad,value,count,child};
+        }
+
+        // Binned SAH over the existing local clusters and world placements.
+        // Fall back to a balanced median for coincident or degenerate bounds.
+        U build(std::vector<Item> &items,size_t first,size_t end)
+        {
+            U id=U(nodes.size());
+            if(nodes.size()>=INVALID-1u)throw std::runtime_error("Cubemap node capacity exceeded");
+            nodes.emplace_back();boxes.resize(boxes.size()+2u);
+            auto a=items[first].lo,b=items[first].hi;
+            auto ca=(a+b)*.5f,cb=ca;
+            for(size_t i=first+1u;i<end;++i) {
+                a=lower(a,items[i].lo);b=upper(b,items[i].hi);
+                auto c=(items[i].lo+items[i].hi)*.5f;
+                ca=lower(ca,c);cb=upper(cb,c);
             }
-            boxes[2u*id] = luisa::make_float4(a.x,a.y,a.z,0.f);
-            boxes[2u*id+1u] = luisa::make_float4(b.x,b.y,b.z,0.f);
-            if (end-first == 1u)
-            {
-                const auto &v = items[first];
-                nodes[id] = luisa::make_uint4(id+1u,v.value,v.count,v.child);
+            boxes[2u*id]=luisa::make_float4(a.x,a.y,a.z,0.f);
+            boxes[2u*id+1u]=luisa::make_float4(b.x,b.y,b.z,0.f);
+            if(end-first==1u) {
+                const auto &v=items[first];
+                nodes[id]=luisa::make_uint4(id+1u,v.value,v.count,v.child);
+                return id;
             }
-            else
-            {
-                auto d = b-a;
-                U axis = d.x>=d.y && d.x>=d.z ? 0u : d.y>=d.z ? 1u : 2u;
-                size_t mid = first+(end-first)/2u;
-                std::nth_element(items.begin()+first,items.begin()+mid,items.begin()+end,[axis](const Item &x,const Item &y) {
-                    return x.lo[axis]+x.hi[axis] < y.lo[axis]+y.hi[axis];
+            constexpr U BINS=8u;
+            struct Bin {
+                F3 lo=f3(INFINITY,INFINITY,INFINITY),hi=f3(-INFINITY,-INFINITY,-INFINITY);
+                size_t count=0u;
+            };
+            auto join=[](Bin &a,const Bin &b){
+                if(b.count){a.lo=lower(a.lo,b.lo);a.hi=upper(a.hi,b.hi);a.count+=b.count;}
+            };
+            auto d=cb-ca;
+            float best=INFINITY;U best_axis=0u,best_split=0u;
+            auto bucket=[&](const Item &v,U axis){
+                return std::min(BINS-1u,U(std::clamp(((v.lo[axis]+v.hi[axis])*.5f-ca[axis])/d[axis],0.f,1.f)*float(BINS)));
+            };
+            // Small ranges are already cheap and balanced.
+            if(end-first>4u)for(U axis=0u;axis<3u;++axis) {
+                if(!(d[axis]>1e-12f))continue;
+                std::array<Bin,BINS> bins{},suffix{};
+                for(size_t i=first;i<end;++i) {
+                    auto &v=bins[bucket(items[i],axis)];
+                    v.lo=lower(v.lo,items[i].lo);v.hi=upper(v.hi,items[i].hi);++v.count;
+                }
+                Bin right{};
+                for(U k=BINS;k-->0u;){join(right,bins[k]);suffix[k]=right;}
+                Bin left{};
+                for(U k=0u;k+1u<BINS;++k) {
+                    join(left,bins[k]);const auto &r=suffix[k+1u];
+                    if(!left.count||!r.count)continue;
+                    float cost=area(left.lo,left.hi)*float(left.count)+area(r.lo,r.hi)*float(r.count);
+                    if(cost<best){best=cost;best_axis=axis;best_split=k;}
+                }
+            }
+            size_t mid=first;
+            if(std::isfinite(best))
+                mid=size_t(std::partition(items.begin()+first,items.begin()+end,[&](const Item &v){
+                    return bucket(v,best_axis)<=best_split;
+                })-items.begin());
+            // Avoid pathological recursion from very unbalanced SAH splits.
+            if(mid<=first+(end-first)/16u||mid>=end-(end-first)/16u) {
+                U axis=d.x>=d.y&&d.x>=d.z?0u:d.y>=d.z?1u:2u;
+                mid=first+(end-first)/2u;
+                std::nth_element(items.begin()+first,items.begin()+mid,items.begin()+end,[axis](const Item &x,const Item &y){
+                    return x.lo[axis]+x.hi[axis]<y.lo[axis]+y.hi[axis];
                 });
-                build(items, first, mid);
-                build(items, mid, end);
-                nodes[id] = luisa::make_uint4(U(nodes.size()),0u,0u,0u);
             }
+            build(items,first,mid);build(items,mid,end);
+            nodes[id]=luisa::make_uint4(U(nodes.size()),0u,0u,0u);
             return id;
         }
 
-        static Item item(F4 b, U value, U count, U child)
+        static Item placement(const nanite_detail::Scene &scene,U logical,U physical,U blas,F3 lo,F3 hi)
         {
-            float r = b.w+std::max(1e-5f,1e-6f*std::max({std::abs(b.x),std::abs(b.y),std::abs(b.z),b.w}));
-            return {f3(b.x-r,b.y-r,b.z-r),f3(b.x+r,b.y+r,b.z+r),value,count,child};
+            auto center=(lo+hi)*.5f,extent=(hi-lo)*.5f;
+            auto p=point(scene,logical,center);
+            F3 e=f3(0.f,0.f,0.f);
+            for(U axis=0u;axis<3u;++axis) {
+                auto row=scene.instance_transform(logical,axis);
+                e[axis]=std::abs(row.x)*extent.x+std::abs(row.y)*extent.y+std::abs(row.z)*extent.z;
+            }
+            return padded(p-e,p+e,physical,1u,blas);
         }
 
         void sky_sample(F3 p, F3 n)
@@ -463,8 +521,13 @@ namespace cubemap
                 if (!d.instances.empty() && d.cluster_level==0u)
                     pairs += uint64_t(d.instances.size())*d.cluster_count;
             uint64_t stride = std::max<uint64_t>(1u, (pairs+131071u)/131072u), sequence = 0u;
-            U cached_page = INVALID;
+            U cached_page=INVALID,cached_cluster=INVALID;
             std::vector<U> words;
+            std::array<F3,LANES> positions{};
+            // Optional bounds are metadata only; cap their memory cost.
+            const uint64_t budget=nanite_detail::basic_gpu_resident_budget_bytes();
+            const uint64_t spare=budget?(binding.vis.inventory.total<budget?budget-binding.vis.inventory.total:0u):256u*1048576u;
+            const size_t max_triangle_words=size_t(std::min<uint64_t>(32u*1048576u,spare/8u)/sizeof(F4));
             std::array<double,4> scores{INFINITY,INFINITY,INFINITY,INFINITY};
             std::array<float,4> luminances{};
             double total = 0.;
@@ -476,28 +539,47 @@ namespace cubemap
                     auto decoded = nanite_detail::decode_geometry_page(scene.pages[page], true);
                     words.resize(decoded.size()*4u);
                     std::memcpy(words.data(), decoded.data(), words.size()*sizeof(U));
-                    cached_page = page;
+                    cached_page=page;cached_cluster=INVALID;
                 }
-                auto read = [&](U k,U i) { return nanite_packed::decode_channel(words,cluster,k,i); };
-                U indices = read(3u,t);
-                std::array<F3,3> result;
-                for (U j=0u;j<3u;++j)
-                {
-                    U v=(indices>>(8u*j))&255u;
-                    result[j]=f3(std::bit_cast<float>(read(0u,v)),std::bit_cast<float>(read(1u,v)),std::bit_cast<float>(read(2u,v)));
+                auto read=[&](U k,U i){return nanite_packed::decode_channel(words,cluster,k,i);};
+                if(cached_cluster!=cluster) {
+                    for(U i=0u;i<LANES;++i)positions[i]=f3(std::bit_cast<float>(read(0u,i)),
+                        std::bit_cast<float>(read(1u,i)),std::bit_cast<float>(read(2u,i)));
+                    cached_cluster=cluster;
                 }
-                return result;
+                U indices=read(3u,t);
+                return std::array<F3,3>{positions[indices&127u],positions[(indices>>8u)&127u],positions[(indices>>16u)&127u]};
             };
             for (const auto &d:scene.basic_draws)
             {
                 if (d.instances.empty() || d.cluster_level != 0u) continue;
                 clusters.clear(); clusters.reserve(d.cluster_count);
-                for (U k=0u;k<d.cluster_count;++k)
-                    clusters.push_back(item(scene.cluster_local_bound(d,k),d.first_cluster+k,scene.cluster_information(d,k).x,0u));
-                if (clusters.empty()) continue;
+                for(U k=0u;k<d.cluster_count;++k) {
+                    auto rec=scene.cluster_record(d,k);
+                    U count=scene.cluster_information(d,k).x;
+                    if(!count)continue;
+                    U groups=(count+TRIANGLES_PER_BOX-1u)/TRIANGLES_PER_BOX;
+                    bool sub=groups>1u&&triangle_boxes.size()+size_t(groups)*2u<=max_triangle_words;
+                    U offset=sub?U(triangle_boxes.size()):INVALID;
+                    F3 lo=f3(INFINITY,INFINITY,INFINITY),hi=f3(-INFINITY,-INFINITY,-INFINITY);
+                    for(U g=0u;g<groups;++g) {
+                        F3 a=f3(INFINITY,INFINITY,INFINITY),b=f3(-INFINITY,-INFINITY,-INFINITY);
+                        for(U t=g*TRIANGLES_PER_BOX;t<std::min(count,(g+1u)*TRIANGLES_PER_BOX);++t)
+                            for(auto p:triangle(rec.x,rec.y,t)){a=lower(a,p);b=upper(b,p);}
+                        lo=lower(lo,a);hi=upper(hi,b);
+                        if(sub) {
+                            auto bound=padded(a,b,0u,0u,0u);
+                            triangle_boxes.push_back(luisa::make_float4(bound.lo.x,bound.lo.y,bound.lo.z,0.f));
+                            triangle_boxes.push_back(luisa::make_float4(bound.hi.x,bound.hi.y,bound.hi.z,0.f));
+                        }
+                    }
+                    clusters.push_back(padded(lo,hi,d.first_cluster+k,count,offset));
+                }
+                if(clusters.empty())continue;
                 U blas=build(clusters,0u,clusters.size());
-                for (U logical:d.instances)
-                    placements.push_back(item(scene.instance_bound(logical),binding.vis.physical_instance_slot(logical),1u,blas));
+                auto local_lo=xyz(boxes[blas*2u]),local_hi=xyz(boxes[blas*2u+1u]);
+                for(U logical:d.instances)
+                    placements.push_back(placement(scene,logical,binding.vis.physical_instance_slot(logical),blas,local_lo,local_hi));
                 const auto material = d.cluster_material;
                 F3 emission=f3(0.f,0.f,0.f);
                 if (material<materials.size())
@@ -566,17 +648,26 @@ namespace cubemap
                 }
             }
             sky_count=U(sky_points.size()/2u);
-            const uint64_t extra=uint64_t(boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4)+
+            const uint64_t extra=uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4)+
                 uint64_t(sky_cells.size())*sizeof(U)+uint64_t(sky_points.size())*sizeof(F4);
-            const uint64_t budget=nanite_detail::basic_gpu_resident_budget_bytes();
-            if (budget && (binding.vis.inventory.total>budget || extra>budget-binding.vis.inventory.total))
+            if(budget&&binding.vis.inventory.total<=budget&&extra>budget-binding.vis.inventory.total&&!triangle_boxes.empty()) {
+                // Optional subcluster bounds may not prevent a resident scene
+                // from loading. Invalidate only the BLAS leaf offsets.
+                for(U i=0u;i<root;++i)if(nodes[i].z!=0u)nodes[i].w=INVALID;
+                std::vector<F4>().swap(triangle_boxes);
+            }
+            if (budget && (binding.vis.inventory.total>budget ||
+                uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4)+
+                uint64_t(sky_cells.size())*sizeof(U)+uint64_t(sky_points.size())*sizeof(F4)>budget-binding.vis.inventory.total))
                 throw std::runtime_error("Not enough free memory for Nanite cubemap traversal metadata");
             bounds=upload(gpu,stream,boxes);
+            triangle_bounds=upload(gpu,stream,triangle_boxes);
             metadata=upload(gpu,stream,nodes);
             sky_grid=upload(gpu,stream,sky_cells);
             sky_positions=upload(gpu,stream,sky_points);
             std::fprintf(stderr,"[cubemap] %zu shared-geometry BVH nodes, %zu instances, %u sky receivers, %u emitter samples\n",nodes.size(),placements.size(),sky_count,light_count);
-            std::vector<F4>().swap(boxes); std::vector<I4>().swap(nodes);
+            std::fprintf(stderr,"[cubemap] %.2f MiB optional tight triangle-group bounds\n",double(triangle_boxes.size()*sizeof(F4))/1048576.);
+            std::vector<F4>().swap(boxes); std::vector<F4>().swap(triangle_boxes); std::vector<I4>().swap(nodes);
             std::vector<U>().swap(sky_cells); std::vector<F4>().swap(sky_points);
         }
     };
@@ -607,7 +698,8 @@ namespace cubemap
                 if_(parallel[i],[&]{valid=valid&(origin[i]>=lo[i])&(origin[i]<=hi[i]);})
                 .else_([&]{
                     Float a=(lo[i]-origin[i])*inverse[i],b=(hi[i]-origin[i])*inverse[i];
-                    start=max(start,min(a,b));end=min(end,max(a,b));
+                    Float guard=max(abs(a),abs(b))*4e-7f;
+                    start=max(start,min(a,b)-guard);end=min(end,max(a,b)+guard);
                 });
             }
             return valid&(start<=end);
@@ -651,8 +743,9 @@ namespace cubemap
         Hit trace(Float3 origin,Float3 direction,Float limit,UInt receiver,UInt instance,UInt2 hint,Hint fallback=nullptr) const
         {
             Hit hit{UInt(INVALID),UInt(INVALID),limit};
+            UInt tested_id=INVALID,tested_slot=INVALID;
             auto triangle=[&](const Ray &ray,const Cluster &c,UInt local,UInt id,UInt slot){
-                if_((id!=receiver)|(slot!=instance),[&]{
+                if_(((id!=receiver)|(slot!=instance))&((id!=tested_id)|(slot!=tested_slot)),[&]{
                     Float t=ray.intersect(decoder.vertices(c,local),hit.distance);
                     if_(t<hit.distance,[&]{hit.distance=t;hit.id=id;hit.instance=slot;});
                 });
@@ -671,6 +764,7 @@ namespace cubemap
                 test_hint(hint);
                 if constexpr (!std::is_same_v<Hint,std::nullptr_t>)
                     if_(hit.id==INVALID,[&]{test_hint(fallback());});
+                tested_id=hit.id;tested_slot=hit.instance;
             }
             Ray world(origin,direction);
             UInt node=geometry.root,end=geometry.metadata->read(node).x;
@@ -694,11 +788,23 @@ namespace cubemap
                                         UInt page=decoder.table->read(rec.x);
                                         if_(page!=INVALID,[&]{
                                             auto c=decoder.cluster(page,rec.y);
-                                            for (auto t:dynamic_range(leaf.z))
-                                            {
-                                                triangle(ray,c,t,leaf.y*LANES+t,meta.y);
-                                                if constexpr (Any) if_(hit.id!=INVALID,[&]{break_();});
-                                            }
+                                            constexpr U N=Geometry::TRIANGLES_PER_BOX;
+                                            auto test_range=[&](UInt first,UInt end){
+                                                for(auto t:dynamic_range(first,end)) {
+                                                    triangle(ray,c,t,leaf.y*LANES+t,meta.y);
+                                                    if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                                                }
+                                            };
+                                            if_(leaf.w==INVALID,[&]{test_range(0u,leaf.z);}).else_([&]{
+                                                for(auto group:dynamic_range((leaf.z+N-1u)/N)) {
+                                                    UInt at=leaf.w+group*2u;
+                                                    if_(ray.box(geometry.triangle_bounds->read(at).xyz(),
+                                                        geometry.triangle_bounds->read(at+1u).xyz(),hit.distance),[&]{
+                                                        test_range(group*N,min((group+1u)*N,leaf.z));
+                                                    });
+                                                    if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                                                }
+                                            });
                                         });
                                         local=leaf.x;
                                     });
