@@ -164,14 +164,14 @@ namespace cubemap
             return vector(p)+make_float3(a.w,b.w,c.w);
         }
 
-        Float3 local_vector(Float3 p) const
+        Float3 local_vector(Float3 p,Float inverse_det) const
         {
-            return make_float3(dot(x, p), dot(y, p), dot(z, p))/det;
+            return make_float3(dot(x,p),dot(y,p),dot(z,p))*inverse_det;
         }
 
-        Float3 local_point(Float3 p) const
+        Float3 local_point(Float3 p,Float inverse_det) const
         {
-            return local_vector(p-make_float3(a.w, b.w, c.w));
+            return local_vector(p-make_float3(a.w,b.w,c.w),inverse_det);
         }
 
         Float3 normal(Float3 n) const
@@ -845,26 +845,29 @@ namespace cubemap
         Ray(Float3 o, Float3 d) : origin(o), direction(d), inverse(make_float3(0.f)), parallel(abs(d)<make_float3(1e-20f)),
             x(0u),y(0u),z(0u),sx(0.f),sy(0.f),sz(0.f)
         {
-            for (U a=0u;a<3u;++a) if_(!parallel[a],[&]{inverse[a]=1.f/d[a];});
+            for(U a=0u;a<3u;++a)inverse[a]=ite(parallel[a],0.f,1.f/ite(parallel[a],1.f,d[a]));
             if_(abs(d.y)>abs(d.x),[&]{z=1u;});
             if_(abs(d.z)>abs(d[z]),[&]{z=2u;});
             x=ite(z==2u,0u,z+1u); y=ite(x==2u,0u,x+1u);
             if_(d[z]<0.f,[&]{UInt q=x;x=y;y=q;});
-            sx=d[x]/d[z];sy=d[y]/d[z];sz=1.f/d[z];
+            sz=1.f/d[z];sx=d[x]*sz;sy=d[y]*sz;
         }
 
         Bool box(Float3 lo, Float3 hi, Float far_t) const
         {
-            Float start=0.f,end=far_t;Bool valid=true;
-            for (U i=0u;i<3u;++i)
-            {
-                if_(parallel[i],[&]{valid=valid&(origin[i]>=lo[i])&(origin[i]<=hi[i]);})
-                .else_([&]{
-                    Float a=(lo[i]-origin[i])*inverse[i],b=(hi[i]-origin[i])*inverse[i];
-                    Float guard=max(abs(a),abs(b))*4e-7f;
-                    start=max(start,min(a,b)-guard);end=min(end,max(a,b)+guard);
-                });
+            // Vector slab arithmetic; only a per-axis select for parallel
+            // rays. Avoid divergent control flow at every BVH node.
+            Float3 a=(lo-origin)*inverse,b=(hi-origin)*inverse;
+            Float3 guard=max(abs(a),abs(b))*4e-7f;
+            Float3 near_t=min(a,b)-guard,far_plane=max(a,b)+guard;
+            Bool valid=true;
+            for(U i=0u;i<3u;++i) {
+                valid=valid&(!parallel[i]|((origin[i]>=lo[i])&(origin[i]<=hi[i])));
+                near_t[i]=ite(parallel[i],0.f,near_t[i]);
+                far_plane[i]=ite(parallel[i],far_t,far_plane[i]);
             }
+            Float start=max(0.f,max(near_t.x,max(near_t.y,near_t.z)));
+            Float end=min(far_t,min(far_plane.x,min(far_plane.y,far_plane.z)));
             return valid&(start<=end);
         }
 
@@ -919,7 +922,8 @@ namespace cubemap
                     decoder.triangle(candidate.x,candidate.y,[&](const Cluster &c,UInt local,UInt){
                         auto m=decoder.transform(candidate.y);
                         if_(abs(m.det)>1e-20f,[&]{
-                            Ray ray(m.local_point(origin),m.local_vector(direction));
+                            Float inverse_det=1.f/m.det;
+                            Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
                             triangle(ray,c,decoder.position_channels(c),local,candidate.x,candidate.y);
                         });
                     });
@@ -939,7 +943,8 @@ namespace cubemap
                     if_(meta.z==0u,[&]{node+=1u;}).else_([&]{
                         auto m=decoder.transform(meta.y);
                         if_(abs(m.det)>1e-20f,[&]{
-                            Ray ray(m.local_point(origin),m.local_vector(direction));
+                            Float inverse_det=1.f/m.det;
+                            Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
                             UInt local=meta.w,stop=geometry.metadata->read(local).x;
                             loop([&]{
                                 if_(local>=stop,[&]{break_();});
