@@ -198,6 +198,10 @@ namespace cubemap
         const Buffer<U> &ids, &depth, &instances, &table;
         const Buffer<I4> &clusters, &info, &pool;
         const Buffer<F4> &transforms, &colors;
+        // A bounded immutable local-attribute cache. No world-space copies
+        // or instance expansion; larger scenes keep the packed decoder.
+        Buffer<I4> decoded;
+        bool use_decoded=false;
 
         explicit Decoder(nanite_renderer *renderer)
             : buffers(nanite_get_buffers(renderer)),
@@ -227,8 +231,9 @@ namespace cubemap
             return ite(component==0u,v.x,ite(component==1u,v.y,ite(component==2u,v.z,v.w)));
         }
 
-        Cluster cluster(UInt page, UInt local) const
+        Cluster cluster(UInt page,UInt local,UInt index) const
         {
+            if(use_decoded)return {index*NANITE_WORDS_PER_CLUSTER,Bool(true)};
             if (buffers.packed_pages)
             {
                 UInt address = page*4u+word(page*4u+1u+local);
@@ -239,6 +244,8 @@ namespace cubemap
 
         UInt channel(const Cluster &c, U k, UInt i) const
         {
+            if(use_decoded)
+                return decoded->read(c.address+(k/4u)*LANES+i)[k%4u];
             if (!buffers.packed_pages)
                 return pool->read(c.address+(k/4u)*LANES+i)[k%4u];
 
@@ -263,7 +270,7 @@ namespace cubemap
         // The three vertices share the compressed channel descriptor.
         UInt3 channel3(const Cluster &c, U k, UInt a, UInt b, UInt d) const
         {
-            if (!buffers.packed_pages)
+            if (use_decoded||!buffers.packed_pages)
                 return make_uint3(channel(c,k,a),channel(c,k,b),channel(c,k,d));
             UInt3 result=make_uint3(0u);
             if_(c.raw,[&]{
@@ -293,7 +300,7 @@ namespace cubemap
         PositionChannels position_channels(const Cluster &c) const
         {
             PositionChannels p{make_uint4(0u),make_uint4(0u),make_uint4(0u)};
-            if(buffers.packed_pages)if_(!c.raw,[&]{
+            if(!use_decoded&&buffers.packed_pages)if_(!c.raw,[&]{
                 for(U k=0u;k<4u;++k) {
                     UInt h=c.address+1u+k*3u;
                     p.base[k]=word(h);p.bits[k]=word(h+1u);p.payload[k]=c.address+word(h+2u);
@@ -334,7 +341,10 @@ namespace cubemap
             UInt ia=0u,ib=0u,ic=0u;
             UInt3 a=make_uint3(0u),b=make_uint3(0u),d=make_uint3(0u);
             auto indices=[&](UInt bits){ia=bits&255u;ib=(bits>>8u)&255u;ic=(bits>>16u)&255u;};
-            if(!buffers.packed_pages) {
+            if(use_decoded) {
+                indices(decoded->read(c.address+triangle).w);
+                a=decoded->read(c.address+ia).xyz();b=decoded->read(c.address+ib).xyz();d=decoded->read(c.address+ic).xyz();
+            }else if(!buffers.packed_pages) {
                 indices(pool->read(c.address+triangle).w);
                 a=pool->read(c.address+ia).xyz();b=pool->read(c.address+ib).xyz();d=pool->read(c.address+ic).xyz();
             }else{
@@ -356,6 +366,39 @@ namespace cubemap
         Vertices vertices(const Cluster &c,UInt triangle) const
         {
             return vertices(c,triangle,position_channels(c));
+        }
+
+        void prepare_cache(Device &gpu,Stream &stream,nanite_renderer *renderer)
+        {
+            // The source is resident and immutable for this entire renderer
+            // lifetime. Cap memory at 8 MiB and leave the large-scene path
+            // completely untouched. The cache is indexed by shared clusters.
+            if(!buffers.packed_pages||!buffers.cluster_capacity||std::getenv("LUISA_DISABLE_ATTRIBUTE_CACHE"))return;
+            const auto &binding=*renderer->generation->bindings;
+            if(!binding.scene->basic_resident_only)return;
+            uint64_t bytes=uint64_t(buffers.cluster_capacity)*NANITE_WORDS_PER_CLUSTER*sizeof(I4);
+            uint64_t budget=nanite_detail::basic_gpu_resident_budget_bytes();
+            if(bytes>8u*1048576u||(budget&&(binding.vis.inventory.total>=budget||
+                bytes>(budget-binding.vis.inventory.total)/16u)))return;
+            decoded=gpu.create_buffer<I4>(size_t(buffers.cluster_capacity)*NANITE_WORDS_PER_CLUSTER);
+            auto decode=gpu.compile<1>([&]{
+                UInt i=dispatch_id().x,index=i/LANES,lane=i%LANES;
+                auto record=clusters->read(index),meta=info->read(index);
+                UInt4 pos=make_uint4(0u),attr=make_uint4(0u);
+                if_((meta.x>0u)&(record.x<buffers.page_count),[&]{
+                    UInt page=table->read(record.x);
+                    if_(page!=INVALID,[&]{
+                        auto c=cluster(page,record.y,index);
+                        pos=make_uint4(channel(c,0u,lane),channel(c,1u,lane),channel(c,2u,lane),channel(c,3u,lane));
+                        attr=make_uint4(channel(c,4u,lane),channel(c,5u,lane),channel(c,6u,lane),channel(c,7u,lane));
+                    });
+                });
+                UInt address=index*NANITE_WORDS_PER_CLUSTER+lane;
+                decoded->write(address,pos);decoded->write(address+LANES,attr);
+            });
+            stream<<decode().dispatch(buffers.cluster_capacity*LANES)<<synchronize();
+            use_decoded=true;
+            std::fprintf(stderr,"[cubemap] %.2f MiB immutable local attribute cache\n",double(bytes)/1048576.);
         }
 
         Transform transform(UInt slot) const
@@ -383,7 +426,7 @@ namespace cubemap
                 auto record = clusters->read(index), metadata = info->read(index);
                 if_((record.x < buffers.page_count)&(local < metadata.x), [&] {
                     UInt page = table->read(record.x);
-                    if_(page != INVALID, [&] { fn(cluster(page, record.y), local, metadata.w); });
+                    if_(page != INVALID, [&] { fn(cluster(page,record.y,index),local,metadata.w); });
                 });
             });
         }
@@ -880,7 +923,7 @@ namespace cubemap
                                         auto rec=decoder.clusters->read(leaf.y);
                                         UInt page=decoder.table->read(rec.x);
                                         if_(page!=INVALID,[&]{
-                                            auto c=decoder.cluster(page,rec.y);
+                                            auto c=decoder.cluster(page,rec.y,leaf.y);
                                             auto channels=decoder.position_channels(c);
                                             constexpr U N=Geometry::TRIANGLES_PER_BOX;
                                             Bool grouped=leaf.w!=INVALID;
@@ -1513,6 +1556,7 @@ public:
         using namespace luisa::compute;
         auto size=luisa::make_uint2(_decoder.buffers.width,_decoder.buffers.height);
         auto grid=luisa::make_uint2((size.x+STEP-1u)/STEP,(size.y+STEP-1u)/STEP);
+        _decoder.prepare_cache(gpu,stream,renderer);
         // Display-ready output, with the original tonemap applied in shade().
         _image=gpu.create_image<float>(PixelStorage::BYTE4,size);
         _exact=gpu.create_image<float>(PixelStorage::BYTE4,size);
