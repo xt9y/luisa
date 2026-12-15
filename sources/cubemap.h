@@ -947,7 +947,7 @@ private:
     luisa::compute::Buffer<U> _repair_count,_repair_pixels;
     U _repair_capacity=0u;
     std::array<HitImage,2> _preview;
-    luisa::compute::Buffer<float> _sky;
+    luisa::compute::Buffer<luisa::float4> _sky;
 
     using CaptureShader = luisa::compute::Shader2D<F3,F3,F3,F3,U,U,U>;
     using SunShader = luisa::compute::Shader2D<F3,F3,F3,F3,U>;
@@ -1049,13 +1049,13 @@ private:
                 UInt address=((cast<U>(z)*G+cast<U>(y))*G+cast<U>(x))*6u+bin;
                 UInt i=_geometry.sky_grid->read(address);
                 if_(i!=INVALID,[&]{
-                    auto normal=_geometry.sky_positions->read(i*2u+1u).xyz();
-                    Float agreement=dot(normal,n);
+                    auto probe=_sky->read(i);
+                    Float agreement=dot(probe.xyz(),n);
                     if_(agreement>.7f,[&]{
                         auto delta=(p-_geometry.sky_positions->read(i*2u).xyz())/_geometry.spacing;
                         Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y)*(k&4u?frac.z:1.f-frac.z);
                         w*=agreement/(1.f+dot(delta,delta));
-                        sum+=_sky->read(i)*w;weight+=w;
+                        sum+=probe.w*w;weight+=w;
                     });
                 });
             });
@@ -1228,7 +1228,7 @@ private:
                 auto hit=_tracer.trace<true>(p+n*_bias,d,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
                 visible+=ite(hit.id==INVALID,1.f,0.f);
             }
-            _sky->write(i,visible/float(cubemap::SKY_SPP));
+            _sky->write(i,make_float4(n,visible/float(cubemap::SKY_SPP)));
         });
         _trace_preview=gpu.compile<2>([&](ImageUInt previous,ImageUInt current,
             Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,
@@ -1359,7 +1359,7 @@ private:
     {
         // Submit at most one bounded offscreen tile per idle frame. No
         // second Nanite renderer, visibility history or geometry upload.
-        if (settings.sun_enabled && _sun_rows<SUN_SIDE)
+        if (settings.sun_enabled && settings.sun_strength>0.f && _sun_rows<SUN_SIDE)
         {
             U rows=std::min(4u,SUN_SIDE-_sun_rows);
             stream<<_capture_sun(_probe-_sun_f*(2.f*_radius),_sun_f,_sun_r,_sun_u,_sun_rows)
@@ -1386,7 +1386,7 @@ private:
             }
             return true;
         }
-        if (settings.sky_enabled && _sky_samples<_geometry.sky_count)
+        if (settings.sky_enabled && settings.environment>0.f && _sky_samples<_geometry.sky_count)
         {
             U count=std::min(128u,_geometry.sky_count-_sky_samples);
             stream<<_capture_sky(_sky_samples).dispatch(count);
@@ -1418,7 +1418,7 @@ public:
         _repair_pixels=gpu.create_buffer<U>(_repair_capacity);
         _cube=gpu.create_image<U>(PixelStorage::INT4,luisa::make_uint2(6u*SIDE,(1u+_geometry.light_count)*SIDE));
         _sun=gpu.create_image<float>(PixelStorage::FLOAT1,luisa::make_uint2(SUN_SIDE));
-        _sky=gpu.create_buffer<float>(std::max(1u,_geometry.sky_count));
+        _sky=gpu.create_buffer<luisa::float4>(std::max(1u,_geometry.sky_count));
         _done=gpu.create_event();
         _probe=(_geometry.lo+_geometry.hi)*.5f;
         auto extent=_geometry.hi-_geometry.lo;
@@ -1438,9 +1438,19 @@ public:
             _exact_rows,_decoder.buffers.height,Clock::now()-_last_motion<std::chrono::milliseconds(160),!_exact_valid};
     }
 
-    bool render(luisa::compute::Stream &stream,const nanite_camera &camera,bool visibility_changed)
+    bool render(luisa::compute::Stream &stream,const nanite_camera &camera,bool visibility_changed,bool profile=false)
     {
         auto now=Clock::now();
+        auto stamp=now;
+        auto checkpoint=[&](double &ms){
+            if(profile){
+                stream.synchronize();
+                auto t=Clock::now();
+                ms=std::chrono::duration<double,std::milli>(t-stamp).count();
+                stamp=t;
+            }
+        };
+        double preview_ms=0.,resolve_ms=0.,repair_ms=0.;
         if (visibility_changed || !_previous)_last_motion=now;
         bool dirty=visibility_changed || !_previous || *_previous!=settings;
         if (_azimuth!=settings.sun_azimuth || _elevation!=settings.sun_elevation)
@@ -1465,10 +1475,11 @@ public:
         {
             _exact_valid=settings.reflectivity<=0.f;_exact_rows=0u;
         }
+        bool published=false;
         if (settled && !_inflight && !dirty && !_exact_valid && _exact_rows==size.y)
         {
             stream<<_publish().dispatch(size);
-            _exact_valid=true;
+            _exact_valid=true;published=true;
         }
 
         bool submitted=false;
@@ -1489,11 +1500,13 @@ public:
                 stream<<_done.signal();_inflight=true;_turn=!_turn;
             }
         }
-        if (!dirty)return false;
+        if (!dirty)return published;
         _previous=settings;_exact_rows=0u;_exact_valid=settings.reflectivity<=0.f;
         if(settings.reflectivity<=0.f) {
             stream<<_direct(_image,eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
                 flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
+            checkpoint(resolve_ms);
+            if(profile)std::fprintf(stderr,"[moving-shading] direct %.3f ms | no reflections\n",resolve_ms);
             return true;
         }
         if (settings.reflectivity>0.f)
@@ -1507,11 +1520,20 @@ public:
             _history_u=u/cubemap::dot_cpu(u,u);
             _preview_index=next;_history=true;
         }
+        checkpoint(preview_ms);
         stream<<_clear_repair().dispatch(1u);
         stream<<_resolve(_image,_preview[_preview_index],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
             settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
+        checkpoint(resolve_ms);
         stream<<_repair(_image,_preview[_preview_index],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
             settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(_repair_capacity);
+        checkpoint(repair_ms);
+        if(profile){
+            U requested=0u;
+            stream<<_repair_count.copy_to(&requested)<<luisa::compute::synchronize();
+            std::fprintf(stderr,"[moving-shading] preview %.3f ms | resolve %.3f ms | repair %.3f ms | %u/%u repair requests served\n",
+                preview_ms,resolve_ms,repair_ms,std::min(requested,_repair_capacity),requested);
+        }
         return true;
     }
 };
