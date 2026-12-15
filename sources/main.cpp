@@ -12,15 +12,13 @@
 #include <string>
 #include <utility>
 
-namespace lcompute = luisa::compute;
-
 template<typename... Args>
 struct Shader
 {
     const char *name = nullptr;
-    lcompute::Image<float> viewport_image;
+    luisa::compute::Image<float> viewport_image;
     uint64_t viewport_texture = 0;
-    lcompute::Shader2D<lcompute::Image<float>, Args...> viewport_shader;
+    luisa::compute::Shader2D<luisa::compute::Image<float>, Args...> viewport_shader;
 
     template<typename... Values>
     auto dispatch(Values &&...values)
@@ -29,7 +27,7 @@ struct Shader
             .dispatch(viewport_image.size());
     }
 
-    void unregister(lcompute::ImGuiWindow *&window)
+    void unregister(luisa::compute::ImGuiWindow *&window)
     {
         if (viewport_texture != 0)
             window->unregister_texture(viewport_texture);
@@ -47,11 +45,11 @@ typedef struct Nanite {
 
 namespace init
 {
-    static lcompute::Context *CONTEXT = nullptr;
-    static lcompute::Device GPU;
-    static lcompute::Stream STREAM;
-    static lcompute::ImGuiWindow::Config CONFIG;
-    static lcompute::ImGuiWindow *WINDOW = nullptr;
+    static luisa::compute::Context *CONTEXT = nullptr;
+    static luisa::compute::Device GPU;
+    static luisa::compute::Stream STREAM;
+    static luisa::compute::ImGuiWindow::Config CONFIG;
+    static luisa::compute::ImGuiWindow *WINDOW = nullptr;
 
     static const char *MODEL_PATH = nullptr;
     static luisa::uint2 RESOLUTION;
@@ -77,9 +75,9 @@ namespace init
 
     static void luisa(char **argv)
     {
-        CONTEXT = new lcompute::Context(argv[0]);
+        CONTEXT = new luisa::compute::Context(argv[0]);
         GPU = device::create_device(*CONTEXT);
-        STREAM = GPU.create_stream(lcompute::StreamTag::GRAPHICS);
+        STREAM = GPU.create_stream(luisa::compute::StreamTag::GRAPHICS);
 
         auto config = nanite_default_config();
         RESOLUTION = luisa::make_uint2(config.width, config.height);
@@ -94,7 +92,7 @@ namespace init
         CONFIG.docking = false;
         CONFIG.multi_viewport = false;
 
-        WINDOW = new lcompute::ImGuiWindow(GPU, STREAM, "Luisa", CONFIG);
+        WINDOW = new luisa::compute::ImGuiWindow(GPU, STREAM, "Luisa", CONFIG);
 
         WINDOW->with_context([] {
             ImGui::GetIO().ConfigWindowsResizeFromEdges = true;
@@ -104,18 +102,18 @@ namespace init
     template<typename... Args, typename F>
     static Shader<Args...> shader(const char *name, F img_func)
     {
-        lcompute::Image<float> image{};
+        luisa::compute::Image<float> image{};
         uint64_t texture = 0;
 
         if (name != nullptr)
-            image = GPU.create_image<float>(lcompute::PixelStorage::BYTE4, RESOLUTION);
+            image = GPU.create_image<float>(luisa::compute::PixelStorage::BYTE4, RESOLUTION);
 
         // Compile before registering the texture.
         auto program = GPU.compile<2>(img_func);
 
         if (name != nullptr)
             texture = WINDOW->register_texture(
-                image, lcompute::Sampler::linear_point_edge()
+                image, luisa::compute::Sampler::linear_point_edge()
             );
 
         return Shader<Args...>{
@@ -133,23 +131,6 @@ namespace renderer
     static nanite_scene_info SCENE_INFO{};
     static Camera *CAMERA = nullptr;
     static uint32_t FRAME = 0, FRAME_LIMIT = 0;
-
-    static void controls()
-    {
-        if (ImGui::Begin("Debug"))
-        {
-            ImGui::Text("%u x %u | %.1f FPS",
-                init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
-            ImGui::Text("%zu clusters | %zu resident pages",
-                SCENE_INFO.clusters, SCENE_INFO.pages);
-
-            auto &config = init::NANITE->config;
-
-            if (ImGui::SliderFloat("LOD", &config.lod_pixels, .5f, 16.f))
-                nanite_set_lod_pixels(init::NANITE->renderer, config.lod_pixels);
-        }
-        ImGui::End();
-    }
 
     static void update()
     {
@@ -173,26 +154,30 @@ namespace renderer
         float width = std::min(avail.x, avail.y * float(size.x) / float(size.y));
 
         if (width > 0.f)
-            ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture),
-                {width, width * float(size.y) / float(size.x)});
-    }
-
-    static void nanite()
-    {
-        auto &shader = init::SHADERS[1];
-
-        if (ImGui::Begin(shader.name))
-        {
-            init::STREAM << shader.dispatch();
-            image(shader);
-        }
-        ImGui::End();
+            ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture), {width, width * float(size.y) / float(size.x)});
     }
 
     static void imgui()
     {
-        nanite();
-        controls();
+        for (Shader shader : init::SHADERS) 
+        {
+            if (ImGui::Begin(shader.name))
+            {
+                init::STREAM << shader.dispatch();
+                image(shader);
+            }
+            ImGui::End();
+        }
+
+        if (ImGui::Begin("Debug"))
+        {
+            ImGui::Text("%u x %u | %.1f FPS", init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
+            ImGui::Text("%zu clusters | %zu resident pages", SCENE_INFO.clusters, SCENE_INFO.pages);
+
+            if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
+                nanite_set_lod_pixels(init::NANITE->renderer, init::NANITE->config.lod_pixels);
+        }
+        ImGui::End();
     }
 }
 
@@ -200,58 +185,56 @@ namespace init
 {
     static void renderer()
     {
-        ::renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATH));
+        renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATH));
 
         NANITE = new Nanite();
-        auto &config = NANITE->config;
-        config = nanite_default_config();
-        config.width = RESOLUTION.x;
-        config.height = RESOLUTION.y;
+        NANITE->config = nanite_default_config();
+        NANITE->config.width = RESOLUTION.x;
+        NANITE->config.height = RESOLUTION.y;
 
-        auto scene = ::renderer::SCENE->get();
-        model::check(nanite_get_scene_info(scene, &NANITE->info));
-        ::renderer::SCENE_INFO = NANITE->info;
+        model::check(nanite_get_scene_info(renderer::SCENE->get(), &NANITE->info));
+        renderer::SCENE_INFO = NANITE->info;
 
-        NANITE->renderer = nanite_create(scene, &GPU, &STREAM, &config);
+        NANITE->renderer = nanite_create(renderer::SCENE->get(), &GPU, &STREAM, &NANITE->config);
         model::check(bool(NANITE->renderer));
-        ::renderer::SCENE->reset();
+        renderer::SCENE->reset();
 
-        ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
+        renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
     }
 
     static void shaders()
     {
-        SHADERS[0] = shader(nullptr, [](lcompute::ImageFloat image) {
-            image.write(lcompute::dispatch_id().xy(), lcompute::make_float4(0.f, 0.f, 0.f, 1.f));
+        SHADERS[0] = shader(nullptr, [](luisa::compute::ImageFloat image) {
+            image.write(luisa::compute::dispatch_id().xy(), luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f));
         });
-
-        auto buffers = nanite_get_buffers(NANITE->renderer);
-        auto &ids = *static_cast<lcompute::Buffer<uint32_t> *>(buffers.id);
-        auto &clusters = *static_cast<lcompute::Buffer<luisa::uint4> *>(buffers.clusters);
-        auto &depth = *static_cast<lcompute::Buffer<uint32_t> *>(buffers.depth);
-
+#define NANITE_PREVIEW_MODE 1
         const char *mode = std::getenv("NANITE_PREVIEW_MODE");
         const bool depth_view = mode && std::strcmp(mode, "depth") == 0;
 
-        SHADERS[1] = shader("Nanite | Cluster visibility", [&](lcompute::ImageFloat image) {
-            auto xy = lcompute::dispatch_id().xy();
-            lcompute::UInt pixel = xy.y * buffers.width + xy.x;
-            lcompute::UInt id = ids->read(pixel);
-            lcompute::Float3 rgb = lcompute::make_float3(.025f);
+        auto buffers = nanite_get_buffers(NANITE->renderer);
+        auto &ids = *static_cast<luisa::compute::Buffer<uint32_t> *>(buffers.id);
+        auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.clusters);
+        auto &depth = *static_cast<luisa::compute::Buffer<uint32_t> *>(buffers.depth);
 
-            lcompute::if_(id != NANITE_INVALID_ID, [&] {
-                lcompute::UInt index = id / NANITE_CLUSTER_TRIANGLES;
+        SHADERS[1] = shader("Nanite | Cluster visibility", [&](luisa::compute::ImageFloat image) {
+            auto xy = luisa::compute::dispatch_id().xy();
+            luisa::compute::UInt pixel = xy.y * buffers.width + xy.x;
+            luisa::compute::UInt id = ids->read(pixel);
+            luisa::compute::Float3 rgb = luisa::compute::make_float3(.025f);
 
-                lcompute::if_(index < buffers.cluster_capacity, [&] {
+            luisa::compute::if_(id != NANITE_INVALID_ID, [&] {
+                luisa::compute::UInt index = id / NANITE_CLUSTER_TRIANGLES;
+
+                luisa::compute::if_(index < buffers.cluster_capacity, [&] {
                     if (depth_view)
                     {
-                        lcompute::Float z = 1.f / (1.f + lcompute::max(lcompute::as<float>(depth->read(pixel)), 0.f));
-                        rgb = lcompute::make_float3(z, z, z);
+                        luisa::compute::Float z = 1.f / (1.f + luisa::compute::max(luisa::compute::as<float>(depth->read(pixel)), 0.f));
+                        rgb = luisa::compute::make_float3(z, z, z);
                     }
                     else
                     {
                         auto cluster = clusters->read(index);
-                        lcompute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
+                        luisa::compute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
 
                         hash ^= hash >> 16u;
                         hash *= 0x7feb352du;
@@ -259,25 +242,23 @@ namespace init
                         hash *= 0x846ca68bu;
                         hash ^= hash >> 16u;
 
-                        rgb = lcompute::make_float3(
-                            lcompute::cast<float>(hash & 255u),
-                            lcompute::cast<float>((hash >> 8u) & 255u),
-                            lcompute::cast<float>((hash >> 16u) & 255u)
+                        rgb = luisa::compute::make_float3(
+                            luisa::compute::cast<float>(hash & 255u),
+                            luisa::compute::cast<float>((hash >> 8u) & 255u),
+                            luisa::compute::cast<float>((hash >> 16u) & 255u)
                         ) / 255.f * .8f + .2f;
                     }
                 });
             });
 
-            image.write(xy, lcompute::make_float4(rgb, 1.f));
+            image.write(xy, luisa::compute::make_float4(rgb, 1.f));
         });
     }
 
     static void shutdown()
     {
         if (STREAM) STREAM.synchronize();
-
-        if (WINDOW)
-            for (auto &shader : SHADERS) shader.unregister(WINDOW);
+        if (WINDOW) for (auto &shader : SHADERS) shader.unregister(WINDOW);
 
         for (auto &shader : SHADERS) shader = {};
 
@@ -288,13 +269,13 @@ namespace init
             NANITE = nullptr;
         }
 
-        delete ::renderer::SCENE;
-        delete ::renderer::CAMERA;
+        delete renderer::SCENE;
+        delete renderer::CAMERA;
         delete WINDOW;
 
         WINDOW = nullptr;
-        ::renderer::SCENE = nullptr;
-        ::renderer::CAMERA = nullptr;
+        renderer::SCENE = nullptr;
+        renderer::CAMERA = nullptr;
 
         STREAM = {};
         GPU = {};
