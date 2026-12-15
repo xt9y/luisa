@@ -142,6 +142,7 @@ namespace renderer
     static uint64_t VISIBILITY_REVISION=0u,COLOR_REVISION=0u,MOVING_FRAMES=0u;
     static uint32_t PROFILE_INTERVAL=0u;
     static bool PROFILE_FRAME=false;
+    static bool SHOW_CLUSTERS=false,SHOW_LOD=false;
     using Clock=std::chrono::steady_clock;
     static Clock::time_point PRESENT_BEGIN;
     static double NANITE_MS=0.,SHADING_MS=0.;
@@ -211,6 +212,8 @@ namespace renderer
             if (!shader.name || !shader.viewport_texture)
                 continue;
 
+            auto index=&shader-init::SHADERS;
+            if((index==1&&!SHOW_CLUSTERS)||(index==2&&!SHOW_LOD))continue;
             ImGui::SetNextWindowSize({640, 400}, ImGuiCond_Once);
             ImGui::SetNextWindowCollapsed(false, ImGuiCond_Once);
 
@@ -218,13 +221,20 @@ namespace renderer
             {
                 // Retain already generated viewport images until their source changes.
                 // A collapsed window catches up on the next visible frame.
-                auto index=&shader-init::SHADERS;
-                uint64_t revision=index==1||index==2?VISIBILITY_REVISION:COLOR_REVISION;
-                if(index>3||shader.revision!=revision) {
-                    init::STREAM << shader.dispatch();
-                    shader.revision=revision;
+                if(index==3) {
+                    auto size=init::CUBEMAP->image().size();
+                    auto avail=ImGui::GetContentRegionAvail();
+                    float width=std::min(avail.x,avail.y*float(size.x)/float(size.y));
+                    if(width>0.f)ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture),
+                        {width,width*float(size.y)/float(size.x)});
+                }else {
+                    uint64_t revision=index==1||index==2?VISIBILITY_REVISION:COLOR_REVISION;
+                    if(index>3||shader.revision!=revision) {
+                        init::STREAM<<shader.dispatch();
+                        shader.revision=revision;
+                    }
+                    image(shader);
                 }
-                image(shader);
             }
 
             ImGui::End();
@@ -233,6 +243,8 @@ namespace renderer
         if (ImGui::Begin("Luisa"))
         {
             ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
+            ImGui::Checkbox("Show clusters",&SHOW_CLUSTERS);
+            ImGui::Checkbox("Show LOD",&SHOW_LOD);
             if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .01f, 64.f))
             {
                 nanite_set_lod_pixels(
@@ -366,20 +378,9 @@ namespace init
             image.write(xy, make_float4(rgb, 1.f));
         });
 
-        SHADERS[3] = shader("Cubemap", [](luisa::compute::ImageFloat image) {
-            auto xy = luisa::compute::dispatch_id().xy();
-            luisa::compute::Float3 rgb = cubemap::safe_rgb(CUBEMAP->image()->read(xy).xyz());
-            rgb = rgb / (1.f + rgb);
-
-            for (uint32_t k = 0; k < 3u; ++k)
-            {
-                luisa::compute::Float v = rgb[k];
-                rgb[k] = luisa::compute::ite(v <= .0031308f, 12.92f * v,
-                    1.055f * luisa::compute::pow(v, 1.f / 2.4f) - .055f);
-            }
-
-            image.write(xy, luisa::compute::make_float4(rgb, 1.f));
-        });
+        SHADERS[3].name="Cubemap";
+        SHADERS[3].viewport_texture=WINDOW->register_texture(
+            CUBEMAP->image(),luisa::compute::Sampler::linear_point_edge());
     }
 
     static void shutdown()

@@ -101,6 +101,17 @@ namespace cubemap
         return ite(finite(x.x)&finite(x.y)&finite(x.z), clamp(x, make_float3(0.f), make_float3(65504.f)), make_float3(0.f));
     }
 
+    static Float4 display_color(Float3 rgb)
+    {
+        rgb=safe_rgb(rgb);
+        rgb=rgb/(1.f+rgb);
+        for(U k=0u;k<3u;++k){
+            Float v=rgb[k];
+            rgb[k]=ite(v<=.0031308f,12.92f*v,1.055f*pow(v,1.f/2.4f)-.055f);
+        }
+        return make_float4(rgb,1.f);
+    }
+
     static auto coordinates(Float3 d)
     {
         Float3 a = abs(d);
@@ -1284,7 +1295,7 @@ private:
                 rgb=emission+direct*(1.f-fresnel)+reflected*fresnel;
             });
         });
-        output.write(xy,make_float4(cubemap::safe_rgb(rgb),1.f));
+        output.write(xy,cubemap::display_color(rgb));
     }
 
     void shaders(luisa::compute::Device &gpu)
@@ -1373,7 +1384,7 @@ private:
                     auto meta=_decoder.info->read(id/cubemap::LANES);
                     if_(id%cubemap::LANES<meta.x,[&]{rgb=_materials.material(meta.w).xyz();});
                 });
-                output.write(xy,make_float4(cubemap::safe_rgb(rgb),1.f));
+                output.write(xy,cubemap::display_color(rgb));
             }).else_([&]{
                 shade<false>(output,xy,eye,f,r,u,Float(0.f),lighting,
                     [](const cubemap::Surface &,Float3,Float){return make_float3(0.f);});
@@ -1494,8 +1505,9 @@ public:
         using namespace luisa::compute;
         auto size=luisa::make_uint2(_decoder.buffers.width,_decoder.buffers.height);
         auto grid=luisa::make_uint2((size.x+STEP-1u)/STEP,(size.y+STEP-1u)/STEP);
-        _image=gpu.create_image<float>(PixelStorage::FLOAT4,size);
-        _exact=gpu.create_image<float>(PixelStorage::FLOAT4,size);
+        // Display-ready output, with the original tonemap applied in shade().
+        _image=gpu.create_image<float>(PixelStorage::BYTE4,size);
+        _exact=gpu.create_image<float>(PixelStorage::BYTE4,size);
         _preview_color=gpu.create_image<float>(PixelStorage::FLOAT4,grid);
         for (auto &v:_preview)v=gpu.create_image<U>(PixelStorage::INT4,grid);
         _cube=gpu.create_image<U>(PixelStorage::INT4,luisa::make_uint2(6u*SIDE,(1u+_geometry.light_count)*SIDE));
