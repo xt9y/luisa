@@ -1,6 +1,7 @@
 #include "sources/init.h"
 #include "sources/model.h"
 #include "sources/cam.h"
+#include <cstdint>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
@@ -40,7 +41,6 @@ typedef struct Nanite {
     nanite_scene_info info{};
     nanite_config config{};
     nanite_renderer *renderer = nullptr;
-
 } Nanite;
 
 namespace init
@@ -54,7 +54,7 @@ namespace init
     static const char *MODEL_PATH = nullptr;
     static luisa::uint2 RESOLUTION;
 
-    static constexpr int MAX_SHADER_COUNT = 2;
+    static constexpr int MAX_SHADER_COUNT = 8;
     static Shader<> SHADERS[MAX_SHADER_COUNT];
     static Nanite *NANITE = nullptr;
 
@@ -130,7 +130,8 @@ namespace renderer
     static model::Scene *SCENE = nullptr;
     static nanite_scene_info SCENE_INFO{};
     static Camera *CAMERA = nullptr;
-    static uint32_t FRAME = 0, FRAME_LIMIT = 0;
+    static uint32_t FRAME = 0;
+    static uint32_t FRAME_LIMIT = 0;
 
     static void update()
     {
@@ -161,24 +162,33 @@ namespace renderer
     {
         for (auto &shader : init::SHADERS)
         {
-            if (!shader.name || !shader.viewport_texture) continue;
+            if (!shader.name || !shader.viewport_texture)
+                continue;
+
+            ImGui::SetNextWindowSize({640, 400}, ImGuiCond_Once);
+            ImGui::SetNextWindowCollapsed(false, ImGuiCond_Once);
 
             if (ImGui::Begin(shader.name))
             {
                 init::STREAM << shader.dispatch();
                 image(shader);
             }
+
             ImGui::End();
         }
 
-        if (ImGui::Begin("Debug"))
+        if (ImGui::Begin("Luisa"))
         {
-            ImGui::Text("%u x %u | %.1f FPS", init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
-            ImGui::Text("%zu clusters | %zu resident pages", SCENE_INFO.clusters, SCENE_INFO.pages);
-
-            if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .5f, 16.f))
-                nanite_set_lod_pixels(init::NANITE->renderer, init::NANITE->config.lod_pixels);
+            ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
+            if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .01f, 64.f))
+            {
+                nanite_set_lod_pixels(
+                    init::NANITE->renderer,
+                    init::NANITE->config.lod_pixels
+                );
+            }
         }
+
         ImGui::End();
     }
 }
@@ -215,7 +225,7 @@ namespace init
         auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.clusters);
         auto &depth = *static_cast<luisa::compute::Buffer<uint32_t> *>(buffers.depth);
 
-        SHADERS[1] = shader("Nanite | Cluster visibility", [&](luisa::compute::ImageFloat image) {
+        SHADERS[1] = shader("Nanite | Clusters", [&](luisa::compute::ImageFloat image) {
             auto xy = luisa::compute::dispatch_id().xy();
             luisa::compute::UInt pixel = xy.y * buffers.width + xy.x;
             luisa::compute::UInt id = ids->read(pixel);
@@ -243,6 +253,34 @@ namespace init
             });
 
             image.write(xy, luisa::compute::make_float4(rgb, 1.f));
+        });
+        
+        auto &info = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.cluster_info);
+
+        SHADERS[2] = shader("Nanite | LOD", [&](luisa::compute::ImageFloat image) {
+            auto xy = luisa::compute::dispatch_id().xy();
+
+            luisa::compute::UInt id = ids->read(xy.y * buffers.width + xy.x);
+            luisa::compute::Float3 rgb = luisa::compute::make_float3(.025f);
+
+            if_(id != NANITE_INVALID_ID, [&] {
+                luisa::compute::UInt index = id / NANITE_CLUSTER_TRIANGLES;
+
+                if_(index < buffers.cluster_capacity, [&] {
+                    luisa::compute::UInt lod = info->read(index).z;
+
+                    rgb = luisa::compute::make_float3(1.f);
+
+                    if_(lod == 0u, [&] { rgb = luisa::compute::make_float3(0.f, 1.f, 0.f); });
+                    if_(lod == 1u, [&] { rgb = luisa::compute::make_float3(1.f, 1.f, 0.f); });
+                    if_(lod == 2u, [&] { rgb = luisa::compute::make_float3(1.f, .5f, 0.f); });
+                    if_(lod == 3u, [&] { rgb = luisa::compute::make_float3(1.f, 0.f, 0.f); });
+                    if_(lod == 4u, [&] { rgb = luisa::compute::make_float3(.7f, 0.f, 1.f); });
+                    if_(lod == 5u, [&] { rgb = luisa::compute::make_float3(0.f, .5f, 1.f); });
+                });
+            });
+
+            image.write(xy, make_float4(rgb, 1.f));
         });
     }
 
@@ -280,10 +318,9 @@ int main(int argc, char **argv)
     try
     {
         init::MODEL_PATH = argc > 1 ? argv[1] : std::getenv("LUISA_SCENE_PATH");
-        if (!init::MODEL_PATH || !*init::MODEL_PATH)
-            init::MODEL_PATH = "JungleRuins/USD/JungleRuins_Karma.usda";
+        if (!init::MODEL_PATH || !*init::MODEL_PATH) abort();
 
-        ::renderer::FRAME_LIMIT = init::env_uint("NANITE_BENCHMARK_FRAMES", 0u, 1u, UINT32_MAX);
+        renderer::FRAME_LIMIT = init::env_uint("NANITE_BENCHMARK_FRAMES", 0u, 1u, UINT32_MAX);
         luisa::log_level_warning();
 
         init::luisa(argv);
@@ -292,8 +329,8 @@ int main(int argc, char **argv)
         init::renderer();
         init::shaders();
 
-        while (!init::WINDOW->should_close() &&
-               (!renderer::FRAME_LIMIT || renderer::FRAME < renderer::FRAME_LIMIT))
+        while (!init::WINDOW->should_close() && 
+                (!renderer::FRAME_LIMIT || renderer::FRAME < renderer::FRAME_LIMIT))
         {
             init::WINDOW->prepare_frame();
 
