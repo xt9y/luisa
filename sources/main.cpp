@@ -297,6 +297,7 @@ namespace init
         NANITE->config = nanite_default_config();
         NANITE->config.width = RESOLUTION.x;
         NANITE->config.height = RESOLUTION.y;
+        NANITE->config.direct_visibility=1u;
 
         model::check(nanite_get_scene_info(renderer::SCENE->get(), &NANITE->info));
         renderer::SCENE_INFO = NANITE->info;
@@ -323,7 +324,8 @@ namespace init
         SHADERS[1] = shader("Nanite | Clusters", [&](luisa::compute::ImageFloat image) {
             auto xy = luisa::compute::dispatch_id().xy();
             luisa::compute::UInt pixel = xy.y * buffers.width + xy.x;
-            luisa::compute::UInt id = ids->read(pixel);
+            luisa::compute::UInt id = buffers.visibility_image?
+                (*static_cast<luisa::compute::Image<uint32_t> *>(buffers.visibility_image))->read(xy).x:ids->read(pixel);
             luisa::compute::Float3 rgb = luisa::compute::make_float3(.025f);
 
             luisa::compute::if_(id != NANITE_INVALID_ID, [&] {
@@ -355,7 +357,8 @@ namespace init
         SHADERS[2] = shader("Nanite | LOD", [&](luisa::compute::ImageFloat image) {
             auto xy = luisa::compute::dispatch_id().xy();
 
-            luisa::compute::UInt id = ids->read(xy.y * buffers.width + xy.x);
+            luisa::compute::UInt id = buffers.visibility_image?
+                (*static_cast<luisa::compute::Image<uint32_t> *>(buffers.visibility_image))->read(xy).x:ids->read(xy.y*buffers.width+xy.x);
             luisa::compute::Float3 rgb = luisa::compute::make_float3(.025f);
 
             if_(id != NANITE_INVALID_ID, [&] {

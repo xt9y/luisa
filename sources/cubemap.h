@@ -212,6 +212,14 @@ namespace cubemap
               colors(*static_cast<Buffer<F4> *>(buffers.colors))
         {}
 
+        UInt4 visibility(UInt2 xy) const
+        {
+            if(buffers.visibility_image)
+                return (*static_cast<HitImage *>(buffers.visibility_image))->read(xy);
+            UInt pixel=xy.y*buffers.width+xy.x;
+            return make_uint4(ids->read(pixel),depth->read(pixel),instances->read(pixel),0u);
+        }
+
         UInt word(UInt i) const
         {
             UInt4 v = pool->read(i/4u);
@@ -437,9 +445,9 @@ namespace cubemap
         void primary(UInt2 xy,Float3 eye,Float3 forward,Float3 right,Float3 up,
             const Buffer<F4> &materials,U material_count,Bool model,Bool need_normal,F fn) const
         {
-            UInt pixel = xy.y*buffers.width+xy.x;
-            UInt id = ids->read(pixel), instance = instances->read(pixel);
-            Float z = as<float>(depth->read(pixel));
+            auto q=visibility(xy);
+            UInt id=q.x,instance=q.z;
+            Float z=as<float>(q.y);
             if_((id != INVALID)&(instance != INVALID)&finite(z)&(z>0.f)&(z<1e29f), [&] {
                 auto uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y))+.5f)/make_float2(float(buffers.width), float(buffers.height));
                 Float3 view_ray = forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up;
@@ -1374,9 +1382,9 @@ private:
             // With no diffuse source there is no reason to reconstruct
             // a surface just to read the authored material emission.
             if_(((flags&1u)==0u)&(lights==0u)&(sky.x==0.f)&(sky.y==0.f)&(sky.z==0.f),[&]{
-                UInt pixel=xy.y*_decoder.buffers.width+xy.x;
-                UInt id=_decoder.ids->read(pixel),instance=_decoder.instances->read(pixel);
-                Float z=as<float>(_decoder.depth->read(pixel));
+                auto q=_decoder.visibility(xy);
+                UInt id=q.x,instance=q.z;
+                Float z=as<float>(q.y);
                 Float3 rgb=make_float3(0.f);
                 if_((id!=INVALID)&(id/cubemap::LANES<_decoder.buffers.cluster_capacity)&
                     (instance!=INVALID)&(instance<U(_decoder.colors.size()))&

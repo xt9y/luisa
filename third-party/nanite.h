@@ -137,6 +137,9 @@ typedef struct nanite_config {
     float world_chunk_size;
     /* Horizontal square render radius, in chunks; zero means unlimited. */
     uint32_t world_chunk_radius;
+    /* Opt-in: hardware-only resident consumers read the visibility image
+       directly instead of requiring a full-screen buffer resolve. */
+    uint32_t direct_visibility;
 } nanite_config;
 
 typedef struct nanite_camera {
@@ -192,6 +195,7 @@ typedef struct nanite_buffers {
     uint32_t cluster_capacity; /* logical capacity; backing buffers may have spare storage */
     uint32_t page_count; /* logical page count, independent of retained table capacity */
     void *instance_id; /* Buffer<uint32_t>: winning physical transform slot, basic renderer only */
+    void *visibility_image; /* Image<uint>: RGBA32 triangle/depth/instance/unused; when non-null, use instead of depth/id/instance_id */
 } nanite_buffers;
 
 /* Status functions return 1 on success, 0 on failure; create returns NULL,
@@ -18642,6 +18646,7 @@ struct Visibility {
     std::shared_ptr<BasicSourceOrder> source_order;
     std::shared_ptr<const BasicSourceOrder> previous_source_order;
     std::shared_ptr<BasicFrameTargets> basic_frame;
+    bool basic_direct_visibility=false;
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
     lcompute::Buffer<uint> instance_id;
@@ -27539,6 +27544,8 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         env_enabled("NANITE_BASIC_HYBRID_RASTER"));
     // Allow same-quality hardware-only A/B measurement of the cluster
     // visibility pipeline independently of the software rasterizer.
+    vis.basic_direct_visibility=config.direct_visibility&&scene.basic_resident_only&&bool(vis.basic_frame)&&!hybrid_enabled;
+    if(vis.basic_direct_visibility)std::fprintf(stderr,"[basic] direct hardware visibility image consumer; no full-screen resolve\n");
     const uint hybrid_limit=cluster_visibility?262144u:16384u;
     const uint hybrid_capacity=hybrid_enabled?std::min(hybrid_limit,compact_capacity):1u;
     const bool hybrid_atomic64=hybrid_enabled&&env_enabled("NANITE_CLUSTER_ATOMIC64")&&
@@ -28402,7 +28409,8 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
                 commands << hybrid_raster(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_count,hybrid_capacity,false,true,vis.instance_id,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
                 commands << hybrid_resolve(target,hybrid_depth,hybrid_id,vis.instance_id).dispatch(pixels);
             }
-        } else commands << copy(target,vis.id,vis.depth,vis.instance_id,width).dispatch(pixels);
+        } else if(!vis.basic_direct_visibility||(async_measure&&camera.debug_render_cells))
+            commands << copy(target,vis.id,vis.depth,vis.instance_id,width).dispatch(pixels);
         if(async_measure) {
             diagnostic->camera=camera;
             diagnostic->sample_frame=diagnostic_frame;
@@ -32951,7 +32959,8 @@ nanite_buffers nanite_get_buffers(nanite_renderer *r)
             r->generation->config.width, r->generation->config.height, &r->generation->bindings->vis.counts,
             uint32_t(nanite_detail::has_shared_instances(*r->generation->bindings->scene)),uint32_t(r->generation->bindings->pages.packed_geometry),
             r->generation->bindings->vis.capacity,nanite_detail::narrow(r->generation->bindings->pages.gpu_page_count()),
-            r->generation->bindings->scene->basic_flat?&r->generation->bindings->vis.instance_id:nullptr};
+            r->generation->bindings->scene->basic_flat?&r->generation->bindings->vis.instance_id:nullptr,
+            r->generation->bindings->vis.basic_direct_visibility?&r->generation->bindings->vis.basic_frame->target:nullptr};
 }
 
 #if NANITE_DEBUG_TIMING
