@@ -953,9 +953,9 @@ private:
     using SunShader = luisa::compute::Shader2D<F3,F3,F3,F3,U>;
     using SkyShader = luisa::compute::Shader1D<U>;
     using PreviewShader = luisa::compute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,U,U,U,U,U>;
-    using ResolveShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U>;
+    using ResolveShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
     using ExactShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
-    using RepairShader = luisa::compute::Shader1D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U>;
+    using RepairShader = luisa::compute::Shader1D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
     CaptureShader _capture;
     SunShader _capture_sun;
     SkyShader _capture_sky;
@@ -1271,7 +1271,7 @@ private:
                 [](const cubemap::Surface &,Float3,Float){return make_float3(0.f);});
         });
         _resolve=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,Float3 eye,Float3 f,Float3 r,Float3 u,
-            Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
+            Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model,UInt profile){
             set_block_size(8u,8u);
             auto xy=dispatch_id().xy();
             Lighting lighting{sun,sky,sf,sr,su,flags,faces,lights,model!=0u};
@@ -1313,8 +1313,14 @@ private:
                 return ite(total>1e-6f,sum/max(total,1e-6f),lighting.sky);
             });
             if_(repair,[&]{
-                UInt slot=_repair_count->atomic(0u).fetch_add(1u);
-                if_(slot<_repair_capacity,[&]{_repair_pixels->write(slot,xy.y*_decoder.buffers.width+xy.x);});
+                // Independent tile slots avoid contention on a global queue
+                // and distribute the bounded repair work across the image.
+                constexpr U N=STEP;
+                const U grid_width=(_decoder.buffers.width+N-1u)/N;
+                UInt2 cell=xy/N;
+                UInt slot=cell.y*grid_width+cell.x;
+                _repair_pixels->atomic(slot).fetch_min(xy.y*_decoder.buffers.width+xy.x);
+                if_(profile!=0u,[&]{_repair_count->atomic(0u).fetch_add(1u);});
             });
         });
         _trace_exact=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,
@@ -1328,13 +1334,18 @@ private:
                 return reflection(s,ray,lighting,samples.read(xy/STEP).xy(),hit);
             });
         });
-        _clear_repair=gpu.compile<1>([&]{_repair_count->write(0u,0u);});
+        _clear_repair=gpu.compile<1>([&]{
+            UInt i=dispatch_id().x;
+            _repair_pixels->write(i,INVALID);
+            if_(i==0u,[&]{_repair_count->write(0u,0u);_repair_count->write(1u,0u);});
+        });
         _repair=gpu.compile<1>([&](ImageFloat output,ImageUInt samples,
             Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,
-            Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
+            Float mirror,UInt flags,UInt faces,UInt lights,UInt model,UInt profile){
             UInt i=dispatch_id().x;
-            if_(i>=min(_repair_count->read(0u),_repair_capacity),[&]{return_();});
             UInt pixel=_repair_pixels->read(i);
+            if_(pixel==INVALID,[&]{return_();});
+            if_(profile!=0u,[&]{_repair_count->atomic(1u).fetch_add(1u);});
             auto xy=make_uint2(pixel%_decoder.buffers.width,pixel/_decoder.buffers.width);
             Lighting lighting{sun,sky,sf,sr,su,flags,faces,lights,model!=0u};
             shade(output,xy,eye,f,r,u,mirror,lighting,[&](const cubemap::Surface &s,Float3 ray,Float){
@@ -1414,7 +1425,7 @@ public:
         // One additional exact ray per 4x4 cell on average is the maximum
         // interactive repair workload. Full exact idle rendering is unchanged.
         _repair_capacity=grid.x*grid.y;
-        _repair_count=gpu.create_buffer<U>(1u);
+        _repair_count=gpu.create_buffer<U>(2u);
         _repair_pixels=gpu.create_buffer<U>(_repair_capacity);
         _cube=gpu.create_image<U>(PixelStorage::INT4,luisa::make_uint2(6u*SIDE,(1u+_geometry.light_count)*SIDE));
         _sun=gpu.create_image<float>(PixelStorage::FLOAT1,luisa::make_uint2(SUN_SIDE));
@@ -1521,18 +1532,18 @@ public:
             _preview_index=next;_history=true;
         }
         checkpoint(preview_ms);
-        stream<<_clear_repair().dispatch(1u);
+        stream<<_clear_repair().dispatch(_repair_capacity);
         stream<<_resolve(_image,_preview[_preview_index],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
-            settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
+            settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials),U(profile)).dispatch(size);
         checkpoint(resolve_ms);
         stream<<_repair(_image,_preview[_preview_index],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
-            settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(_repair_capacity);
+            settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials),U(profile)).dispatch(_repair_capacity);
         checkpoint(repair_ms);
         if(profile){
-            U requested=0u;
-            stream<<_repair_count.copy_to(&requested)<<luisa::compute::synchronize();
+            U counts[2]{};
+            stream<<_repair_count.copy_to(counts)<<luisa::compute::synchronize();
             std::fprintf(stderr,"[moving-shading] preview %.3f ms | resolve %.3f ms | repair %.3f ms | %u/%u repair requests served\n",
-                preview_ms,resolve_ms,repair_ms,std::min(requested,_repair_capacity),requested);
+                preview_ms,resolve_ms,repair_ms,counts[1],counts[0]);
         }
         return true;
     }
