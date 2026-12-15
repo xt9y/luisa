@@ -13749,8 +13749,9 @@ template<class T> static lcompute::Buffer<T> basic_create_buffer(lcompute::Devic
     chunk_profile::Scope timing(chunk_profile::GpuAllocate);
     return gpu.create_buffer<T>(count);
 }
+static constexpr uint64_t basic_visibility_pixel_bytes=sizeof(uint4);
 static auto basic_create_visibility_image(lcompute::Device &gpu,uint w,uint h) {
-    basic_reserve_allocation(uint64_t(w)*h*16u);
+    basic_reserve_allocation(uint64_t(w)*h*basic_visibility_pixel_bytes);
     return gpu.create_image<uint>(lcompute::PixelStorage::INT4,luisa::make_uint2(w,h),1u,false,true);
 }
 static auto basic_create_visibility_depth(lcompute::Device &gpu,uint w,uint h) {
@@ -16998,7 +16999,7 @@ struct BasicFrameTargets {
     lcompute::Image<uint> target;
     lcompute::DepthBuffer attachment;
     uint64_t bytes() const {
-        return depth.size_bytes()+id.size_bytes()+hzb.size_bytes()+mip_info.size_bytes()+uint64_t(width)*height*20u;
+        return depth.size_bytes()+id.size_bytes()+hzb.size_bytes()+mip_info.size_bytes()+uint64_t(width)*height*(basic_visibility_pixel_bytes+sizeof(float));
     }
     static uint mip_words(uint w,uint h) {
         uint result=0u;
@@ -17970,7 +17971,7 @@ static uint64_t basic_gpu_minimum_new_bytes(const Scene &s,const nanite_config &
     const uint64_t queue=std::max<uint64_t>(1u,std::min<uint64_t>(pages,MAX_PAGE_REQUESTS_PER_FRAME));
     uint64_t bytes=12u*pages+12u*queue+8u+42u*sizeof(uint)-shared_request_bytes;
     if(!may_share_pool)bytes+=uint64_t(c.page_pool_mib)*1048576u;
-    if(!may_share_frame)bytes+=uint64_t(c.width)*c.height*28u; // depth/id, RGBA32 visibility, depth attachment
+    if(!may_share_frame)bytes+=uint64_t(c.width)*c.height*(basic_visibility_pixel_bytes+3u*sizeof(uint)); // depth/id, RGBA32 visibility, depth attachment
     bytes+=uint64_t(c.width)*c.height*4u; // winning physical instance
     if(!may_share_instances) {
         bytes+=uint64_t(s.instance_transform_count()+s.instance_count()+s.instance_bounds_count())*sizeof(float4);
@@ -24520,7 +24521,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     if(vis.basic_frame) {
         vis.inventory.buffer(vis.basic_frame->hzb,MemoryClass::frame);
         vis.inventory.buffer(vis.basic_frame->mip_info,MemoryClass::frame);
-        vis.inventory.add(MemoryKind::image,vis.basic_frame->target.handle(),uint64_t(pixels)*8u,MemoryClass::frame);
+        vis.inventory.add(MemoryKind::image,vis.basic_frame->target.handle(),uint64_t(pixels)*basic_visibility_pixel_bytes,MemoryClass::frame);
         vis.inventory.add(MemoryKind::depth,vis.basic_frame->attachment.handle(),uint64_t(pixels)*4u,MemoryClass::frame);
     }
     guard(0u);
@@ -25887,12 +25888,12 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         triangle_batch_count,raster_batch_count-triangle_batch_count);
     const auto cell_center_radius=scene.basic_cell_center_radius;
     const float chunk_size=scene.spatial_chunk_size;
-    if(!vis.basic_frame)guard(uint64_t(pixels)*20u);
+    if(!vis.basic_frame)guard(uint64_t(pixels)*(basic_visibility_pixel_bytes+sizeof(float)));
     auto target = vis.basic_frame?vis.basic_frame->target:
         basic_create_visibility_image(gpu,width,height);
     auto depth = vis.basic_frame?vis.basic_frame->attachment:
         basic_create_visibility_depth(gpu,width,height);
-    vis.inventory.add(MemoryKind::image,target.handle(),uint64_t(pixels)*16u,MemoryClass::frame);
+    vis.inventory.add(MemoryKind::image,target.handle(),uint64_t(pixels)*basic_visibility_pixel_bytes,MemoryClass::frame);
     vis.inventory.add(MemoryKind::depth,depth.handle(),uint64_t(pixels)*4u,MemoryClass::frame);
     guard(0u);
     draw_timing.reset();
