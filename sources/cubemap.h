@@ -370,7 +370,7 @@ namespace cubemap
 
         template<bool ReceiverOnly=false,typename F>
         void surface(UInt id,UInt instance,Float3 p,Float3 direction,
-            const Buffer<F4> &materials,U material_count,Bool model,F fn) const
+            const Buffer<F4> &materials,U material_count,Bool model,Bool need_normal,F fn) const
         {
             triangle(id, instance, [&](const Cluster &c, UInt local, UInt material) {
                 auto v = vertices(c, local);
@@ -379,27 +379,33 @@ namespace cubemap
                 auto g = cross(e1, e2);
                 Float area = dot(g, g);
                 if_(area > 1e-20f, [&] {
-                    Float inv_area=1.f/area;
                     Float3 gn=g/sqrt(area),n=gn;
-                    Float u=clamp(dot(cross(p-a,e2),g)*inv_area,0.f,1.f);
-                    Float w=clamp(dot(cross(e1,p-a),g)*inv_area,0.f,1.f-u);
                     Float2 tex=make_float2(0.f);
-                    auto f=channel3(c,7u,v.ia,v.ib,v.ic);
-                    UInt flags=f.x&f.y&f.z;
-                    if_((flags&1u)!=0u,[&]{
-                        auto bits=channel3(c,4u,v.ia,v.ib,v.ic);
-                        auto local_n=normal(bits.x)*(1.f-u-w)+normal(bits.y)*u+normal(bits.z)*w;
-                        n=safe_normal(m.normal(local_n),gn);
-                        if_(dot(n,gn)<0.f,[&]{n=-n;});
-                    });
                     Float4 mat=make_float4(0.f,0.f,0.f,-1.f);
                     Float3 color=make_float3(0.f);
                     Bool textured=false;
                     if constexpr(!ReceiverOnly) {
                         if_(material<material_count,[&]{mat=materials->read(material);});
-                        color=colors->read(instance).xyz();
-                        textured=model&((flags&2u)!=0u)&(mat.w>=0.f);
-                        if_(textured,[&]{
+                        textured=model&(mat.w>=0.f);
+                    }
+                    UInt flags=0u;
+                    if_(need_normal|textured,[&]{
+                        auto f=channel3(c,7u,v.ia,v.ib,v.ic);
+                        flags=f.x&f.y&f.z;
+                    });
+                    textured=textured&((flags&2u)!=0u);
+                    Bool normals=need_normal&((flags&1u)!=0u);
+                    if_(normals|textured,[&]{
+                        Float inv_area=1.f/area;
+                        Float u=clamp(dot(cross(p-a,e2),g)*inv_area,0.f,1.f);
+                        Float w=clamp(dot(cross(e1,p-a),g)*inv_area,0.f,1.f-u);
+                        if_(normals,[&]{
+                            auto bits=channel3(c,4u,v.ia,v.ib,v.ic);
+                            auto local_n=normal(bits.x)*(1.f-u-w)+normal(bits.y)*u+normal(bits.z)*w;
+                            n=safe_normal(m.normal(local_n),gn);
+                            if_(dot(n,gn)<0.f,[&]{n=-n;});
+                        });
+                        if constexpr(!ReceiverOnly)if_(textured,[&]{
                             auto us=channel3(c,5u,v.ia,v.ib,v.ic),vs=channel3(c,6u,v.ia,v.ib,v.ic);
                             auto a=make_float2(as<float>(us.x),as<float>(vs.x));
                             auto b=make_float2(as<float>(us.y),as<float>(vs.y));
@@ -407,7 +413,8 @@ namespace cubemap
                             tex=a*(1.f-u-w)+b*u+d*w;
                             textured=finite(tex.x)&finite(tex.y);
                         });
-                    }
+                    });
+                    if constexpr(!ReceiverOnly)if_(model&!textured,[&]{color=colors->read(instance).xyz();});
                     if_(dot(gn,direction)>0.f,[&]{gn=-gn;n=-n;});
                     fn(Surface{p,n,gn,tex,color,mat,id,instance,textured});
                 });
@@ -416,7 +423,7 @@ namespace cubemap
 
         template<bool ReceiverOnly=false,typename F>
         void primary(UInt2 xy,Float3 eye,Float3 forward,Float3 right,Float3 up,
-            const Buffer<F4> &materials,U material_count,Bool model,F fn) const
+            const Buffer<F4> &materials,U material_count,Bool model,Bool need_normal,F fn) const
         {
             UInt pixel = xy.y*buffers.width+xy.x;
             UInt id = ids->read(pixel), instance = instances->read(pixel);
@@ -426,7 +433,7 @@ namespace cubemap
                 Float3 view_ray = forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up;
                 auto d = normalize(view_ray);
                 auto p = eye+view_ray*z;
-                surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,[&](const Surface &s){fn(s,d,z);});
+                surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,need_normal,[&](const Surface &s){fn(s,d,z);});
             });
         }
     };
@@ -1234,7 +1241,8 @@ private:
             hit.id=q.id;hit.instance=q.instance;hit.distance=q.distance;
             if_(q.id!=INVALID,[&]{
                 _decoder.surface(q.id,q.instance,origin+direction*q.distance,direction,
-                    _materials.data,_materials.count,lights.model,[&](const cubemap::Surface &secondary){
+                    _materials.data,_materials.count,lights.model,((lights.flags&1u)!=0u)|(lights.lights!=0u),
+                    [&](const cubemap::Surface &secondary){
                     result=diffuse(secondary,lights)+secondary.material_data.xyz();
                 });
             });
@@ -1249,7 +1257,9 @@ private:
     {
         using namespace luisa::compute;
         Float3 rgb=lights.sky;
-        _decoder.primary(xy,eye,f,r,u,_materials.data,_materials.count,lights.model,[&](const cubemap::Surface &s,Float3 ray,Float z){
+        Bool need_normal=((lights.flags&1u)!=0u)|(lights.lights!=0u);
+        if constexpr(Reflective)need_normal=need_normal|(mirror>0.f);
+        _decoder.primary(xy,eye,f,r,u,_materials.data,_materials.count,lights.model,need_normal,[&](const cubemap::Surface &s,Float3 ray,Float z){
             auto emission=s.material_data.xyz();
             Float3 direct=make_float3(0.f);
             if_(mirror!=1.f,[&]{direct=diffuse(s,lights);});
@@ -1310,7 +1320,7 @@ private:
             Float3 rgb=sky;Float encoded=0.f,z=1e30f;
             UInt receiver=INVALID;
             cubemap::Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
-            _decoder.primary<true>(xy,eye,f,r,u,_materials.data,_materials.count,lighting.model,[&](const cubemap::Surface &s,Float3 ray,Float depth){
+            _decoder.primary<true>(xy,eye,f,r,u,_materials.data,_materials.count,lighting.model,Bool(true),[&](const cubemap::Surface &s,Float3 ray,Float depth){
                 receiver=s.instance;z=depth;
                 auto n=clamp(s.normal*.5f+.5f,make_float3(0.f),make_float3(1.f))*255.f+.5f;
                 encoded=cast<float>(1u+cast<U>(n.x)+(cast<U>(n.y)<<8u)+(cast<U>(n.z)<<16u));
@@ -1336,8 +1346,25 @@ private:
             Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,UInt flags,UInt faces,UInt lights,UInt model){
             set_block_size(8u,8u);
             Lighting lighting{sun,sky,sf,sr,su,flags,faces,lights,model!=0u};
-            shade<false>(output,dispatch_id().xy(),eye,f,r,u,Float(0.f),lighting,
-                [](const cubemap::Surface &,Float3,Float){return make_float3(0.f);});
+            auto xy=dispatch_id().xy();
+            // With no diffuse source there is no reason to reconstruct
+            // a surface just to read the authored material emission.
+            if_(((flags&1u)==0u)&(lights==0u)&(sky.x==0.f)&(sky.y==0.f)&(sky.z==0.f),[&]{
+                UInt pixel=xy.y*_decoder.buffers.width+xy.x;
+                UInt id=_decoder.ids->read(pixel),instance=_decoder.instances->read(pixel);
+                Float z=as<float>(_decoder.depth->read(pixel));
+                Float3 rgb=make_float3(0.f);
+                if_((id!=INVALID)&(id/cubemap::LANES<_decoder.buffers.cluster_capacity)&
+                    (instance!=INVALID)&(instance<U(_decoder.colors.size()))&
+                    cubemap::finite(z)&(z>0.f)&(z<1e29f),[&]{
+                    auto meta=_decoder.info->read(id/cubemap::LANES);
+                    if_(id%cubemap::LANES<meta.x,[&]{rgb=_materials.material(meta.w).xyz();});
+                });
+                output.write(xy,make_float4(cubemap::safe_rgb(rgb),1.f));
+            }).else_([&]{
+                shade<false>(output,xy,eye,f,r,u,Float(0.f),lighting,
+                    [](const cubemap::Surface &,Float3,Float){return make_float3(0.f);});
+            });
         });
         _resolve=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,Float3 eye,Float3 f,Float3 r,Float3 u,
             Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model,UInt profile){
