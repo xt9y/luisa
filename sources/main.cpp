@@ -141,7 +141,7 @@ namespace renderer
     static float LAST_LOD = -1.f;
     static uint64_t VISIBILITY_REVISION=0u,COLOR_REVISION=0u,MOVING_FRAMES=0u;
     static uint32_t PROFILE_INTERVAL=0u;
-    static bool PROFILE_FRAME=false;
+    static bool PROFILE_FRAME=false,GPU_TIMELINE=false;
     static bool SHOW_CLUSTERS=false,SHOW_LOD=false;
     using Clock=std::chrono::steady_clock;
     static Clock::time_point PRESENT_BEGIN;
@@ -170,7 +170,13 @@ namespace renderer
 
         // The entire scene is resident and immutable. Keep the primary
         // visibility stable while exact reflection strips are restored.
-        PROFILE_FRAME=changed&&PROFILE_INTERVAL&&++MOVING_FRAMES%PROFILE_INTERVAL==0u;
+        if(GPU_TIMELINE) {
+            std::string marker="vk_timeline_mark:"+std::string(changed?"moving-frame-":"idle-frame-")+std::to_string(FRAME);
+            (void)init::GPU.query(luisa::string_view{marker});
+        }
+        // The native timestamp capture does not serialize the rendering
+        // pipeline. Synchronized legacy timings remain an explicit fallback.
+        PROFILE_FRAME=!GPU_TIMELINE&&changed&&PROFILE_INTERVAL&&++MOVING_FRAMES%PROFILE_INTERVAL==0u;
         if(PROFILE_FRAME)init::STREAM.synchronize();
         auto started=Clock::now();
         if (changed || FRAME_LIMIT) {
@@ -389,6 +395,7 @@ namespace init
     static void shutdown()
     {
         if (STREAM) STREAM.synchronize();
+        if(GPU&&renderer::GPU_TIMELINE)(void)GPU.query("vk_timeline_flush");
         if (WINDOW) for (auto &shader : SHADERS) shader.unregister(WINDOW);
 
         for (auto &shader : SHADERS) shader = {};
@@ -431,6 +438,7 @@ int main(int argc, char **argv)
         luisa::log_level_warning();
 
         init::luisa(argv);
+        renderer::GPU_TIMELINE=init::GPU.query("vk_timeline_active")=="1";
         init::imgui();
         model::register_usd_plugins(argv[0]);
         init::renderer();

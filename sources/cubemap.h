@@ -1494,6 +1494,20 @@ private:
         _publish=gpu.compile<2>([&]{
             auto xy=dispatch_id().xy();_image->write(xy,_exact->read(xy));
         });
+        if(gpu.query("vk_timeline_active")=="1"){
+            auto label=[&](const char *name,uint64_t handle){
+                std::string q="vk_timeline_label:shader:"+std::to_string(handle)+":"+name;
+                (void)gpu.query(luisa::string_view{q});
+            };
+            label("CubemapPreview4x4",_trace_preview.handle());
+            label("CubemapResolve",_resolve.handle());
+            label("CubemapDirect",_direct.handle());
+            label("CubemapIdleExact",_trace_exact.handle());
+            label("CubemapPublish",_publish.handle());
+            label("CubemapBake",_capture.handle());
+            label("CubemapSunBake",_capture_sun.handle());
+            label("CubemapSkyBake",_capture_sky.handle());
+        }
     }
 
     void sun_basis()

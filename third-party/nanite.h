@@ -27629,7 +27629,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         program_owner->retain(F::partition,partition_program);
         program_owner->retain(F::native_indexed,indexed_shader);
     }
-#if NANITE_DEBUG_TIMING
+    if(gpu.query("vk_timeline_active")=="1") {
     auto label_basic=[&](const char *name,uint64_t handle) {
         const std::string query="vk_timeline_label:shader:"+std::to_string(handle)+":"+name;
         (void)gpu.query(luisa::string_view{query});
@@ -27700,7 +27700,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         label_basic("BasicHybridResolve",hybrid_resolve.handle());
         label_basic("BasicHybridDispatch",hybrid_prepare.handle());
     }
-#endif
+    }
     const bool profile=env_enabled("NANITE_BASIC_PROFILE");
     const bool verbose_diagnostics=profile||env_enabled("NANITE_BASIC_VERBOSE_DIAGNOSTICS");
     // A soft workload target, never a hard geometry drop. The requested
