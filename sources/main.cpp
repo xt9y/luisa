@@ -209,9 +209,6 @@ namespace init
         SHADERS[0] = shader(nullptr, [](luisa::compute::ImageFloat image) {
             image.write(luisa::compute::dispatch_id().xy(), luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f));
         });
-#define NANITE_PREVIEW_MODE 1
-        const char *mode = std::getenv("NANITE_PREVIEW_MODE");
-        const bool depth_view = mode && std::strcmp(mode, "depth") == 0;
 
         auto buffers = nanite_get_buffers(NANITE->renderer);
         auto &ids = *static_cast<luisa::compute::Buffer<uint32_t> *>(buffers.id);
@@ -228,28 +225,20 @@ namespace init
                 luisa::compute::UInt index = id / NANITE_CLUSTER_TRIANGLES;
 
                 luisa::compute::if_(index < buffers.cluster_capacity, [&] {
-                    if (depth_view)
-                    {
-                        luisa::compute::Float z = 1.f / (1.f + luisa::compute::max(luisa::compute::as<float>(depth->read(pixel)), 0.f));
-                        rgb = luisa::compute::make_float3(z, z, z);
-                    }
-                    else
-                    {
-                        auto cluster = clusters->read(index);
-                        luisa::compute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
+                    auto cluster = clusters->read(index);
+                    luisa::compute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
 
-                        hash ^= hash >> 16u;
-                        hash *= 0x7feb352du;
-                        hash ^= hash >> 15u;
-                        hash *= 0x846ca68bu;
-                        hash ^= hash >> 16u;
+                    hash ^= hash >> 16u;
+                    hash *= 0x7feb352du;
+                    hash ^= hash >> 15u;
+                    hash *= 0x846ca68bu;
+                    hash ^= hash >> 16u;
 
-                        rgb = luisa::compute::make_float3(
-                            luisa::compute::cast<float>(hash & 255u),
-                            luisa::compute::cast<float>((hash >> 8u) & 255u),
-                            luisa::compute::cast<float>((hash >> 16u) & 255u)
-                        ) / 255.f * .8f + .2f;
-                    }
+                    rgb = luisa::compute::make_float3(
+                        luisa::compute::cast<float>(hash & 255u),
+                        luisa::compute::cast<float>((hash >> 8u) & 255u),
+                        luisa::compute::cast<float>((hash >> 16u) & 255u)
+                    ) / 255.f * .8f + .2f;
                 });
             });
 
