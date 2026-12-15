@@ -484,6 +484,14 @@ namespace cubemap
             });
         }
 
+        static Float half_value(UInt bits)
+        {
+            UInt exponent=(bits>>10u)&31u,mantissa=bits&1023u,sign=(bits&32768u)<<16u;
+            Float value=ite(exponent==0u,cast<float>(mantissa)*5.960464477539063e-8f,
+                as<float>(((exponent+112u)<<23u)|(mantissa<<13u)));
+            return ite(sign!=0u,-value,value);
+        }
+
         template<bool ReceiverOnly=false,typename F>
         void primary(UInt2 xy,Float3 eye,Float3 forward,Float3 right,Float3 up,
             const Buffer<F4> &materials,U material_count,Bool model,Bool need_normal,F fn) const
@@ -496,7 +504,26 @@ namespace cubemap
                 Float3 view_ray = forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up;
                 auto d = normalize(view_ray);
                 auto p = eye+view_ray*z;
-                surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,need_normal,[&](const Surface &s){fn(s,d,z);});
+                auto decode=[&]{
+                    surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,need_normal,[&](const Surface &s){fn(s,d,z);});
+                };
+                if(buffers.surface_attributes) {
+                    auto a=(*static_cast<HitImage *>(buffers.surface_attributes))->read(xy);
+                    if_((a.x==INVALID)|(a.y==0x7e017e01u),decode).else_([&]{
+                        Float3 gn=normal(a.x),n=normal(q.w);
+                        Float4 mat=make_float4(0.f,0.f,0.f,-1.f);
+                        Float3 color=make_float3(0.f);
+                        Float2 uv=make_float2(0.f);Bool textured=false;
+                        if constexpr(!ReceiverOnly) {
+                            UInt material=info->read(id/LANES).w;
+                            if_(material<material_count,[&]{mat=materials->read(material);});
+                            textured=model&(mat.w>=0.f)&(a.y!=0x7e007e00u);
+                            if_(textured,[&]{uv=make_float2(half_value(a.y&65535u),half_value(a.y>>16u));});
+                            if_(model&!textured,[&]{color=colors->read(instance).xyz();});
+                        }
+                        fn(Surface{p,n,gn,uv,color,mat,id,instance,textured},d,z);
+                    });
+                }else decode();
             });
         }
     };
