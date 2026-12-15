@@ -64,10 +64,30 @@ execute_process(
     RESULT_VARIABLE nanite_visibility_patch_already_applied
     OUTPUT_QUIET ERROR_QUIET)
 if(NOT nanite_visibility_patch_already_applied EQUAL 0)
-    execute_process(
-        COMMAND git apply "${nanite_visibility_patch}"
-        WORKING_DIRECTORY "${source}"
-        COMMAND_ERROR_IS_FATAL ANY)
+    # Migrate an existing SDK that already has the original RG32-only patch.
+    # Fresh submodules instead receive the complete updated patch.
+    set(visibility_source "${source}/src/backends/vk/raster_pipeline.cpp")
+    file(READ "${visibility_source}" visibility_text)
+    set(old_visibility "const bool preserve_visibility = a.format == VK_FORMAT_R32G32_UINT;")
+    string(FIND "${visibility_text}" "${old_visibility}" old_visibility_offset)
+    if(NOT old_visibility_offset EQUAL -1)
+        string(REPLACE "${old_visibility}"
+            "const bool preserve_visibility = a.format == VK_FORMAT_R32G32_UINT || a.format == VK_FORMAT_R32G32B32A32_UINT;"
+            visibility_text "${visibility_text}")
+        string(REPLACE "Nanite's R32G32_UINT visibility attachment is cleared by compute,"
+            "Nanite's integer visibility attachment is cleared by compute,"
+            visibility_text "${visibility_text}")
+        file(WRITE "${visibility_source}" "${visibility_text}")
+        execute_process(
+            COMMAND git apply --check --reverse "${nanite_visibility_patch}"
+            WORKING_DIRECTORY "${source}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    else()
+        execute_process(
+            COMMAND git apply "${nanite_visibility_patch}"
+            WORKING_DIRECTORY "${source}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
 endif()
 
 # The software visibility path uses 64-bit atomics only when the logical

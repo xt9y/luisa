@@ -10,10 +10,10 @@ diff --git a/src/backends/vk/raster_pipeline.cpp b/src/backends/vk/raster_pipeli
 -        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 -        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 -        a.initialLayout = color_attachment_image_layout;
-+        // Nanite's R32G32_UINT visibility attachment is cleared by compute,
++        // Nanite's integer visibility attachment is cleared by compute,
 +        // then incrementally updated by depth-tested indirect draws. Integer
 +        // attachments cannot enable blending merely to request preservation.
-+        const bool preserve_visibility = a.format == VK_FORMAT_R32G32_UINT;
++        const bool preserve_visibility = a.format == VK_FORMAT_R32G32_UINT || a.format == VK_FORMAT_R32G32B32A32_UINT;
 +        a.loadOp = preserve_visibility ? VK_ATTACHMENT_LOAD_OP_LOAD : color_attachment_load_op;
 +        a.storeOp = color_attachment_store_op;
 +        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;

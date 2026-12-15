@@ -27445,15 +27445,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         create_hardware_raster_shader(gpu,false,true,false,true,pages.packed_geometry,persistent_instances):
         std::shared_ptr<NativeRasterShader>{};
     uint compact_index_capacity=0u;
-    // The resident shading consumer requires an exact triangle ID, not just
-    // the cluster ID. On MoltenVK use the explicit per-triangle vertex ID
-    // path by default instead of deriving it from the indexed primitive ID.
-    bool compact_index_requested=env_enabled("NANITE_CLUSTER_INDEXED");
-#if defined(__APPLE__)
-    if(scene.basic_resident_only&&!std::getenv("NANITE_CLUSTER_INDEXED"))
-        compact_index_requested=false;
-#endif
-    if(compact_enabled&&compact_index_requested) {
+    if(compact_enabled&&env_enabled("NANITE_CLUSTER_INDEXED")) {
         uint64_t bytes=16u*1024u*1024u;
         if(const char *v=std::getenv("NANITE_CLUSTER_INDEX_MIB");v&&*v) {
             char *end=nullptr;const auto n=std::strtoul(v,&end,10);
