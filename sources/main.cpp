@@ -159,8 +159,10 @@ namespace renderer
 
     static void imgui()
     {
-        for (Shader shader : init::SHADERS) 
+        for (auto &shader : init::SHADERS)
         {
+            if (!shader.name || !shader.viewport_texture) continue;
+
             if (ImGui::Begin(shader.name))
             {
                 init::STREAM << shader.dispatch();
