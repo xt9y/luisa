@@ -1,3 +1,4 @@
+#include "sources/cubemap.h"
 #include "sources/init.h"
 #include "sources/model.h"
 #include "sources/cam.h"
@@ -57,6 +58,7 @@ namespace init
     static constexpr int MAX_SHADER_COUNT = 8;
     static Shader<> SHADERS[MAX_SHADER_COUNT];
     static Nanite *NANITE = nullptr;
+    static Cubemap *CUBEMAP = nullptr;
 
     static uint32_t env_uint(
         const char *name, uint32_t fallback, uint32_t lo, uint32_t hi)
@@ -71,6 +73,16 @@ namespace init
             throw std::runtime_error(std::string("Invalid ") + name);
 
         return static_cast<uint32_t>(parsed);
+    }
+
+    static void cubemap() 
+    {
+        CUBEMAP = new Cubemap(
+            GPU,
+            STREAM,
+            openusd::load_scene(MODEL_PATH),
+            RESOLUTION
+        );
     }
 
     static void luisa(char **argv)
@@ -136,6 +148,8 @@ namespace renderer
     static void update()
     {
         if (!FRAME_LIMIT) CAMERA->update();
+
+        init::CUBEMAP->render(init::STREAM, CAMERA->view());
     }
 
     static void luisa()
@@ -160,6 +174,8 @@ namespace renderer
 
     static void imgui()
     {
+        init::CUBEMAP->controls();
+
         for (auto &shader : init::SHADERS)
         {
             if (!shader.name || !shader.viewport_texture)
@@ -282,6 +298,10 @@ namespace init
 
             image.write(xy, make_float4(rgb, 1.f));
         });
+
+        SHADERS[3] = shader("Cubemap", [](luisa::compute::ImageFloat image) {
+            CUBEMAP->draw(image);
+        });
     }
 
     static void shutdown()
@@ -298,6 +318,9 @@ namespace init
             NANITE = nullptr;
         }
 
+        delete CUBEMAP;
+        CUBEMAP = nullptr;
+
         delete renderer::SCENE;
         delete renderer::CAMERA;
         delete WINDOW;
@@ -308,6 +331,7 @@ namespace init
 
         STREAM = {};
         GPU = {};
+
         delete CONTEXT;
         CONTEXT = nullptr;
     }
@@ -327,6 +351,7 @@ int main(int argc, char **argv)
         init::imgui();
         model::register_usd_plugins(argv[0]);
         init::renderer();
+        init::cubemap();
         init::shaders();
 
         while (!init::WINDOW->should_close() && 
