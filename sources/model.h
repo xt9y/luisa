@@ -34,6 +34,7 @@ namespace model
     {
     private:
         std::string _path;
+        std::vector<scene::Material> _materials;
         NaniteScene _nanite{nullptr, nanite_scene_destroy};
 
         void _build_nanite()
@@ -51,6 +52,12 @@ namespace model
                 if (source_id != meshIds.size())
                     throw std::runtime_error(
                         "USD streamed mesh IDs are not sequential");
+                if (source.material_id != UINT32_MAX)
+                {
+                    if (_materials.size() <= source.material_id)
+                        _materials.resize(size_t(source.material_id) + 1u);
+                    _materials[source.material_id] = material;
+                }
                 nanite_mesh mesh{};
                 mesh.vertex_count = source.positions.size() / 3u;
                 mesh.positions = source.positions.data();
@@ -117,10 +124,16 @@ namespace model
             return _nanite.get();
         }
 
+        const std::vector<scene::Material> &materials() const noexcept
+        {
+            return _materials;
+        }
+
         void reset()
         {
             _nanite.reset();
             _path.clear();
+            _materials.clear();
         }
     };
 

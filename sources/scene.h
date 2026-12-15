@@ -11,6 +11,9 @@ namespace scene
     {
         std::string name;
         std::array<float, 4> base_color{0.7f, 0.7f, 0.7f, 1.0f};
+        std::array<float, 3> emission{};
+        std::string albedo_path;
+        bool authored_color = false, albedo_srgb = true;
         float metallic{};
         float roughness{1.0f};
     };

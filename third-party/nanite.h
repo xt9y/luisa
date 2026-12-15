@@ -191,6 +191,7 @@ typedef struct nanite_buffers {
     uint32_t packed_pages; /* table slots are uint4 word offsets when set */
     uint32_t cluster_capacity; /* logical capacity; backing buffers may have spare storage */
     uint32_t page_count; /* logical page count, independent of retained table capacity */
+    void *instance_id; /* Buffer<uint32_t>: winning physical transform slot, basic renderer only */
 } nanite_buffers;
 
 /* Status functions return 1 on success, 0 on failure; create returns NULL,
@@ -13749,8 +13750,8 @@ template<class T> static lcompute::Buffer<T> basic_create_buffer(lcompute::Devic
     return gpu.create_buffer<T>(count);
 }
 static auto basic_create_visibility_image(lcompute::Device &gpu,uint w,uint h) {
-    basic_reserve_allocation(uint64_t(w)*h*8u);
-    return gpu.create_image<uint>(lcompute::PixelStorage::INT2,luisa::make_uint2(w,h),1u,false,true);
+    basic_reserve_allocation(uint64_t(w)*h*16u);
+    return gpu.create_image<uint>(lcompute::PixelStorage::INT4,luisa::make_uint2(w,h),1u,false,true);
 }
 static auto basic_create_visibility_depth(lcompute::Device &gpu,uint w,uint h) {
     basic_reserve_allocation(uint64_t(w)*h*4u);
@@ -16997,7 +16998,7 @@ struct BasicFrameTargets {
     lcompute::Image<uint> target;
     lcompute::DepthBuffer attachment;
     uint64_t bytes() const {
-        return depth.size_bytes()+id.size_bytes()+hzb.size_bytes()+mip_info.size_bytes()+uint64_t(width)*height*12u;
+        return depth.size_bytes()+id.size_bytes()+hzb.size_bytes()+mip_info.size_bytes()+uint64_t(width)*height*20u;
     }
     static uint mip_words(uint w,uint h) {
         uint result=0u;
@@ -17969,7 +17970,8 @@ static uint64_t basic_gpu_minimum_new_bytes(const Scene &s,const nanite_config &
     const uint64_t queue=std::max<uint64_t>(1u,std::min<uint64_t>(pages,MAX_PAGE_REQUESTS_PER_FRAME));
     uint64_t bytes=12u*pages+12u*queue+8u+42u*sizeof(uint)-shared_request_bytes;
     if(!may_share_pool)bytes+=uint64_t(c.page_pool_mib)*1048576u;
-    if(!may_share_frame)bytes+=uint64_t(c.width)*c.height*20u; // depth/id, color target, depth attachment
+    if(!may_share_frame)bytes+=uint64_t(c.width)*c.height*28u; // depth/id, RGBA32 visibility, depth attachment
+    bytes+=uint64_t(c.width)*c.height*4u; // winning physical instance
     if(!may_share_instances) {
         bytes+=uint64_t(s.instance_transform_count()+s.instance_count()+s.instance_bounds_count())*sizeof(float4);
         bytes+=uint64_t(s.instance_scale_count())*sizeof(float);
@@ -18641,6 +18643,7 @@ struct Visibility {
     std::shared_ptr<BasicFrameTargets> basic_frame;
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
+    lcompute::Buffer<uint> instance_id;
     lcompute::Buffer<uint> counts;
     lcompute::Buffer<uint> debug_counts;
 
@@ -18940,6 +18943,7 @@ struct Visibility {
                     detached_frame:std::make_shared<BasicFrameTargets>(gpu,stream,width,height)):nullptr),
         depth(basic_frame?basic_frame->depth:basic_create_buffer<uint>(gpu,pixels)),
         id(basic_frame?basic_frame->id:basic_create_buffer<uint>(gpu,pixels)),
+        instance_id(s.basic_flat?basic_create_buffer<uint>(gpu,pixels):lcompute::Buffer<uint>{}),
         counts(basic_create_buffer<uint>(gpu,4u)),
         debug_counts(basic_create_buffer<uint>(gpu,38u)),
         clusters(retain_visibility_tables?lcompute::Buffer<uint4>{}:basic_create_buffer<uint4>(gpu,std::max<size_t>(1u,
@@ -19468,6 +19472,9 @@ bool fallback_active(uint group,uint index) {
 #endif
 layout(location = 0) flat out uint visibility_id;
 layout(location = 1) out float camera_z;
+#if NANITE_BASIC_CELLS
+layout(location = 7) flat out uint visibility_instance;
+#endif
 #if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
 layout(location = 2) out vec3 fragment_world;
 #endif
@@ -19616,6 +19623,9 @@ void main() {
         gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
         camera_z = 0.0;
         visibility_id = 0xffffffffu;
+#if NANITE_BASIC_CELLS
+        visibility_instance = 0xffffffffu;
+#endif
 #if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
         fragment_world = vec3(0.0);
 #endif
@@ -19644,6 +19654,9 @@ void main() {
 #endif
 #if NANITE_INSTANCE_SLOTS
     transform_index=instance_slots.values[transform_index];
+#endif
+#if NANITE_BASIC_CELLS
+    visibility_instance=transform_index;
 #endif
     vec4 r0 = transforms.values[transform_index * 3u + 0u];
     vec4 r1 = transforms.values[transform_index * 3u + 1u];
@@ -19715,7 +19728,12 @@ layout(push_constant) uniform Camera {
 } camera;
 layout(location = 0) flat in uint visibility_id;
 layout(location = 1) in float camera_z;
+#if NANITE_BASIC_CELLS
+layout(location = 7) flat in uint visibility_instance;
+layout(location = 0) out uvec4 output_visibility;
+#else
 layout(location = 0) out uvec2 output_visibility;
+#endif
 #if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
 layout(location = 2) in vec3 fragment_world;
 #else
@@ -19809,9 +19827,14 @@ void main() {
     if (dot(q,q) > 1.0) discard;
 #endif
 #if NANITE_INDEXED_BASIC
-    output_visibility = uvec2(visibility_id + uint(gl_PrimitiveID), floatBitsToUint(z));
+    uint winner = visibility_id + uint(gl_PrimitiveID);
 #else
-    output_visibility = uvec2(visibility_id, floatBitsToUint(z));
+    uint winner = visibility_id;
+#endif
+#if NANITE_BASIC_CELLS
+    output_visibility = uvec4(winner, floatBitsToUint(z), visibility_instance, 0u);
+#else
+    output_visibility = uvec2(winner, floatBitsToUint(z));
 #endif
 }
 )";
@@ -23798,7 +23821,7 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
                 BufferVar<uint> hybrid_depth,
                 BufferVar<uint> hybrid_id,BufferVar<Packed> packed_visibility,
                 UInt hybrid_capacity,
-                Bool depth_pass,Float4 eye,Float4 fwd,Float4 right,Float4 up,
+                Bool depth_pass,Bool instance_pass,BufferVar<uint> winner_instance,Float4 eye,Float4 fwd,Float4 right,Float4 up,
             Float4 volume_center,Float4 volume_inv) {
             auto physical_instance=[&](UInt id)->UInt {
                 if(persistent_instances)return transform_slots->read(id);
@@ -23908,14 +23931,22 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
                                         Float z=abs(area)/inverse;
                                         if_((z>eye.w)&(z<FLT_MAX),[&]{
                                             UInt pixel=y*width+x,depth_bits=as<uint>(z);
+                                            UInt winner=ref.x*LANES+triangle;
                                             if constexpr(Atomic64) {
-                                                ULong key=(cast<luisa::ulong>(depth_bits)<<32u)|cast<luisa::ulong>(ref.x*LANES+triangle);
-                                                packed_visibility->atomic(pixel).fetch_min(key);
+                                                ULong key=(cast<luisa::ulong>(depth_bits)<<32u)|cast<luisa::ulong>(winner);
+                                                if_(instance_pass,[&]{
+                                                    if_(packed_visibility->read(pixel)==key,[&]{winner_instance->atomic(pixel).fetch_min(slot);});
+                                                }).else_([&]{packed_visibility->atomic(pixel).fetch_min(key);});
                                             } else {
-                                                if_(depth_pass,[&]{hybrid_depth->atomic(pixel).fetch_min(depth_bits);})
-                                                .else_([&]{
-                                                    if_(hybrid_depth->read(pixel)==depth_bits,[&]{
-                                                        hybrid_id->atomic(pixel).fetch_min(ref.x*LANES+triangle);
+                                                if_(instance_pass,[&]{
+                                                    if_((hybrid_depth->read(pixel)==depth_bits)&(hybrid_id->read(pixel)==winner),
+                                                        [&]{winner_instance->atomic(pixel).fetch_min(slot);});
+                                                }).else_([&]{
+                                                    if_(depth_pass,[&]{hybrid_depth->atomic(pixel).fetch_min(depth_bits);})
+                                                    .else_([&]{
+                                                        if_(hybrid_depth->read(pixel)==depth_bits,[&]{
+                                                            hybrid_id->atomic(pixel).fetch_min(winner);
+                                                        });
                                                     });
                                                 });
                                             }
@@ -23962,7 +23993,7 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
         };
         auto build_resolve64=[&] {
             return gpu.compile<1>([&](ImageUInt target,BufferVar<luisa::ulong> packed,
-                    BufferVar<uint> depth,BufferVar<uint> id) {
+                    BufferVar<uint> depth,BufferVar<uint> id,BufferVar<uint> instance) {
                 UInt i=dispatch_id().x;
                 UInt4 hw=target->read(make_uint2(i%width,i/width));
                 ULong key=packed->read(i);
@@ -23970,6 +24001,7 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
                 Bool software=(v!=INVALID)&(z<hw.y);
                 depth->write(i,ite(software,z,hw.y));
                 id->write(i,ite(software,v,hw.x));
+                if_(!software,[&]{instance->write(i,hw.z);});
             });
         };
         auto hybrid_clear64=atomic64?build_clear64():decltype(build_clear64()){};
@@ -23977,7 +24009,7 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
         auto hybrid_resolve64=atomic64?build_resolve64():decltype(build_resolve64()){};
         auto hybrid_resolve=gpu.compile<1>([&](ImageUInt target,
                 BufferVar<uint> hybrid_depth,
-                BufferVar<uint> hybrid_id) {
+                BufferVar<uint> hybrid_id,BufferVar<uint> instance) {
     
             UInt i=dispatch_id().x;
             UInt4 hardware=target->read(make_uint2(i%width,i/width));
@@ -23985,6 +24017,7 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
             Bool software=(id!=INVALID)&(z<hardware.y);
             hybrid_id->write(i,ite(software,id,hardware.x));
             hybrid_depth->write(i,ite(software,z,hardware.y));
+            if_(!software,[&]{instance->write(i,hardware.z);});
         });
         return std::tuple{hybrid_clear,hybrid_prepare,hybrid_raster,hybrid_resolve,hybrid_advance,hybrid_raster64,hybrid_clear64,hybrid_unpack64,hybrid_resolve64};
     };
@@ -24015,14 +24048,15 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
 static auto acquire_basic_frame_programs(lcompute::Device &gpu,bool packed_depth) {
     using namespace lcompute;
     auto build=[&] {
-        auto clear=gpu.compile<1>([](ImageUInt target,UInt width) {
+        auto clear=gpu.compile<1>([](ImageUInt target,BufferVar<uint> instance,UInt width) {
             UInt i=dispatch_id().x;
-            target->write(make_uint2(i%width,i/width),make_uint4(INVALID,FAR_DEPTH,0u,0u));
+            target->write(make_uint2(i%width,i/width),make_uint4(INVALID,FAR_DEPTH,INVALID,0u));
+            instance->write(i,INVALID);
         });
-        auto resolve=gpu.compile<1>([](ImageUInt target,BufferVar<uint> id,BufferVar<uint> depth,UInt width) {
+        auto resolve=gpu.compile<1>([](ImageUInt target,BufferVar<uint> id,BufferVar<uint> depth,BufferVar<uint> instance,UInt width) {
             UInt i=dispatch_id().x;
             UInt4 value=target->read(make_uint2(i%width,i/width));
-            id->write(i,value.x);depth->write(i,value.y);
+            id->write(i,value.x);depth->write(i,value.y);instance->write(i,value.z);
         });
         auto build_hzb_base=[&]<bool Packed>() {
             using Depth=std::conditional_t<Packed,luisa::ulong,uint>;
@@ -24467,6 +24501,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     vis.inventory.buffer(pages.compact_requests,MemoryClass::streaming);
     vis.inventory.buffer(vis.depth,MemoryClass::frame);
     vis.inventory.buffer(vis.id,MemoryClass::frame);
+    vis.inventory.buffer(vis.instance_id,MemoryClass::frame);
     vis.inventory.buffer(vis.counts,MemoryClass::metadata);
     vis.inventory.buffer(vis.debug_counts,MemoryClass::metadata);
     vis.inventory.buffer(vis.clusters,MemoryClass::metadata);
@@ -25852,12 +25887,12 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         triangle_batch_count,raster_batch_count-triangle_batch_count);
     const auto cell_center_radius=scene.basic_cell_center_radius;
     const float chunk_size=scene.spatial_chunk_size;
-    if(!vis.basic_frame)guard(uint64_t(pixels)*12u);
+    if(!vis.basic_frame)guard(uint64_t(pixels)*20u);
     auto target = vis.basic_frame?vis.basic_frame->target:
         basic_create_visibility_image(gpu,width,height);
     auto depth = vis.basic_frame?vis.basic_frame->attachment:
         basic_create_visibility_depth(gpu,width,height);
-    vis.inventory.add(MemoryKind::image,target.handle(),uint64_t(pixels)*8u,MemoryClass::frame);
+    vis.inventory.add(MemoryKind::image,target.handle(),uint64_t(pixels)*16u,MemoryClass::frame);
     vis.inventory.add(MemoryKind::depth,depth.handle(),uint64_t(pixels)*4u,MemoryClass::frame);
     guard(0u);
     draw_timing.reset();
@@ -27968,7 +28003,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         const auto started=std::chrono::steady_clock::now();
         CommandList commands;
         commands << depth.clear(1.f);
-        commands << clear(target,width).dispatch(pixels);
+        commands << clear(target,vis.instance_id,width).dispatch(pixels);
         if(hybrid_enabled) {
             commands << hybrid_clear(hybrid_count,hybrid_processed,hybrid_depth,hybrid_id).dispatch(hybrid_atomic64?1u:pixels);
             if(hybrid_atomic64)commands << hybrid_clear64(hybrid_packed).dispatch(pixels);
@@ -28158,9 +28193,9 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
             if(!hybrid_enabled)return;
             commands << hybrid_prepare(hybrid_count,hybrid_processed,hybrid_capacity,true,hybrid_dispatch).dispatch(1u);
             if(hybrid_atomic64) {
-                commands << hybrid_raster64(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_packed,hybrid_capacity,true,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+                commands << hybrid_raster64(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_packed,hybrid_capacity,true,false,vis.instance_id,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
                 if(occlusion&&!packed_hzb)commands << hybrid_unpack64(hybrid_packed,hybrid_depth).dispatch(pixels);
-            } else commands << hybrid_raster(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_count,hybrid_capacity,true,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+            } else commands << hybrid_raster(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_count,hybrid_capacity,true,false,vis.instance_id,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
             commands << hybrid_advance(hybrid_count,hybrid_processed,hybrid_capacity).dispatch(1u);
         };
         auto pyramid=[&]{
@@ -28330,13 +28365,19 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         }
         if(hybrid_enabled) {
             if(!occlusion)flush_hybrid_depth();
-            if(hybrid_atomic64)commands << hybrid_resolve64(target,hybrid_packed,hybrid_depth,hybrid_id).dispatch(pixels);
-            else {
-                commands << hybrid_prepare(hybrid_count,hybrid_processed,hybrid_capacity,false,hybrid_dispatch).dispatch(1u);
-                commands << hybrid_raster(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_count,hybrid_capacity,false,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
-                commands << hybrid_resolve(target,hybrid_depth,hybrid_id).dispatch(pixels);
+            // A depth/triangle key alone cannot identify a shared cluster's
+            // winning placement. Resolve the physical instance after the key
+            // is complete, including deterministic ties between instances.
+            commands << hybrid_prepare(hybrid_count,hybrid_processed,hybrid_capacity,false,hybrid_dispatch).dispatch(1u);
+            if(hybrid_atomic64) {
+                commands << hybrid_raster64(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_packed,hybrid_capacity,false,true,vis.instance_id,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+                commands << hybrid_resolve64(target,hybrid_packed,hybrid_depth,hybrid_id,vis.instance_id).dispatch(pixels);
+            } else {
+                commands << hybrid_raster(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_count,hybrid_capacity,false,false,vis.instance_id,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+                commands << hybrid_raster(hybrid_count,hybrid_processed,hybrid_queue,raster_list,pages.table,pages.pool,transform_slots,vis.transforms,hybrid_depth,hybrid_id,hybrid_count,hybrid_capacity,false,true,vis.instance_id,eye,fwd,right,up,volume_center,volume_inv).dispatch(hybrid_dispatch,0u,1u);
+                commands << hybrid_resolve(target,hybrid_depth,hybrid_id,vis.instance_id).dispatch(pixels);
             }
-        } else commands << copy(target,vis.id,vis.depth,width).dispatch(pixels);
+        } else commands << copy(target,vis.id,vis.depth,vis.instance_id,width).dispatch(pixels);
         if(async_measure) {
             diagnostic->camera=camera;
             diagnostic->sample_frame=diagnostic_frame;
@@ -32884,7 +32925,8 @@ nanite_buffers nanite_get_buffers(nanite_renderer *r)
             &r->generation->bindings->vis.transforms, &r->generation->bindings->vis.colors, &r->generation->bindings->pages.pool, &r->generation->bindings->pages.table,
             r->generation->config.width, r->generation->config.height, &r->generation->bindings->vis.counts,
             uint32_t(nanite_detail::has_shared_instances(*r->generation->bindings->scene)),uint32_t(r->generation->bindings->pages.packed_geometry),
-            r->generation->bindings->vis.capacity,nanite_detail::narrow(r->generation->bindings->pages.gpu_page_count())};
+            r->generation->bindings->vis.capacity,nanite_detail::narrow(r->generation->bindings->pages.gpu_page_count()),
+            r->generation->bindings->scene->basic_flat?&r->generation->bindings->vis.instance_id:nullptr};
 }
 
 #if NANITE_DEBUG_TIMING

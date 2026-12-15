@@ -54,6 +54,9 @@ void register_plugins(const char *executable);
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/value.h>
 #include <pxr/usd/sdf/path.h>
+#include <pxr/usd/sdf/assetPath.h>
+#include <pxr/usd/sdf/propertySpec.h>
+#include <pxr/usd/sdf/layer.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/metrics.h>
@@ -366,26 +369,79 @@ namespace openusd
 
             scene::Material imported;
             imported.name = material.GetPrim().GetName().GetString();
-            for (const UsdPrim &child : material.GetPrim().GetChildren())
+            for (const UsdPrim &child : UsdPrimRange(material.GetPrim()))
             {
                 UsdShadeShader shader(child);
                 if (!shader) continue;
                 TfToken shaderId;
-                if (!shader.GetIdAttr().Get(&shaderId) ||
-                    shaderId != TfToken("UsdPreviewSurface")) continue;
+                if (!shader.GetIdAttr().Get(&shaderId)) continue;
+                if (shaderId != TfToken("UsdPreviewSurface") &&
+                    shaderId != TfToken("ND_UsdPreviewSurface_surfaceshader") &&
+                    shaderId != TfToken("ND_standard_surface_surfaceshader") &&
+                    shaderId != TfToken("ND_gltf_pbr_surfaceshader")) continue;
 
                 GfVec3f color;
                 auto diffuse = shader.GetInput(TfToken("diffuseColor"));
+                if (!diffuse) diffuse = shader.GetInput(TfToken("base_color"));
+                if (!diffuse) diffuse = shader.GetInput(TfToken("baseColor"));
                 if (diffuse && diffuse.Get(&color))
                 {
                     imported.base_color[0] = color[0];
                     imported.base_color[1] = color[1];
                     imported.base_color[2] = color[2];
+                    imported.authored_color = true;
+                }
+                UsdShadeConnectableAPI source;
+                TfToken output;
+                UsdShadeAttributeType sourceType;
+                if (diffuse && diffuse.GetConnectedSource(&source, &output, &sourceType))
+                {
+                    UsdShadeShader texture;
+                    UsdShadeInput fileInput;
+                    for (int hop=0; hop<=8; ++hop)
+                    {
+                        texture=UsdShadeShader(source.GetPrim());
+                        fileInput=texture.GetInput(TfToken("file"));
+                        if (!fileInput) fileInput=texture.GetInput(TfToken("filename"));
+                        if (fileInput || hop==8) break;
+                        auto port=source.GetOutput(output);
+                        if (!port || !port.GetConnectedSource(&source,&output,&sourceType)) break;
+                    }
+                    SdfAssetPath file;
+                    if (fileInput && fileInput.Get(&file))
+                    {
+                        imported.albedo_path = file.GetResolvedPath();
+                        if (imported.albedo_path.empty())
+                        {
+                            auto relative = std::filesystem::path(file.GetAssetPath());
+                            for (const auto &spec : fileInput.GetAttr().GetPropertyStack(UsdTimeCode::Default()))
+                            {
+                                if (!spec || !spec->GetLayer()) continue;
+                                auto parent = std::filesystem::path(spec->GetLayer()->GetRealPath()).parent_path();
+                                auto candidate = (parent / relative).lexically_normal();
+                                std::error_code ec;
+                                if (std::filesystem::is_regular_file(candidate, ec))
+                                {
+                                    imported.albedo_path = candidate.string();
+                                    break;
+                                }
+                            }
+                            if (imported.albedo_path.empty()) imported.albedo_path = relative.string();
+                        }
+                        TfToken space;
+                        auto colorSpace = texture.GetInput(TfToken("sourceColorSpace"));
+                        if (colorSpace && colorSpace.Get(&space) && space == TfToken("raw"))
+                            imported.albedo_srgb = false;
+                    }
                 }
                 float opacity = 1.0f;
                 auto opacityInput = shader.GetInput(TfToken("opacity"));
                 if (opacityInput) opacityInput.Get(&opacity);
                 imported.base_color[3] = opacity;
+                GfVec3f emitted;
+                auto emission = shader.GetInput(TfToken("emissiveColor"));
+                if (emission && emission.Get(&emitted))
+                    imported.emission = {emitted[0], emitted[1], emitted[2]};
                 auto metallic = shader.GetInput(TfToken("metallic"));
                 if (metallic) metallic.Get(&imported.metallic);
                 auto roughness = shader.GetInput(TfToken("roughness"));

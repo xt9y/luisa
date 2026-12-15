@@ -1,6 +1,6 @@
-#include "sources/cubemap.h"
 #include "sources/init.h"
 #include "sources/model.h"
+#include "sources/cubemap.h"
 #include "sources/cam.h"
 #include <cstdint>
 #include <luisa/gui/imgui_window.h>
@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -75,16 +76,6 @@ namespace init
         return static_cast<uint32_t>(parsed);
     }
 
-    static void cubemap() 
-    {
-        CUBEMAP = new Cubemap(
-            GPU,
-            STREAM,
-            openusd::load_scene(MODEL_PATH),
-            RESOLUTION
-        );
-    }
-
     static void luisa(char **argv)
     {
         CONTEXT = new luisa::compute::Context(argv[0]);
@@ -144,18 +135,38 @@ namespace renderer
     static Camera *CAMERA = nullptr;
     static uint32_t FRAME = 0;
     static uint32_t FRAME_LIMIT = 0;
+    static std::optional<nanite_camera> LAST_VIEW;
+    static float LAST_LOD = -1.f;
 
     static void update()
     {
         if (!FRAME_LIMIT) CAMERA->update();
-
-        init::CUBEMAP->render(init::STREAM, CAMERA->view());
     }
 
     static void luisa()
     {
         auto view = CAMERA->view();
-        model::check(nanite_render(init::NANITE->renderer, &view));
+        auto same = [](const nanite_camera &a, const nanite_camera &b) {
+            for (int i = 0; i < 3; ++i)
+                if (a.position[i] != b.position[i] || a.forward[i] != b.forward[i] ||
+                    a.right[i] != b.right[i] || a.up[i] != b.up[i] ||
+                    a.render_center[i] != b.render_center[i] || a.render_axes[i] != b.render_axes[i])
+                    return false;
+            return a.near_plane == b.near_plane && a.tan_half_fov_y == b.tan_half_fov_y &&
+                a.debug_render_cells == b.debug_render_cells &&
+                a.debug_visibility_flags == b.debug_visibility_flags;
+        };
+
+        bool changed = !LAST_VIEW || !same(*LAST_VIEW, view) || LAST_LOD != init::NANITE->config.lod_pixels;
+
+        // The entire scene is resident and immutable. Keep the primary
+        // visibility stable while exact reflection strips are restored.
+        if (changed || FRAME_LIMIT)
+            model::check(nanite_render(init::NANITE->renderer, &view));
+
+        init::CUBEMAP->render(init::STREAM, view, changed);
+        LAST_VIEW = view;
+        LAST_LOD = init::NANITE->config.lod_pixels;
 
         auto &target = init::WINDOW->framebuffer();
         init::STREAM << init::SHADERS[0].viewport_shader(target).dispatch(target.size());
@@ -174,8 +185,6 @@ namespace renderer
 
     static void imgui()
     {
-        init::CUBEMAP->controls();
-
         for (auto &shader : init::SHADERS)
         {
             if (!shader.name || !shader.viewport_texture)
@@ -203,6 +212,35 @@ namespace renderer
                     init::NANITE->config.lod_pixels
                 );
             }
+
+            ImGui::Separator();
+            auto &s = init::CUBEMAP->settings;
+            ImGui::Checkbox("Sun", &s.sun_enabled);
+            ImGui::ColorEdit3("Sun color", s.sun_color.data());
+            ImGui::SliderFloat("Sun strength", &s.sun_strength, 0.f, 20.f);
+            ImGui::SliderFloat("Sun azimuth", &s.sun_azimuth, 0.f, 360.f);
+            ImGui::SliderFloat("Sun elevation", &s.sun_elevation, 0.f, 90.f);
+            ImGui::Checkbox("Sky environment", &s.sky_enabled);
+            ImGui::ColorEdit3("Sky color", s.sky_color.data());
+            ImGui::SliderFloat("Environment radiance", &s.environment, 0.f, 4.f);
+            ImGui::SliderFloat("Reflectivity", &s.reflectivity, 0.f, 1.f);
+            int materials = s.model_materials ? 0 : 1;
+            if (ImGui::Combo("Materials", &materials, "Model materials\0Random materials\0"))
+                s.model_materials = materials == 0;
+
+            auto p = init::CUBEMAP->progress();
+            char label[96];
+            std::snprintf(label, sizeof(label), "Cubemap: %u/6 faces queued%s", p.faces, p.moving ? " (paused)" : "");
+            ImGui::ProgressBar(float(p.faces)/6.f, ImVec2(-1.f, 0.f), label);
+
+            if (s.sun_enabled)
+                ImGui::ProgressBar(float(p.sun_rows)/float(cubemap::SUN_SIDE), ImVec2(-1.f,0.f), "Sun shadow bake");
+            if (p.total_light_faces)
+                ImGui::ProgressBar(float(p.light_faces)/float(p.total_light_faces), ImVec2(-1.f,0.f), "Emitter shadow bake");
+            if (s.sky_enabled && p.total_sky_samples)
+                ImGui::ProgressBar(float(p.sky_samples)/float(p.total_sky_samples), ImVec2(-1.f,0.f), "Sky visibility bake");
+            if (s.reflectivity > 0.f && p.refining)
+                ImGui::ProgressBar(float(p.exact_rows)/float(p.height), ImVec2(-1.f,0.f), "Restoring exact reflections");
         }
 
         ImGui::End();
@@ -225,6 +263,8 @@ namespace init
 
         NANITE->renderer = nanite_create(renderer::SCENE->get(), &GPU, &STREAM, &NANITE->config);
         model::check(bool(NANITE->renderer));
+
+        CUBEMAP = new Cubemap(GPU, STREAM, NANITE->renderer, renderer::SCENE->materials());
         renderer::SCENE->reset();
 
         renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
@@ -239,7 +279,6 @@ namespace init
         auto buffers = nanite_get_buffers(NANITE->renderer);
         auto &ids = *static_cast<luisa::compute::Buffer<uint32_t> *>(buffers.id);
         auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.clusters);
-        auto &depth = *static_cast<luisa::compute::Buffer<uint32_t> *>(buffers.depth);
 
         SHADERS[1] = shader("Nanite | Clusters", [&](luisa::compute::ImageFloat image) {
             auto xy = luisa::compute::dispatch_id().xy();
@@ -300,7 +339,18 @@ namespace init
         });
 
         SHADERS[3] = shader("Cubemap", [](luisa::compute::ImageFloat image) {
-            CUBEMAP->draw(image);
+            auto xy = luisa::compute::dispatch_id().xy();
+            luisa::compute::Float3 rgb = cubemap::safe_rgb(CUBEMAP->image()->read(xy).xyz());
+            rgb = rgb / (1.f + rgb);
+
+            for (uint32_t k = 0; k < 3u; ++k)
+            {
+                luisa::compute::Float v = rgb[k];
+                rgb[k] = luisa::compute::ite(v <= .0031308f, 12.92f * v,
+                    1.055f * luisa::compute::pow(v, 1.f / 2.4f) - .055f);
+            }
+
+            image.write(xy, luisa::compute::make_float4(rgb, 1.f));
         });
     }
 
@@ -311,15 +361,15 @@ namespace init
 
         for (auto &shader : SHADERS) shader = {};
 
+        delete CUBEMAP;
+        CUBEMAP = nullptr;
+
         if (NANITE)
         {
             if (NANITE->renderer) nanite_destroy(NANITE->renderer);
             delete NANITE;
             NANITE = nullptr;
         }
-
-        delete CUBEMAP;
-        CUBEMAP = nullptr;
 
         delete renderer::SCENE;
         delete renderer::CAMERA;
@@ -351,7 +401,6 @@ int main(int argc, char **argv)
         init::imgui();
         model::register_usd_plugins(argv[0]);
         init::renderer();
-        init::cubemap();
         init::shaders();
 
         while (!init::WINDOW->should_close() && 
