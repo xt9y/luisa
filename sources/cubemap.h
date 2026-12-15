@@ -142,9 +142,14 @@ namespace cubemap
         Float3 x, y, z;
         Float det;
 
+        Float3 vector(Float3 p) const
+        {
+            return make_float3(dot(a.xyz(),p),dot(b.xyz(),p),dot(c.xyz(),p));
+        }
+
         Float3 world(Float3 p) const
         {
-            return make_float3(dot(a.xyz(), p)+a.w, dot(b.xyz(), p)+b.w, dot(c.xyz(), p)+c.w);
+            return vector(p)+make_float3(a.w,b.w,c.w);
         }
 
         Float3 local_vector(Float3 p) const
@@ -263,14 +268,74 @@ namespace cubemap
             return result;
         }
 
-        Vertices vertices(const Cluster &c, UInt triangle) const
+        struct PositionChannels { UInt4 base,bits,payload; };
+
+        PositionChannels position_channels(const Cluster &c) const
         {
-            UInt bits=channel(c,3u,triangle);
-            UInt a=bits&255u,b=(bits>>8u)&255u,d=(bits>>16u)&255u;
-            auto x=channel3(c,0u,a,b,d),y=channel3(c,1u,a,b,d),z=channel3(c,2u,a,b,d);
-            return {make_float3(as<float>(x.x),as<float>(y.x),as<float>(z.x)),
-                    make_float3(as<float>(x.y),as<float>(y.y),as<float>(z.y)),
-                    make_float3(as<float>(x.z),as<float>(y.z),as<float>(z.z)),a,b,d};
+            PositionChannels p{make_uint4(0u),make_uint4(0u),make_uint4(0u)};
+            if(buffers.packed_pages)if_(!c.raw,[&]{
+                for(U k=0u;k<4u;++k) {
+                    UInt h=c.address+1u+k*3u;
+                    p.base[k]=word(h);p.bits[k]=word(h+1u);p.payload[k]=c.address+word(h+2u);
+                }
+            });
+            return p;
+        }
+
+        UInt packed_value(const PositionChannels &p,U k,UInt i) const
+        {
+            UInt base=p.base[k],bits=p.bits[k],result=base;
+            if_(bits!=0u,[&]{
+                UInt bit=i*bits,address=p.payload[k]+bit/32u,shift=bit%32u;
+                UInt value=word(address)>>shift;
+                if_(shift+bits>32u,[&]{value=value|(word(address+1u)<<(32u-shift));});
+                if_(bits<32u,[&]{value=value&((1u<<bits)-1u);});
+                result=base+value;
+            });
+            return result;
+        }
+
+        UInt3 raw_position(UInt address) const
+        {
+            UInt4 a=pool->read(address/4u);
+            UInt shift=address%4u;
+            UInt3 result=a.xyz();
+            if_(shift==1u,[&]{result=make_uint3(a.y,a.z,a.w);}).else_([&]{
+                if_(shift>1u,[&]{
+                    UInt4 b=pool->read(address/4u+1u);
+                    result=ite(shift==2u,make_uint3(a.z,a.w,b.x),make_uint3(a.w,b.x,b.y));
+                });
+            });
+            return result;
+        }
+
+        Vertices vertices(const Cluster &c,UInt triangle,const PositionChannels &p) const
+        {
+            UInt ia=0u,ib=0u,ic=0u;
+            UInt3 a=make_uint3(0u),b=make_uint3(0u),d=make_uint3(0u);
+            auto indices=[&](UInt bits){ia=bits&255u;ib=(bits>>8u)&255u;ic=(bits>>16u)&255u;};
+            if(!buffers.packed_pages) {
+                indices(pool->read(c.address+triangle).w);
+                a=pool->read(c.address+ia).xyz();b=pool->read(c.address+ib).xyz();d=pool->read(c.address+ic).xyz();
+            }else{
+                if_(c.raw,[&]{
+                    UInt start=c.address+1u;
+                    indices(word(start+triangle*4u+3u));
+                    a=raw_position(start+ia*4u);b=raw_position(start+ib*4u);d=raw_position(start+ic*4u);
+                }).else_([&]{
+                    indices(packed_value(p,3u,triangle));
+                    auto pos=[&](UInt i){return make_uint3(packed_value(p,0u,i),packed_value(p,1u,i),packed_value(p,2u,i));};
+                    a=pos(ia);b=pos(ib);d=pos(ic);
+                });
+            }
+            return {make_float3(as<float>(a.x),as<float>(a.y),as<float>(a.z)),
+                make_float3(as<float>(b.x),as<float>(b.y),as<float>(b.z)),
+                make_float3(as<float>(d.x),as<float>(d.y),as<float>(d.z)),ia,ib,ic};
+        }
+
+        Vertices vertices(const Cluster &c,UInt triangle) const
+        {
+            return vertices(c,triangle,position_channels(c));
         }
 
         Transform transform(UInt slot) const
@@ -310,13 +375,14 @@ namespace cubemap
             triangle(id, instance, [&](const Cluster &c, UInt local, UInt material) {
                 auto v = vertices(c, local);
                 auto m = transform(instance);
-                auto a = m.world(v.a), e1 = m.world(v.b)-a, e2 = m.world(v.c)-a;
+                auto a=m.world(v.a),e1=m.vector(v.b-v.a),e2=m.vector(v.c-v.a);
                 auto g = cross(e1, e2);
                 Float area = dot(g, g);
                 if_(area > 1e-20f, [&] {
-                    Float3 gn = g/sqrt(area), n = gn;
-                    Float u = clamp(dot(cross(p-a, e2), g)/area, 0.f, 1.f);
-                    Float w = clamp(dot(cross(e1, p-a), g)/area, 0.f, 1.f-u);
+                    Float inv_area=1.f/area;
+                    Float3 gn=g/sqrt(area),n=gn;
+                    Float u=clamp(dot(cross(p-a,e2),g)*inv_area,0.f,1.f);
+                    Float w=clamp(dot(cross(e1,p-a),g)*inv_area,0.f,1.f-u);
                     Float2 tex=make_float2(0.f);
                     auto f=channel3(c,7u,v.ia,v.ib,v.ic);
                     UInt flags=f.x&f.y&f.z;
@@ -744,9 +810,9 @@ namespace cubemap
         {
             Hit hit{UInt(INVALID),UInt(INVALID),limit};
             UInt tested_id=INVALID,tested_slot=INVALID;
-            auto triangle=[&](const Ray &ray,const Cluster &c,UInt local,UInt id,UInt slot){
+            auto triangle=[&](const Ray &ray,const Cluster &c,const Decoder::PositionChannels &p,UInt local,UInt id,UInt slot){
                 if_(((id!=receiver)|(slot!=instance))&((id!=tested_id)|(slot!=tested_slot)),[&]{
-                    Float t=ray.intersect(decoder.vertices(c,local),hit.distance);
+                    Float t=ray.intersect(decoder.vertices(c,local,p),hit.distance);
                     if_(t<hit.distance,[&]{hit.distance=t;hit.id=id;hit.instance=slot;});
                 });
             };
@@ -757,7 +823,7 @@ namespace cubemap
                         auto m=decoder.transform(candidate.y);
                         if_(abs(m.det)>1e-20f,[&]{
                             Ray ray(m.local_point(origin),m.local_vector(direction));
-                            triangle(ray,c,local,candidate.x,candidate.y);
+                            triangle(ray,c,decoder.position_channels(c),local,candidate.x,candidate.y);
                         });
                     });
                 };
@@ -788,23 +854,26 @@ namespace cubemap
                                         UInt page=decoder.table->read(rec.x);
                                         if_(page!=INVALID,[&]{
                                             auto c=decoder.cluster(page,rec.y);
+                                            auto channels=decoder.position_channels(c);
                                             constexpr U N=Geometry::TRIANGLES_PER_BOX;
-                                            auto test_range=[&](UInt first,UInt end){
-                                                for(auto t:dynamic_range(first,end)) {
-                                                    triangle(ray,c,t,leaf.y*LANES+t,meta.y);
-                                                    if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
-                                                }
-                                            };
-                                            if_(leaf.w==INVALID,[&]{test_range(0u,leaf.z);}).else_([&]{
-                                                for(auto group:dynamic_range((leaf.z+N-1u)/N)) {
+                                            Bool grouped=leaf.w!=INVALID;
+                                            UInt groups=ite(grouped,(leaf.z+N-1u)/N,1u);
+                                            for(auto group:dynamic_range(groups)) {
+                                                Bool intersects=true;
+                                                if_(grouped,[&]{
                                                     UInt at=leaf.w+group*2u;
-                                                    if_(ray.box(geometry.triangle_bounds->read(at).xyz(),
-                                                        geometry.triangle_bounds->read(at+1u).xyz(),hit.distance),[&]{
-                                                        test_range(group*N,min((group+1u)*N,leaf.z));
-                                                    });
-                                                    if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
-                                                }
-                                            });
+                                                    intersects=ray.box(geometry.triangle_bounds->read(at).xyz(),
+                                                        geometry.triangle_bounds->read(at+1u).xyz(),hit.distance);
+                                                });
+                                                if_(intersects,[&]{
+                                                    UInt first=ite(grouped,group*N,0u),end=ite(grouped,min((group+1u)*N,leaf.z),leaf.z);
+                                                    for(auto t:dynamic_range(first,end)) {
+                                                        triangle(ray,c,channels,t,leaf.y*LANES+t,meta.y);
+                                                        if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                                                    }
+                                                });
+                                                if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                                            }
                                         });
                                         local=leaf.x;
                                     });
