@@ -196,8 +196,9 @@ namespace cubemap
 
         UInt word(UInt i) const
         {
-            auto v = pool->read(i/4u);
-            return v[i%4u];
+            UInt4 v = pool->read(i/4u);
+            UInt component = i%4u;
+            return ite(component==0u,v.x,ite(component==1u,v.y,ite(component==2u,v.z,v.w)));
         }
 
         Cluster cluster(UInt page, UInt local) const
@@ -260,7 +261,7 @@ namespace cubemap
             Float fold = max(-n.z, 0.f);
             n.x += ite(n.x>=0.f, -fold, fold);
             n.y += ite(n.y>=0.f, -fold, fold);
-            return n;
+            return safe_normal(n,make_float3(0.f,0.f,1.f));
         }
 
         Float2 uv(const Cluster &c, UInt i) const
@@ -272,7 +273,7 @@ namespace cubemap
         void triangle(UInt id, UInt instance, F fn) const
         {
             UInt index = id/LANES, local = id%LANES;
-            if_((id != INVALID)&(index < buffers.cluster_capacity)&(instance < U(colors.size())), [&] {
+            if_((id != INVALID)&(index < buffers.cluster_capacity)&(instance < U(colors.size()))&(instance < U(transforms.size()/3u)), [&] {
                 auto record = clusters->read(index), metadata = info->read(index);
                 if_((record.x < buffers.page_count)&(local < metadata.x), [&] {
                     UInt page = table->read(record.x);
@@ -304,6 +305,7 @@ namespace cubemap
                     Bool textured = (flags&2u)!=0u;
                     if_(textured, [&] {
                         tex = uv(c, v.ia)*(1.f-u-w)+uv(c, v.ib)*u+uv(c, v.ic)*w;
+                        textured = finite(tex.x)&finite(tex.y);
                     });
                     if_(dot(gn, direction)>0.f, [&] { gn = -gn; n = -n; });
                     fn(Surface{p, n, gn, tex, colors->read(instance).xyz(), material, id, instance, textured});
@@ -319,8 +321,9 @@ namespace cubemap
             Float z = as<float>(depth->read(pixel));
             if_((id != INVALID)&(instance != INVALID)&finite(z)&(z>0.f)&(z<1e29f), [&] {
                 auto uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y))+.5f)/make_float2(float(buffers.width), float(buffers.height));
-                auto d = normalize(forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up);
-                auto p = eye+d*(z/max(dot(d, forward), 1e-6f));
+                Float3 view_ray = forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up;
+                auto d = normalize(view_ray);
+                auto p = eye+view_ray*z;
                 surface(id, instance, p, d, [&](const Surface &s) { fn(s, d, z); });
             });
         }
