@@ -62,7 +62,7 @@ void build(C_Build *b)
     const char *usd_libs[] = {
         "usd_usdShade", "usd_usdGeom", "usd_usd", "usd_sdf", "usd_pcp",
         "usd_kind", "usd_ar", "usd_plug", "usd_js", "usd_gf", "usd_vt",
-        "usd_tf", "usd_trace", "usd_work", "usd_ts"
+        "usd_tf", "usd_trace", "usd_work", "usd_ts", "usd_arch"
     };
     for (size_t i = 0; i < sizeof(usd_libs) / sizeof(*usd_libs); ++i)
     {
@@ -89,7 +89,7 @@ void build(C_Build *b)
     const char *usd_libs[] = {
         "usd_usdShade", "usd_usdGeom", "usd_usd", "usd_sdf", "usd_pcp",
         "usd_kind", "usd_ar", "usd_plug", "usd_js", "usd_gf", "usd_vt",
-        "usd_tf", "usd_trace", "usd_work", "usd_ts"
+        "usd_tf", "usd_trace", "usd_work", "usd_ts", "usd_arch"
     };
     for (size_t i = 0; i < sizeof(usd_libs) / sizeof(*usd_libs); ++i)
     {
