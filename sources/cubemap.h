@@ -37,7 +37,6 @@ namespace cubemap
     static constexpr U INVALID = NANITE_INVALID_ID;
     static constexpr U LANES = NANITE_CLUSTER_TRIANGLES;
     static constexpr U SIDE = 256u, SUN_SIDE = 2048u, STEP = 4u;
-    static constexpr U SKY_GRID = 64u, SKY_SPP = 16u;
     static constexpr float PI = 3.14159265359f;
     static constexpr float PREVIEW_MIN_FRESNEL=.02f,PREVIEW_FULL_FRESNEL=.04f;
 
@@ -45,10 +44,9 @@ namespace cubemap
     {
         bool model_materials = true;
         float reflectivity = .009f;
-        bool sun_enabled = true, sky_enabled = true;
-        std::array<float, 3> sun_color{1.f, 1.f, 1.f}, sky_color{1.f, 1.f, 1.f};
+        bool sun_enabled = true;
+        std::array<float, 3> sun_color{1.f, 1.f, 1.f};
         float sun_strength = 2.f, sun_azimuth = 35.f, sun_elevation = 65.f;
-        float environment = .284f;
 
         bool operator==(const Settings &) const = default;
     } Settings;
@@ -56,7 +54,7 @@ namespace cubemap
 
     typedef struct Progress {
         U faces = 0u, light_faces = 0u, total_light_faces = 0u;
-        U sun_rows = 0u, sky_samples = 0u, total_sky_samples = 0u;
+        U sun_rows = 0u;
         U exact_rows = 0u, height = 0u;
         bool moving = false, refining = false;
     } Progress;
@@ -518,12 +516,6 @@ namespace cubemap
         Buffer<I4> metadata;
         U root = 0u;
         F3 lo, hi;
-        float extent, spacing;
-        std::vector<U> sky_cells;
-        std::vector<F4> sky_points;
-        Buffer<U> sky_grid;
-        Buffer<F4> sky_positions;
-        U sky_count = 0u;
         std::array<Light, 4> lights{};
         U light_count = 0u;
 
@@ -626,18 +618,6 @@ namespace cubemap
             return padded(p-e,p+e,physical,1u,blas);
         }
 
-        void sky_sample(F3 p, F3 n)
-        {
-            if (sky_points.size()/2u >= 262144u) return;
-            auto cell = [&](float p, float origin) { return U(std::clamp(int(std::floor((p-origin)/spacing)),0,int(SKY_GRID)-1)); };
-            U axis = std::abs(n.x)>=std::abs(n.y) && std::abs(n.x)>=std::abs(n.z)?0u:std::abs(n.y)>=std::abs(n.z)?1u:2u;
-            U address = (((cell(p.z,lo.z)*SKY_GRID+cell(p.y,lo.y))*SKY_GRID+cell(p.x,lo.x))*6u)+axis*2u+(n[axis]<0.f);
-            if (sky_cells[address] != INVALID) return;
-            sky_cells[address] = U(sky_points.size()/2u);
-            sky_points.push_back(luisa::make_float4(p.x,p.y,p.z,0.f));
-            sky_points.push_back(luisa::make_float4(n.x,n.y,n.z,0.f));
-        }
-
         Geometry(Device &gpu, Stream &stream, nanite_renderer *renderer, const std::vector<scene::Material> &materials)
         {
             const auto &binding = *renderer->generation->bindings;
@@ -645,17 +625,8 @@ namespace cubemap
             if (!scene.basic_resident_only)
                 throw std::runtime_error("Cubemap requires Nanite's complete resident scene");
             lo = scene.lo; hi = scene.hi;
-            auto size = hi-lo;
-            extent = std::max({size.x,size.y,size.z,.01f});
-            spacing = extent/float(SKY_GRID);
-            sky_cells.resize(size_t(SKY_GRID)*SKY_GRID*SKY_GRID*6u, INVALID);
             std::vector<Item> placements, clusters;
             placements.reserve(scene.instance_count());
-            uint64_t pairs = 0u;
-            for (const auto &d:scene.basic_draws)
-                if (!d.instances.empty() && d.cluster_level==0u)
-                    pairs += uint64_t(d.instances.size())*d.cluster_count;
-            uint64_t stride = std::max<uint64_t>(1u, (pairs+131071u)/131072u), sequence = 0u;
             U cached_page=INVALID,cached_cluster=INVALID;
             std::vector<U> words;
             std::array<F3,LANES> positions{};
@@ -723,30 +694,12 @@ namespace cubemap
                     emission=f3(std::max(0.f,e[0]),std::max(0.f,e[1]),std::max(0.f,e[2]));
                 }
                 float luminance=dot_cpu(emission,f3(.2126f,.7152f,.0722f));
-                for (U k=0u;k<d.cluster_count;++k)
+                 if (luminance<=0.f) continue;
+                 for (U k=0u;k<d.cluster_count;++k)
                 {
                     auto rec=scene.cluster_record(d,k);
                     U count=scene.cluster_information(d,k).x;
                     if (!count) continue;
-                    bool sampled=false;
-                    std::array<F3,3> v{};
-                    for (U logical:d.instances)
-                    {
-                        if (sequence++%stride==0u && sky_points.size()/2u<262144u)
-                        {
-                            if (!sampled) { v=triangle(rec.x,rec.y,count/2u); sampled=true; }
-                            auto a=point(scene,logical,v[0]),b=point(scene,logical,v[1]),c=point(scene,logical,v[2]);
-                            auto n=cross_cpu(b-a,c-a);
-                            float length=std::sqrt(dot_cpu(n,n));
-                            if (length>1e-20f)
-                            {
-                                n=n/length;
-                                auto p=(a+b+c)/3.f;
-                                sky_sample(p,n); sky_sample(p,n*-1.f);
-                            }
-                        }
-                    }
-                    if (luminance<=0.f) continue;
                     for (U t=0u;t<count;++t)
                     {
                         auto q=triangle(rec.x,rec.y,t);
@@ -782,9 +735,7 @@ namespace cubemap
                     lights[j].flux=lights[j].flux*scale; lights[j].area=scale;
                 }
             }
-            sky_count=U(sky_points.size()/2u);
-            const uint64_t extra=uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4)+
-                uint64_t(sky_cells.size())*sizeof(U)+uint64_t(sky_points.size())*sizeof(F4);
+             const uint64_t extra=uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4);
             if(budget&&binding.vis.inventory.total<=budget&&extra>budget-binding.vis.inventory.total&&!triangle_boxes.empty()) {
                 // Optional subcluster bounds may not prevent a resident scene
                 // from loading. Invalidate only the BLAS leaf offsets.
@@ -792,16 +743,12 @@ namespace cubemap
                 std::vector<F4>().swap(triangle_boxes);
             }
             if (budget && (binding.vis.inventory.total>budget ||
-                uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4)+
-                uint64_t(sky_cells.size())*sizeof(U)+uint64_t(sky_points.size())*sizeof(F4)>budget-binding.vis.inventory.total))
+                 uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4)>budget-binding.vis.inventory.total))
                 throw std::runtime_error("Not enough free memory for Nanite cubemap traversal metadata");
             bounds=upload(gpu,stream,boxes);
             triangle_bounds=upload(gpu,stream,triangle_boxes);
             metadata=upload(gpu,stream,nodes);
-            sky_grid=upload(gpu,stream,sky_cells);
-            sky_positions=upload(gpu,stream,sky_points);
             std::vector<F4>().swap(boxes); std::vector<F4>().swap(triangle_boxes); std::vector<I4>().swap(nodes);
-            std::vector<U>().swap(sky_cells); std::vector<F4>().swap(sky_points);
         }
     };
 
@@ -1087,26 +1034,23 @@ private:
     HitImage _cube;
 
     std::array<HitImage,2> _preview;
-    luisa::compute::Buffer<luisa::float4> _sky;
 
     using CaptureShader = luisa::compute::Shader2D<F3,F3,F3,F3,U,U,U>;
     using SunShader = luisa::compute::Shader2D<F3,F3,F3,F3,U>;
-    using SkyShader = luisa::compute::Shader1D<U>;
-    using PreviewShader = luisa::compute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
-    using ResolveShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U>;
-    using ExactShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
+    using PreviewShader = luisa::compute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
+    using ResolveShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U>;
+    using ExactShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
     CaptureShader _capture;
     SunShader _capture_sun;
-    SkyShader _capture_sky;
     PreviewShader _trace_preview;
     ResolveShader _resolve;
-    luisa::compute::Shader2D<Image,F3,F3,F3,F3,F3,F3,F3,F3,F3,U,U,U,U> _direct;
+    luisa::compute::Shader2D<Image,F3,F3,F3,F3,F3,F3,F3,F3,U,U,U,U> _direct;
     ExactShader _trace_exact;
     luisa::compute::Shader2D<> _publish;
     luisa::compute::Event _done;
     bool _inflight=false, _history=false, _exact_valid=false, _turn=false;
     U _preview_index=0u, _faces=0u, _light_faces=0u, _cube_row=0u, _cube_atlas=INVALID;
-    U _sun_rows=0u, _sky_samples=0u, _exact_rows=0u;
+    U _sun_rows=0u, _exact_rows=0u;
     F3 _probe, _sun_f{}, _sun_r{}, _sun_u{};
     F3 _history_eye{},_history_f{},_history_r{},_history_u{};
     float _azimuth=-1000.f, _elevation=-1000.f;
@@ -1116,7 +1060,7 @@ private:
 
     struct Lighting
     {
-        luisa::compute::Float3 sun,sky,f,r,u;
+        luisa::compute::Float3 sun,f,r,u;
         luisa::compute::UInt flags,faces,lights;
         luisa::compute::Bool model;
     };
@@ -1167,41 +1111,6 @@ private:
             result=_cube->read(make_uint2(face*SIDE+xy.x,xy.y)).xy();
         });
         return result;
-    }
-
-    luisa::compute::Float sky_visibility(luisa::compute::Float3 p,luisa::compute::Float3 n)
-    {
-        using namespace luisa::compute;
-        auto a=abs(n);
-        UInt axis=ite((a.x>=a.y)&(a.x>=a.z),0u,ite(a.y>=a.z,1u,2u));
-        UInt bin=axis*2u+ite(n[axis]<0.f,1u,0u);
-        auto q=(p-cubemap::constant(_geometry.lo))/_geometry.spacing-.5f;
-        auto cell=floor(q),frac=q-cell;
-        Float sum=0.f,weight=0.f;
-        for (U k=0u;k<8u;++k)
-        {
-            Int x=cast<int>(cell.x)+int(k&1u),y=cast<int>(cell.y)+int((k>>1u)&1u),z=cast<int>(cell.z)+int(k>>2u);
-            constexpr U G=cubemap::SKY_GRID;
-            if_((x>=0)&(y>=0)&(z>=0)&(x<int(G))&(y<int(G))&(z<int(G)),[&]{
-                UInt address=((cast<U>(z)*G+cast<U>(y))*G+cast<U>(x))*6u+bin;
-                UInt i=_geometry.sky_grid->read(address);
-                if_(i!=INVALID,[&]{
-                    auto probe=_sky->read(i);
-                    Float agreement=dot(probe.xyz(),n);
-                    if_(agreement>.7f,[&]{
-                        auto delta=(p-_geometry.sky_positions->read(i*2u).xyz())/_geometry.spacing;
-                        Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y)*(k&4u?frac.z:1.f-frac.z);
-                        w*=agreement/(1.f+dot(delta,delta));
-                        sum+=probe.w*w;weight+=w;
-                    });
-                });
-            });
-        }
-        // Fade to the existing unoccluded fallback when sparse probe support
-        // vanishes, rather than normalizing a near-zero weight to full shadow.
-        constexpr float support=1.f/8.f;
-        Float missing=max(0.f,support-weight);
-        return clamp((sum+missing)/max(weight,support),0.f,1.f);
     }
 
     luisa::compute::Float sun_visibility(luisa::compute::Float3 p,luisa::compute::Float3 n,const Lighting &light)
@@ -1255,8 +1164,7 @@ private:
     {
         using namespace luisa::compute;
         auto mat=surface.material_data;
-        Float3 incoming=lights.sky;
-        if_((lights.flags&2u)!=0u,[&]{incoming*=sky_visibility(surface.position,surface.geometric);});
+        Float3 incoming=make_float3(0.f);
         if_((lights.flags&1u)!=0u,[&]{
             Float cosine=max(dot(surface.normal,-lights.f),0.f);
             if_((cosine>0.f)&(dot(surface.geometric,-lights.f)>0.f),[&]{
@@ -1296,7 +1204,7 @@ private:
         luisa::compute::UInt2 candidate,cubemap::Hit &hit)
     {
         using namespace luisa::compute;
-        Float3 result=lights.sky;
+        Float3 result=make_float3(0.f);
         auto direction=reflected_direction(s,ray);
         Float eps=max(1e-5f,1e-6f*max(abs(s.position.x),max(abs(s.position.y),abs(s.position.z))));
         auto origin=s.position+s.geometric*eps;
@@ -1331,7 +1239,7 @@ private:
         luisa::compute::Float mirror,const Lighting &lights,Reflect reflect)
     {
         using namespace luisa::compute;
-        Float3 rgb=lights.sky;
+        Float3 rgb=make_float3(0.f);
         Bool need_normal=((lights.flags&1u)!=0u)|(lights.lights!=0u);
         if constexpr(Reflective)need_normal=need_normal|(mirror>0.f);
         _decoder.primary(xy,eye,f,r,u,_materials.data,_materials.count,lights.model,need_normal,[&](const cubemap::Surface &s,Float3 ray,Float z){
@@ -1341,12 +1249,12 @@ private:
             rgb=emission+direct;
             if constexpr(Reflective) if_(mirror>0.f,[&]{
                 Float fresnel=fresnel_weight(s,ray,mirror);
-                Float3 reflected=lights.sky;
+                Float3 reflected=make_float3(0.f);
                 if constexpr(Interactive) {
                     if_(fresnel>cubemap::PREVIEW_MIN_FRESNEL,[&]{
                         Float w=clamp((fresnel-cubemap::PREVIEW_MIN_FRESNEL)/
                             (cubemap::PREVIEW_FULL_FRESNEL-cubemap::PREVIEW_MIN_FRESNEL),0.f,1.f);
-                        reflected=lights.sky+(reflect(s,ray,z)-lights.sky)*w;
+                        reflected=reflect(s,ray,z)*w;
                     });
                 }else reflected=reflect(s,ray,z);
                 rgb=emission+direct*(1.f-fresnel)+reflected*fresnel;
@@ -1372,31 +1280,15 @@ private:
             auto hit=_tracer.trace(origin,f,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
             _sun->write(xy,make_float4(hit.distance,0.f,0.f,0.f));
         });
-        _capture_sky=gpu.compile<1>([&](UInt start){
-            UInt i=start+dispatch_id().x;
-            auto p=_geometry.sky_positions->read(i*2u).xyz(),n=_geometry.sky_positions->read(i*2u+1u).xyz();
-            auto t=normalize(cross(ite(abs(n.y)>.9f,make_float3(1.f,0.f,0.f),make_float3(0.f,1.f,0.f)),n));
-            auto b=cross(n,t);
-            Float visible=0.f;
-            for (auto k:dynamic_range(cubemap::SKY_SPP))
-            {
-                Float q=(cast<float>(k)+.5f)/float(cubemap::SKY_SPP);
-                Float phi=cast<float>(k)*2.39996323f;
-                auto d=normalize(t*(sqrt(q)*cos(phi))+b*(sqrt(q)*sin(phi))+n*sqrt(1.f-q));
-                auto hit=_tracer.trace<true>(p+n*_bias,d,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
-                visible+=ite(hit.id==INVALID,1.f,0.f);
-            }
-            _sky->write(i,make_float4(n,visible/float(cubemap::SKY_SPP)));
-        });
         _trace_preview=gpu.compile<2>([&](ImageUInt previous,ImageUInt current,
-            Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,
+            Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sf,Float3 sr,Float3 su,
             Float3 old_eye,Float3 old_f,Float3 old_r,Float3 old_u,Float mirror,
             UInt flags,UInt faces,UInt lights,UInt model,UInt history){
             set_block_size(8u,8u);
             auto cell=dispatch_id().xy();
             auto xy=min(cell*STEP+STEP/2u,make_uint2(_decoder.buffers.width-1u,_decoder.buffers.height-1u));
-            Lighting lighting{sun,sky,sf,sr,su,flags,faces,lights,model!=0u};
-            Float3 rgb=sky;Float encoded=0.f,z=1e30f;
+            Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
+            Float3 rgb=make_float3(0.f);Float encoded=0.f,z=1e30f;
             UInt receiver=INVALID;
             cubemap::Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
             _decoder.primary<true>(xy,eye,f,r,u,_materials.data,_materials.count,lighting.model,Bool(true),[&](const cubemap::Surface &s,Float3 ray,Float depth){
@@ -1424,13 +1316,13 @@ private:
             _preview_color->write(cell,make_float4(rgb,encoded));
         });
         _direct=gpu.compile<2>([&](ImageFloat output,Float3 eye,Float3 f,Float3 r,Float3 u,
-            Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,UInt flags,UInt faces,UInt lights,UInt model){
+            Float3 sun,Float3 sf,Float3 sr,Float3 su,UInt flags,UInt faces,UInt lights,UInt model){
             set_block_size(8u,8u);
-            Lighting lighting{sun,sky,sf,sr,su,flags,faces,lights,model!=0u};
+            Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
             auto xy=dispatch_id().xy();
             // With no diffuse source there is no reason to reconstruct
             // a surface just to read the authored material emission.
-            if_(((flags&1u)==0u)&(lights==0u)&(sky.x==0.f)&(sky.y==0.f)&(sky.z==0.f),[&]{
+            if_(((flags&1u)==0u)&(lights==0u),[&]{
                 auto q=_decoder.visibility(xy);
                 UInt id=q.x,instance=q.z;
                 Float z=as<float>(q.y);
@@ -1448,10 +1340,10 @@ private:
             });
         });
         _resolve=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,Float3 eye,Float3 f,Float3 r,Float3 u,
-            Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
+            Float3 sun,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
             set_block_size(8u,8u);
             auto xy=dispatch_id().xy();
-            Lighting lighting{sun,sky,sf,sr,su,flags,faces,lights,model!=0u};
+            Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
             shade<true,true>(output,xy,eye,f,r,u,mirror,lighting,[&](const cubemap::Surface &s,Float3,Float depth){
                 auto grid=make_uint2((_decoder.buffers.width+STEP-1u)/STEP,(_decoder.buffers.height+STEP-1u)/STEP);
                 auto p=(make_float2(cast<float>(xy.x),cast<float>(xy.y))-float(STEP/2u))/float(STEP);
@@ -1483,15 +1375,15 @@ private:
                     });
                 }
                 return ite(total>1e-6f,sum/max(total,1e-6f),
-                    ite(fallback_weight>1e-6f,fallback/max(fallback_weight,1e-6f),lighting.sky));
+                    ite(fallback_weight>1e-6f,fallback/max(fallback_weight,1e-6f),make_float3(0.f)));
             });
         });
         _trace_exact=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,
-            Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sky,Float3 sf,Float3 sr,Float3 su,
+            Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sf,Float3 sr,Float3 su,
             Float mirror,UInt flags,UInt faces,UInt lights,UInt model,UInt row){
             set_block_size(8u,8u);
             auto xy=dispatch_id().xy()+make_uint2(0u,row);
-            Lighting lighting{sun,sky,sf,sr,su,flags,faces,lights,model!=0u};
+            Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
             shade(output,xy,eye,f,r,u,mirror,lighting,[&](const cubemap::Surface &s,Float3 ray,Float){
                 cubemap::Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
                 return reflection(s,ray,lighting,samples.read(xy/STEP).xy(),hit);
@@ -1541,13 +1433,6 @@ private:
             }
             return true;
         }
-        if (settings.sky_enabled && settings.environment>0.f && _sky_samples<_geometry.sky_count)
-        {
-            U count=std::min(128u,_geometry.sky_count-_sky_samples);
-            stream<<_capture_sky(_sky_samples).dispatch(count);
-            _sky_samples+=count;dirty|=_sky_samples==_geometry.sky_count;
-            return true;
-        }
         return false;
     }
 
@@ -1570,7 +1455,6 @@ public:
         for (auto &v:_preview)v=gpu.create_image<U>(PixelStorage::INT4,grid);
         _cube=gpu.create_image<U>(PixelStorage::INT4,luisa::make_uint2(6u*SIDE,(1u+_geometry.light_count)*SIDE));
         _sun=gpu.create_image<float>(PixelStorage::FLOAT1,luisa::make_uint2(SUN_SIDE));
-        _sky=gpu.create_buffer<luisa::float4>(std::max(1u,_geometry.sky_count));
         _done=gpu.create_event();
         _probe=(_geometry.lo+_geometry.hi)*.5f;
         auto extent=_geometry.hi-_geometry.lo;
@@ -1586,7 +1470,7 @@ public:
 
     cubemap::Progress progress() const
     {
-        return {_faces,_light_faces,_geometry.light_count*6u,_sun_rows,_sky_samples,_geometry.sky_count,
+        return {_faces,_light_faces,_geometry.light_count*6u,_sun_rows,
             _exact_rows,_decoder.buffers.height,Clock::now()-_last_motion<std::chrono::milliseconds(160),!_exact_valid};
     }
 
@@ -1609,9 +1493,7 @@ public:
         auto u=cubemap::f3(camera.up[0],camera.up[1],camera.up[2])*camera.tan_half_fov_y;
         auto color=[](const std::array<float,3> &v){return cubemap::f3(v[0],v[1],v[2]);};
         auto sun=color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f);
-        auto sky=color(settings.sky_color)*(settings.sky_enabled?settings.environment:0.f);
-        auto flags=[&]{return U(settings.sun_enabled && settings.sun_strength>0.f && _sun_rows==SUN_SIDE)|
-            U(settings.sky_enabled && settings.environment>0.f && _geometry.sky_count && _sky_samples==_geometry.sky_count)*2u;};
+        auto flags=[&]{return U(settings.sun_enabled && settings.sun_strength>0.f && _sun_rows==SUN_SIDE);};
 
         if (dirty)
         {
@@ -1631,7 +1513,7 @@ public:
             if (!submitted && !dirty && !_exact_valid && _exact_rows<size.y)
             {
                 U rows=std::min(std::max(1u,size.y/32u),size.y-_exact_rows);
-                stream<<_trace_exact(_exact,_preview[_preview_index],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
+                stream<<_trace_exact(_exact,_preview[_preview_index],eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
                     settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials),_exact_rows)
                     .dispatch(luisa::make_uint2(size.x,rows));
                 _exact_rows+=rows;submitted=true;
@@ -1645,14 +1527,14 @@ public:
         if (!dirty)return published;
         _previous=settings;_exact_rows=0u;_exact_valid=settings.reflectivity<=0.f;
         if(settings.reflectivity<=0.f) {
-            stream<<_direct(_image,eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
+            stream<<_direct(_image,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
                 flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
             return true;
         }
         if (settings.reflectivity>0.f)
         {
             U next=_preview_index^1u;
-            stream<<_trace_preview(_preview[_preview_index],_preview[next],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
+            stream<<_trace_preview(_preview[_preview_index],_preview[next],eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
                 _history_eye,_history_f,_history_r,_history_u,settings.reflectivity,
                 flags(),_faces,_light_faces/6u,U(settings.model_materials),U(_history)).dispatch(_preview_color.size());
             _history_eye=eye;_history_f=f;
@@ -1660,7 +1542,7 @@ public:
             _history_u=u/cubemap::dot_cpu(u,u);
             _preview_index=next;_history=true;
         }
-        stream<<_resolve(_image,_preview[_preview_index],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
+        stream<<_resolve(_image,_preview[_preview_index],eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
             settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
         return true;
     }

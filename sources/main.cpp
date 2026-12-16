@@ -54,7 +54,9 @@ namespace init
     static luisa::compute::ImGuiWindow::Config CONFIG;
     static luisa::compute::ImGuiWindow *WINDOW = nullptr;
 
-    static const char *MODEL_PATH = nullptr;
+    static constexpr int MAX_MODEL_COUNT = 4;
+    static const char *MODEL_PATHS[MAX_MODEL_COUNT]{};
+    static int MODEL_COUNT = 0;
     static luisa::uint2 RESOLUTION;
 
     static constexpr int MAX_SHADER_COUNT = 8;
@@ -225,9 +227,6 @@ namespace renderer
             ImGui::SliderFloat("Sun strength", &s.sun_strength, 0.f, 20.f);
             ImGui::SliderFloat("Sun azimuth", &s.sun_azimuth, 0.f, 360.f);
             ImGui::SliderFloat("Sun elevation", &s.sun_elevation, 0.f, 90.f);
-            ImGui::Checkbox("Sky environment", &s.sky_enabled);
-            ImGui::ColorEdit3("Sky color", s.sky_color.data());
-            ImGui::SliderFloat("Environment radiance", &s.environment, 0.f, 4.f);
             ImGui::SliderFloat("Reflectivity", &s.reflectivity, 0.f, 1.f);
             int materials = s.model_materials ? 0 : 1;
             if (ImGui::Combo("Materials", &materials, "Model materials\0Random materials\0"))
@@ -242,8 +241,6 @@ namespace renderer
                 ImGui::ProgressBar(float(p.sun_rows)/float(cubemap::SUN_SIDE), ImVec2(-1.f,0.f), "Sun shadow bake");
             if (p.total_light_faces)
                 ImGui::ProgressBar(float(p.light_faces)/float(p.total_light_faces), ImVec2(-1.f,0.f), "Emitter shadow bake");
-            if (s.sky_enabled && p.total_sky_samples)
-                ImGui::ProgressBar(float(p.sky_samples)/float(p.total_sky_samples), ImVec2(-1.f,0.f), "Sky visibility bake");
             if (s.reflectivity > 0.f && p.refining)
                 ImGui::ProgressBar(float(p.exact_rows)/float(p.height), ImVec2(-1.f,0.f), "Restoring exact reflections");
         }
@@ -256,7 +253,7 @@ namespace init
 {
     static void renderer()
     {
-        renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATH));
+        renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATHS, MODEL_COUNT));
 
         NANITE = new Nanite();
         NANITE->config = nanite_default_config();
@@ -388,8 +385,21 @@ int main(int argc, char **argv)
 {
     try
     {
-        init::MODEL_PATH = argc > 1 ? argv[1] : std::getenv("LUISA_SCENE_PATH");
-        if (!init::MODEL_PATH || !*init::MODEL_PATH) abort();
+        if (argc > 1)
+        {
+            if (argc - 1 > init::MAX_MODEL_COUNT)
+                std::fprintf(stderr, "Warning: MAX_MODEL_COUNT (%d) exceeded; ignoring extra models\n", init::MAX_MODEL_COUNT);
+            init::MODEL_COUNT = std::min(argc - 1, init::MAX_MODEL_COUNT);
+            for (int i = 0; i < init::MODEL_COUNT; ++i)
+                init::MODEL_PATHS[i] = argv[i + 1];
+        }
+        else if (const char *path = std::getenv("LUISA_SCENE_PATH"); path && *path)
+        {
+            init::MODEL_PATHS[0] = path;
+            init::MODEL_COUNT = 1;
+        }
+        if (!init::MODEL_COUNT)
+            throw std::runtime_error("Usage: luisa <model.usd> [model.usd ...]");
 
         luisa::log_level_warning();
 
