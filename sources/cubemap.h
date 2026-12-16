@@ -183,7 +183,8 @@ namespace cubemap
     struct Surface
     {
         Float3 position, normal, geometric;
-        Float2 bary;
+        Float2 bary_or_uv;
+        bool rasterized;
         Cluster cluster;
         UInt3 vertices;
         Float4 material_data;
@@ -469,10 +470,7 @@ namespace cubemap
                     if constexpr(!ReceiverOnly) if(has_lod_errors) {
                         Float local_error=lod_errors->read(id/LANES);
                         if_(local_error>0.f,[&]{
-                            // Frobenius norm conservatively bounds the
-                            // local-to-world displacement, including scale.
-                            lod_error=local_error*sqrt(dot(m.a.xyz(),m.a.xyz())+
-                                dot(m.b.xyz(),m.b.xyz())+dot(m.c.xyz(),m.c.xyz()));
+                            lod_error=local_error*length(m.a.xyz()*gn.x+m.b.xyz()*gn.y+m.c.xyz()*gn.z);
                         });
                     }
                     Float2 bary=make_float2(0.f);
@@ -502,7 +500,7 @@ namespace cubemap
                         });
                     });
                     if_(dot(gn,direction)>0.f,[&]{gn=-gn;n=-n;});
-                    fn(Surface{p,n,gn,bary,c,make_uint3(v.ia,v.ib,v.ic),mat,id,instance,textured,lod_error});
+                    fn(Surface{p,n,gn,bary,false,c,make_uint3(v.ia,v.ib,v.ic),mat,id,instance,textured,lod_error});
                 });
             });
         }
@@ -515,11 +513,36 @@ namespace cubemap
             UInt id=q.x,instance=q.z;
             Float z=as<float>(q.y);
             if_((id != INVALID)&(instance != INVALID)&finite(z)&(z>0.f)&(z<1e29f), [&] {
-                auto uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y))+.5f)/make_float2(float(buffers.width), float(buffers.height));
-                Float3 view_ray = forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up;
+                auto screen = (make_float2(cast<float>(xy.x), cast<float>(xy.y))+.5f)/make_float2(float(buffers.width), float(buffers.height));
+                Float3 view_ray = forward+(2.f*screen.x-1.f)*right+(1.f-2.f*screen.y)*up;
                 auto d = normalize(view_ray);
                 auto p = eye+view_ray*z;
-                surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,need_normal,[&](const Surface &s){fn(s,d,z);});
+                if(!buffers.surface_attributes) {
+                    surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,need_normal,[&](const Surface &s){fn(s,d,z);});
+                    return;
+                }
+                // Rasterization already interpolated this winning fragment.
+                // No page lookup, decompression or per-pixel triangle reconstruction.
+                auto attr=(*static_cast<HitImage *>(buffers.surface_attributes))->read(xy);
+                auto gn=normal(q.w),n=normal(attr.x);
+                Float4 mat=make_float4(0.f,0.f,0.f,-1.f);
+                Float error=0.f;
+                Float2 uv=make_float2(0.f);
+                Bool textured=false;
+                if constexpr(!ReceiverOnly) {
+                    UInt material=info->read(id/LANES).w;
+                    if_(material<material_count,[&]{mat=materials->read(material);});
+                    textured=model&(mat.w>=0.f)&(attr.y!=INVALID);
+                    uv=make_float2(cast<float>(attr.y&65535u),cast<float>(attr.y>>16u))/65535.f;
+                    if(has_lod_errors) {
+                        Float local=lod_errors->read(id/LANES);
+                        if_(local>0.f,[&]{
+                            auto a=transforms->read(instance*3u),b=transforms->read(instance*3u+1u),c=transforms->read(instance*3u+2u);
+                            error=local*length(a.xyz()*gn.x+b.xyz()*gn.y+c.xyz()*gn.z);
+                        });
+                    }
+                }
+                fn(Surface{p,n,gn,uv,true,{UInt(0u),Bool(false)},make_uint3(0u),mat,id,instance,textured,error},d,z);
             });
         }
     };
@@ -701,7 +724,9 @@ namespace cubemap
                 auto row=scene.instance_transform(logical,axis);
                 e[axis]=std::abs(row.x)*extent.x+std::abs(row.y)*extent.y+std::abs(row.z)*extent.z;
             }
-            return padded(p-e,p+e,physical,1u,blas);
+            // Keep the scale in the temporary leaf's nonzero count field.
+            float scale=std::max(scene.instance_scale(logical),1e-20f);
+            return padded(p-e,p+e,physical,std::bit_cast<U>(scale),blas);
         }
 
         Geometry(Device &gpu, Stream &stream, nanite_renderer *renderer, const std::vector<scene::Material> &materials)
@@ -841,9 +866,10 @@ namespace cubemap
                     uint64_t(wide_parents.size())*sizeof(U);
             };
             if(budget&&binding.vis.inventory.total<=budget&&bytes()>budget-binding.vis.inventory.total&&!triangle_boxes.empty()) {
-                // Optional subcluster bounds may not prevent a resident scene
-                // from loading. Invalidate only the BLAS leaf offsets.
+                // Invalidate both GPU leaves and the temporary CPU leaves
+                // used to estimate the cost of the optional reflection cut.
                 for(size_t i=0u;i<blas_leaf_count;++i)wide_leaves[i].w=INVALID;
+                for(U i=0u;i<binary_root;++i)if(nodes[i].z)nodes[i].w=INVALID;
                 std::vector<F4>().swap(triangle_boxes);
             }
             if (budget && (binding.vis.inventory.total>budget ||
@@ -856,11 +882,22 @@ namespace cubemap
             const uint64_t lod_budget=std::min<uint64_t>(8u*1048576u,
                 budget ? (spare>base_bytes?(spare-base_bytes)/2u:0u) : 8u*1048576u);
             std::vector<U> reflection_roots=wide_roots;
+            std::vector<float> reflection_errors(wide_roots.size(),0.f);
             auto leaf_cost=[&](U begin) {
                 double sum=0.;
-                for(U k=begin;k<nodes[begin].x;++k)
-                    if(nodes[k].z!=0u)
-                        sum+=double(area(xyz(boxes[2u*k]),xyz(boxes[2u*k+1u])))*nodes[k].z;
+                // Weight the actual boxes visited by a ray. A large cluster
+                // with small triangle groups need not test every triangle.
+                for(U k=begin;k<nodes[begin].x;++k) {
+                    const auto &leaf=nodes[k];
+                    if(!leaf.z)continue;
+                    double a=area(xyz(boxes[2u*k]),xyz(boxes[2u*k+1u]));
+                    if(leaf.w==INVALID){sum+=a*leaf.z;continue;}
+                    for(U t=0u;t<leaf.z;t+=TRIANGLES_PER_BOX) {
+                        U j=leaf.w+2u*(t/TRIANGLES_PER_BOX);
+                        sum+=a+double(area(xyz(triangle_boxes[j]),xyz(triangle_boxes[j+1u])))*
+                            std::min(TRIANGLES_PER_BOX,leaf.z-t);
+                    }
+                }
                 return sum;
             };
             for(size_t i=0u;i<source_draws.size();++i) {
@@ -882,7 +919,7 @@ namespace cubemap
                 // Only use a real complete uniform triangle cut with
                 // bounded local error, meaningful savings and no increase
                 // in the cluster-area/triangle traversal cost proxy.
-                for(U level=1u;level<source.cut_count;++level) {
+                for(U level=source.cut_count-1u;level>0u;--level) {
                     if(uint64_t(index)+level>=scene.basic_draws.size())break;
                     const auto &cut=scene.basic_draws[index+level];
                     if(cut.source_draw!=index||cut.kind!=0u||cut.dag_group!=INVALID||
@@ -911,6 +948,7 @@ namespace cubemap
                         U wide=collapse(coarse,INVALID,false,blas_roots,wide_roots);
                         if(bytes()-base_bytes<=lod_budget) {
                             reflection_roots[i]=wide;
+                            reflection_errors[i]=cut.error;
                             nodes.resize(old_nodes);boxes.resize(old_nodes*2u);
                             break;
                         }
@@ -925,8 +963,11 @@ namespace cubemap
             for(size_t i=blas_leaf_count;i<top_leaf_end;++i) {
                 auto &leaf=wide_leaves[i];
                 auto it=std::lower_bound(wide_roots.begin(),wide_roots.end(),leaf.w);
-                if(it!=wide_roots.end()&&*it==leaf.w)
-                    leaf.x=reflection_roots[size_t(it-wide_roots.begin())];
+                if(it==wide_roots.end()||*it!=leaf.w)throw std::runtime_error("Missing reflection source");
+                size_t source=size_t(it-wide_roots.begin());
+                leaf.x=reflection_roots[source];
+                // TLAS leaf: optional cut, instance, world error, exact root.
+                leaf.z=std::bit_cast<U>(std::bit_cast<float>(leaf.z)*reflection_errors[source]);
             }
             std::vector<F4>().swap(boxes);std::vector<I4>().swap(nodes);
             bounds=upload(gpu,stream,wide_boxes);
@@ -1028,13 +1069,12 @@ namespace cubemap
         // Parent-threaded BVH4 traversal: no per-ray traversal array and
         // no depth limit. Test all four child boxes together; on ascent
         // resume at the next sibling using the current closest distance.
-        template<bool Any,typename Leaf>
+        template<typename Leaf>
         void walk(const Ray &ray,UInt root,Hit &hit,Leaf leaf) const
         {
             UInt node=root,first=0u,depth=0u,pending=0u;
             loop([&]{
                 if_(node==INVALID,[&]{break_();});
-                if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
                 Bool descended=false;
                 // A single register records whether an ancestor has any
                 // potentially intersecting siblings. Deeper trees retain
@@ -1050,7 +1090,7 @@ namespace cubemap
                         UInt ref=refs[lane];
                         if_(((mask&(1u<<lane))!=0u)&(near_t[lane]<=hit.distance),[&]{
                             if_((ref&Geometry::LEAF_BIT)!=0u,[&]{
-                                leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT));
+                                leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT),near_t[lane]);
                             }).else_([&]{
                                 if_(depth<32u,[&]{
                                     pending=(pending&~bit)|ite((mask>>(lane+1u))!=0u,bit,UInt(0u));
@@ -1058,7 +1098,6 @@ namespace cubemap
                                 node=ref;first=0u;depth+=1u;descended=true;break_();
                             });
                         });
-                        if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
                     }
                 });
                 if_(!descended,[&]{
@@ -1070,47 +1109,21 @@ namespace cubemap
             });
         }
 
-        template<bool Any=false, typename Hint=std::nullptr_t>
-        Hit trace(Float3 origin,Float3 direction,Float limit,UInt receiver,UInt instance,UInt2 hint,Hint fallback=nullptr,
-            Bool reflection_cut=Bool(false)) const
+        Hit trace(Float3 origin,Float3 direction,UInt receiver,UInt instance,
+            Float spread=Float(0.f),Float width=Float(0.f)) const
         {
-            Hit hit{UInt(INVALID),UInt(INVALID),limit};
-            UInt tested_id=INVALID,tested_slot=INVALID;
-            auto triangle=[&](const Ray &ray,const Cluster &c,const Decoder::PositionChannels &p,UInt local,UInt id,UInt slot){
-                if_(((id!=receiver)|(slot!=instance))&((id!=tested_id)|(slot!=tested_slot)),[&]{
-                    Float t=ray.intersect(decoder.vertices(c,local,p),hit.distance);
-                    if_(t<hit.distance,[&]{hit.distance=t;hit.id=id;hit.instance=slot;});
-                });
-            };
-            if constexpr (!Any)
-            {
-                auto test_hint=[&](UInt2 candidate) {
-                    // Reflection hints must refer to the same geometry cut.
-                    // The receiver's own instance always uses exact geometry.
-                    if_(!reflection_cut|(candidate.y!=instance),[&]{
-                    decoder.triangle(candidate.x,candidate.y,[&](const Cluster &c,UInt local,UInt){
-                        auto m=decoder.transform(candidate.y);
-                        if_(abs(m.det)>1e-20f,[&]{
-                            Float inverse_det=1.f/m.det;
-                            Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
-                            triangle(ray,c,decoder.position_channels(c),local,candidate.x,candidate.y);
-                        });
-                    });
-                    });
-                };
-                test_hint(hint);
-                if constexpr (!std::is_same_v<Hint,std::nullptr_t>)
-                    if_(hit.id==INVALID,[&]{test_hint(fallback());});
-                tested_id=hit.id;tested_slot=hit.instance;
-            }
+            Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
             Ray world(origin,direction);
-            walk<Any>(world,UInt(geometry.root),hit,[&](UInt4 meta){
+            walk(world,UInt(geometry.root),hit,[&](UInt4 meta,Float entry){
                 auto m=decoder.transform(meta.y);
                 if_(abs(m.det)>1e-20f,[&]{
                     Float inverse_det=1.f/m.det;
                     Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
-                    UInt blas=ite(reflection_cut&(meta.y!=instance),meta.x,meta.w);
-                    walk<Any>(ray,blas,hit,[&](UInt4 leaf){
+                    // A zero spread denotes an exact shadow ray. Decide once
+                    // per instance, before traversing either complete cut.
+                    Bool coarse=(spread>0.f)&(meta.y!=instance)&(as<float>(meta.z)<=width+entry*spread);
+                    UInt blas=ite(coarse,meta.x,meta.w);
+                    walk(ray,blas,hit,[&](UInt4 leaf,Float){
                         auto rec=decoder.clusters->read(leaf.y);
                         UInt page=decoder.table->read(rec.x);
                         if_(page!=INVALID,[&]{
@@ -1129,11 +1142,15 @@ namespace cubemap
                                 if_(intersects,[&]{
                                     UInt first=ite(grouped,group*N,0u),end=ite(grouped,min((group+1u)*N,leaf.z),leaf.z);
                                     for(auto t:dynamic_range(first,end)) {
-                                        triangle(ray,c,channels,t,leaf.y*LANES+t,meta.y);
-                                        if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                                        UInt id=leaf.y*LANES+t;
+                                        if_((id!=receiver)|(meta.y!=instance),[&]{
+                                            Float distance=ray.intersect(decoder.vertices(c,t,channels),hit.distance);
+                                            if_(distance<hit.distance,[&]{
+                                                hit.distance=distance;hit.id=id;hit.instance=meta.y;
+                                            });
+                                        });
                                     }
                                 });
-                                if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
                             }
                         });
                     });
@@ -1228,12 +1245,16 @@ namespace cubemap
                 // instance color. Do not fetch them in surface().
                 Bool sampled=false;
                 if (texture_count) if_(s.textured&(m.w>=0.f)&(m.w<float(texture_count)),[&]{
-                    auto v=s.vertices;
-                    auto us=decoder.channel3(s.cluster,5u,v.x,v.y,v.z);
-                    auto vs=decoder.channel3(s.cluster,6u,v.x,v.y,v.z);
-                    Float3 bary=make_float3(1.f-s.bary.x-s.bary.y,s.bary.x,s.bary.y);
-                    Float2 tex=make_float2(dot(make_float3(as<float>(us.x),as<float>(us.y),as<float>(us.z)),bary),
-                        dot(make_float3(as<float>(vs.x),as<float>(vs.y),as<float>(vs.z)),bary));
+                    Float2 tex=s.bary_or_uv;
+                    if(!s.rasterized) {
+                        auto v=s.vertices;
+                        auto us=decoder.channel3(s.cluster,5u,v.x,v.y,v.z);
+                        auto vs=decoder.channel3(s.cluster,6u,v.x,v.y,v.z);
+                        auto b=s.bary_or_uv;
+                        Float3 bary=make_float3(1.f-b.x-b.y,b.x,b.y);
+                        tex=make_float2(dot(make_float3(as<float>(us.x),as<float>(us.y),as<float>(us.z)),bary),
+                            dot(make_float3(as<float>(vs.x),as<float>(vs.y),as<float>(vs.z)),bary));
+                    }
                     if_(finite(tex.x)&finite(tex.y),[&]{
                     auto d=textures->read(cast<U>(m.w));
                     Float2 uv=make_float2(tex.x,1.f-tex.y);uv-=floor(uv);
@@ -1280,15 +1301,13 @@ private:
     cubemap::Materials _materials;
     cubemap::Tracer _tracer;
     Image _image, _exact, _preview_color;
-    HitImage _cube,_sun;
-
-    std::array<HitImage,2> _preview;
+    HitImage _cube,_sun,_preview;
 
     using CaptureShader = luisa::compute::Shader2D<F3,F3,F3,F3,U,U,U>;
     using SunShader = luisa::compute::Shader2D<F3,F3,F3,F3,U>;
-    using PreviewShader = luisa::compute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
+    using PreviewShader = luisa::compute::Shader2D<F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U>;
     using ResolveShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U>;
-    using ExactShader = luisa::compute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
+    using ExactShader = luisa::compute::Shader2D<Image,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U,U>;
     CaptureShader _capture;
     SunShader _capture_sun;
     PreviewShader _trace_preview;
@@ -1297,11 +1316,11 @@ private:
     ExactShader _trace_exact;
     luisa::compute::Shader2D<> _publish;
     luisa::compute::Event _done;
-    bool _inflight=false, _history=false, _exact_valid=false, _turn=false;
-    U _preview_index=0u, _faces=0u, _light_faces=0u, _cube_row=0u, _cube_atlas=INVALID;
+    bool _inflight=false, _exact_valid=false, _turn=false;
+    U _faces=0u, _light_faces=0u, _cube_row=0u, _cube_atlas=INVALID;
     U _sun_rows=0u, _exact_rows=0u;
+    bool _has_emission=false;
     F3 _probe, _sun_f{}, _sun_r{}, _sun_u{};
-    F3 _history_eye{},_history_f{},_history_r{},_history_u{};
     float _azimuth=-1000.f, _elevation=-1000.f;
     float _radius, _bias;
     Clock::time_point _last_motion=Clock::now();
@@ -1335,7 +1354,7 @@ private:
         return normalize(d);
     }
 
-    luisa::compute::UInt2 hint(luisa::compute::Float3 p,luisa::compute::Float3 direction,luisa::compute::UInt faces)
+    luisa::compute::UInt4 probe(luisa::compute::Float3 p,luisa::compute::Float3 direction,luisa::compute::UInt faces)
     {
         using namespace luisa::compute;
         Float3 lo=cubemap::constant(_geometry.lo),hi=cubemap::constant(_geometry.hi);
@@ -1354,10 +1373,11 @@ private:
             if_(dot(q,q)>1e-12f,[&]{d=q;});
         });
         auto [face,uv]=cubemap::coordinates(d);
-        UInt2 result=make_uint2(INVALID);
+        UInt4 result=make_uint4(INVALID);
         if_(face<faces,[&]{
             auto xy=cast<luisa::uint2>(clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u))));
-            result=_cube->read(make_uint2(face*SIDE+xy.x,xy.y)).xy();
+            result=_cube->read(make_uint2(face*SIDE+xy.x,xy.y));
+            result.w=face*SIDE*SIDE+xy.y*SIDE+xy.x;
         });
         return result;
     }
@@ -1377,30 +1397,33 @@ private:
         auto texel=extent*(2.f/float(SUN_SIDE));
         Float footprint=max(texel.x,texel.y);
         Float den=dot(n,light.f);
-        Float incidence=max(abs(den),.025f);
-        // Keep normal and numerical bias small for unrelated occluders.
-        auto delta=p+n*(.25f*min(texel.x,texel.y))+light.f*(2.f*_radius)-cubemap::constant(_probe);
+        Float incidence=max(-den,.01f);
+        auto delta=p+n*(.2f*min(texel.x,texel.y))+light.f*(2.f*_radius)-cubemap::constant(_probe);
         auto uv=make_float2(dot(delta,light.r),-dot(delta,light.u))/extent;
         auto pixel=(uv*.5f+.5f)*float(SUN_SIDE)-.5f;
-        auto cell=floor(pixel),frac=pixel-cell;
+        // The fit has a 1% border. Clamp once for the complete 3x3 footprint.
+        auto cell=clamp(floor(pixel+.5f),make_float2(1.f),make_float2(float(SUN_SIDE-2u)));
+        auto offset=clamp(pixel-cell,make_float2(-.5f),make_float2(.5f));
+        auto first=cast<luisa::uint2>(cell)-1u;
         Float depth=dot(delta,light.f);
-        Float2 slopes=make_float2(-dot(n,light.r),dot(n,light.u))*texel/min(den,-.025f);
-        // The lookup raster LOD and the LOD0 shadow caster need not
-        // coincide. Relax only self-shadow comparisons, and bound the
-        // relaxation in world units to avoid large light leaks.
-        Float self_bias=min((surface.lod_error+.35f*footprint)/incidence,2.f*footprint);
+        Float2 slopes=make_float2(dot(n,light.r),-dot(n,light.u))*texel/incidence;
+        Float self_bias=min((surface.lod_error+.25f*footprint)/incidence,2.f*footprint);
+        // Quadratic B-spline PCF gives continuous weights across texels.
+        // At grazing angles a receiver plane can extend far behind an
+        // unrelated edge. Limit that extrapolation without undoing the
+        // near-side correction needed to avoid self-shadow stripes.
+        auto weights=[](Float x) {
+            return make_float3(.5f*(.5f-x)*(.5f-x),.75f-x*x,.5f*(.5f+x)*(.5f+x));
+        };
+        auto wx=weights(offset.x),wy=weights(offset.y);
         Float result=0.f;
-        for(U k=0u;k<4u;++k) {
-            Float2 q=cell+make_float2(float(k&1u),float(k>>1u));
-            Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-            Float v=1.f;
-            if_((q.x>=0.f)&(q.y>=0.f)&(q.x<float(SUN_SIDE))&(q.y<float(SUN_SIDE)),[&]{
-                auto caster=_sun->read(cast<luisa::uint2>(q));
-                Float stored=as<float>(caster.x);
-                Float bias=3.f*_bias+ite(caster.y==surface.instance,self_bias,0.f);
-                v=ite(depth+dot(q-pixel,slopes)<=stored+bias,1.f,0.f);
-            });
-            result+=w*v;
+        for(U y=0u;y<3u;++y)for(U x=0u;x<3u;++x) {
+            auto caster=_sun->read(first+make_uint2(x,y));
+            Bool same=caster.y==surface.instance;
+            Float slope=dot(make_float2(float(x)-1.f,float(y)-1.f)-offset,slopes);
+            Float correction=ite(same,min(slope,footprint),clamp(slope,-footprint,footprint));
+            Float bias=3.f*_bias+ite(same,self_bias,0.f);
+            result+=ite(depth+correction<=as<float>(caster.x)+bias,wx[x]*wy[y],0.f);
         }
         return clamp(result,0.f,1.f);
     }
@@ -1434,7 +1457,9 @@ private:
         if_((lights.flags&1u)!=0u,[&]{
             Float cosine=max(dot(surface.normal,-lights.f),0.f);
             if_((cosine>0.f)&(dot(surface.geometric,-lights.f)>0.f),[&]{
-                incoming+=lights.sun*(cosine*sun_visibility(surface,lights)/cubemap::PI);
+                Float visibility=1.f;
+                if_((lights.flags&2u)!=0u,[&]{visibility=sun_visibility(surface,lights);});
+                incoming+=lights.sun*(cosine*visibility/cubemap::PI);
             });
         });
         for (U k=0u;k<_geometry.light_count;++k)
@@ -1466,8 +1491,75 @@ private:
         return normalize(ray-2.f*dot(ray,n)*n);
     }
 
+    // A bounded current-frame depth search. Match the first crossing,
+    // refine the pixel and reject disocclusions instead of borrowing history.
+    luisa::compute::Float4 preview(const cubemap::Surface &s,luisa::compute::Float3 ray,
+        luisa::compute::Float depth,luisa::compute::Float3 eye,luisa::compute::Float3 f,
+        luisa::compute::Float3 r,luisa::compute::Float3 u,const Lighting &lights)
+    {
+        using namespace luisa::compute;
+        auto d=reflected_direction(s,ray);
+        auto size=make_float2(float(_decoder.buffers.width),float(_decoder.buffers.height));
+        auto view=[&](Float3 v) {
+            return make_float3(dot(v,r)/dot(r,r),-dot(v,u)/dot(u,u),dot(v,f));
+        };
+        auto start=view(s.position-eye),step=view(d);
+        Float pixel=max(depth*(2.f*length(u)/float(_decoder.buffers.height)),1e-6f);
+        Float lo=0.f,hi=2.f*pixel;
+        UInt2 hit=make_uint2(INVALID);
+        auto project=[&](Float t) {
+            auto v=start+step*t;
+            return make_float3((v.xy()*(.5f/max(v.z,1e-6f))+.5f)*size,v.z);
+        };
+        for(auto i:range(16u)) {
+            auto q=project(hi);
+            if_((q.z<=1e-6f)|(q.x<0.f)|(q.y<0.f)|(q.x>=size.x)|(q.y>=size.y),[&]{break_();});
+            auto m=_decoder.visibility(cast<luisa::uint2>(q.xy()));
+            if_((m.x!=INVALID)&((m.x!=s.id)|(m.z!=s.instance))&(q.z>=as<float>(m.y)),[&]{
+                for(auto j:range(4u)) {
+                    Float mid=(lo+hi)*.5f;
+                    auto b=project(mid);
+                    auto v=_decoder.visibility(cast<luisa::uint2>(clamp(b.xy(),make_float2(0.f),size-1.f)));
+                    if_((v.x!=INVALID)&((v.x!=s.id)|(v.z!=s.instance))&(b.z>=as<float>(v.y)),
+                        [&]{hi=mid;}).else_([&]{lo=mid;});
+                }
+                auto b=project(hi);
+                auto xy=cast<luisa::uint2>(clamp(b.xy(),make_float2(0.f),size-1.f));
+                auto v=_decoder.visibility(xy);
+                if_((v.x!=INVALID)&(abs(b.z-as<float>(v.y))<2.f*pixel+hi-lo),[&]{hit=xy;});
+                break_();
+            });
+            lo=hi;hi*=1.6f;
+        }
+        Float4 result=make_float4(0.f);
+        if_(hit.x!=INVALID,[&]{
+            _decoder.primary(hit,eye,f,r,u,_materials.data,_materials.count,lights.model,Bool(true),
+                [&](const cubemap::Surface &q,Float3,Float){
+                    if_((dot(q.geometric,d)<0.f)&(dot(q.position-s.position,s.geometric)>pixel*.25f),[&]{
+                        result=make_float4(diffuse(q,lights)+q.material_data.xyz(),1.f);
+                    });
+                });
+        });
+        if_((result.w==0.f)&(lights.faces!=0u),[&]{
+            auto sample=probe(s.position,d,lights.faces);
+            // A completed empty texel is a real miss. An unbaked face is unknown.
+            if_(sample.w!=INVALID,[&]{
+                if_(sample.x==INVALID,[&]{result.w=1.f;}).else_([&]{
+                    auto xy=make_float2(cast<float>(sample.w%SIDE),cast<float>((sample.w/SIDE)%SIDE));
+                    auto dir=face_direction(sample.w/(SIDE*SIDE),(xy+.5f)*(2.f/float(SIDE))-1.f);
+                    auto p=cubemap::constant(_probe)+dir*as<float>(sample.z);
+                    if_(dot(p-s.position,s.geometric)>0.f,[&]{
+                        _decoder.surface(sample.x,sample.y,p,d,_materials.data,_materials.count,lights.model,Bool(true),
+                            [&](const cubemap::Surface &q){result=make_float4(diffuse(q,lights)+q.material_data.xyz(),1.f);});
+                    });
+                });
+            });
+        });
+        return result;
+    }
+
     luisa::compute::Float3 reflection(const cubemap::Surface &s,luisa::compute::Float3 ray,const Lighting &lights,
-        luisa::compute::UInt2 candidate,cubemap::Hit &hit)
+        luisa::compute::Float spread,luisa::compute::Float depth)
     {
         using namespace luisa::compute;
         Float3 result=make_float3(0.f);
@@ -1475,9 +1567,7 @@ private:
         Float eps=max(1e-5f,1e-6f*max(abs(s.position.x),max(abs(s.position.y),abs(s.position.z))));
         auto origin=s.position+s.geometric*eps;
         if_(dot(direction,s.geometric)>0.f,[&]{
-            auto q=_tracer.trace(origin,direction,Float(1e30f),s.id,s.instance,candidate,
-                [&]{return hint(s.position,direction,lights.faces);},Bool(true));
-            hit.id=q.id;hit.instance=q.instance;hit.distance=q.distance;
+            auto q=_tracer.trace(origin,direction,s.id,s.instance,spread,depth*spread);
             if_(q.id!=INVALID,[&]{
                 _decoder.surface(q.id,q.instance,origin+direction*q.distance,direction,
                     _materials.data,_materials.count,lights.model,((lights.flags&1u)!=0u)|(lights.lights!=0u),
@@ -1511,7 +1601,8 @@ private:
         _decoder.primary(xy,eye,f,r,u,_materials.data,_materials.count,lights.model,need_normal,[&](const cubemap::Surface &s,Float3 ray,Float z){
             auto emission=s.material_data.xyz();
             Float3 direct=make_float3(0.f);
-            if_(mirror!=1.f,[&]{direct=diffuse(s,lights);});
+            if constexpr(Interactive)direct=diffuse(s,lights);
+            else if_(mirror!=1.f,[&]{direct=diffuse(s,lights);});
             rgb=emission+direct;
             if constexpr(Reflective) if_(mirror>0.f,[&]{
                 Float fresnel=fresnel_weight(s,ray,mirror);
@@ -1538,8 +1629,7 @@ private:
             auto xy=dispatch_id().xy()+make_uint2(0u,row);
             auto d=pixel_ray(xy,luisa::make_uint2(SIDE),f,r,u);
             Float offset=ite(atlas==0u,0.f,_bias);
-            auto hit=_tracer.trace(eye+d*offset,d,Float(1e30f),UInt(INVALID),UInt(INVALID),
-                make_uint2(INVALID),nullptr,atlas==0u);
+            auto hit=_tracer.trace(eye+d*offset,d,UInt(INVALID),UInt(INVALID),ite(atlas==0u,1.f/float(SIDE),0.f));
             _cube->write(make_uint2(face*SIDE+xy.x,atlas*SIDE+xy.y),make_uint4(hit.id,hit.instance,as<U>(hit.distance+offset),0u));
         });
         _capture_sun=gpu.compile<2>([&](Float3 eye,Float3 f,Float3 r,Float3 u,UInt row){
@@ -1547,47 +1637,30 @@ private:
             auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)*(2.f/float(SUN_SIDE))-1.f;
             auto extent=sun_extent(r,u);
             auto origin=eye+r*(uv.x*extent.x)-u*(uv.y*extent.y);
-            auto hit=_tracer.trace(origin,f,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
+            auto hit=_tracer.trace(origin,f,UInt(INVALID),UInt(INVALID));
             _sun->write(xy,make_uint4(as<U>(hit.distance),hit.instance,0u,0u));
         });
-        _trace_preview=gpu.compile<2>([&](ImageUInt previous,ImageUInt current,
-            Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sf,Float3 sr,Float3 su,
-            Float3 old_eye,Float3 old_f,Float3 old_r,Float3 old_u,Float mirror,
-            UInt flags,UInt faces,UInt lights,UInt model,UInt history){
+        _trace_preview=gpu.compile<2>([&](Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sf,Float3 sr,Float3 su,
+            Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
             set_block_size(8u,8u);
             auto cell=dispatch_id().xy();
             auto xy=min(cell*STEP+STEP/2u,make_uint2(_decoder.buffers.width-1u,_decoder.buffers.height-1u));
             Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
-            Float3 rgb=make_float3(0.f);Float encoded=0.f,z=1e30f;
-            UInt receiver=INVALID;
-            cubemap::Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
+            Float4 color=make_float4(0.f);
+            UInt2 receiver=make_uint2(INVALID);
             _decoder.primary<true>(xy,eye,f,r,u,_materials.data,_materials.count,lighting.model,Bool(true),[&](const cubemap::Surface &s,Float3 ray,Float depth){
                 if_(fresnel_weight(s,ray,mirror)>cubemap::PREVIEW_MIN_FRESNEL,[&]{
-                    receiver=s.instance;z=depth;
-                    auto n=clamp(s.normal*.5f+.5f,make_float3(0.f),make_float3(1.f))*255.f+.5f;
-                    encoded=cast<float>(1u+cast<U>(n.x)+(cast<U>(n.y)<<8u)+(cast<U>(n.z)<<16u));
-                    UInt2 candidate=make_uint2(INVALID);
-                    if_(history!=0u,[&]{
-                        auto delta=s.position-old_eye;
-                        Float old_z=dot(delta,old_f);
-                        if_(old_z>1e-6f,[&]{
-                            auto uv=make_float2(dot(delta,old_r),-dot(delta,old_u))*(.5f/old_z)+.5f;
-                            if_((uv.x>=0.f)&(uv.y>=0.f)&(uv.x<1.f)&(uv.y<1.f),[&]{
-                                auto old_xy=cast<luisa::uint2>(uv*make_float2(float(_decoder.buffers.width),float(_decoder.buffers.height)));
-                                auto old=previous.read(old_xy/STEP);
-                                if_(old.y!=old.z,[&]{candidate=old.xy();});
-                            });
-                        });
-                        if_(candidate.x==INVALID,[&]{
-                            auto old=previous.read(cell);
-                            if_(old.y!=old.z,[&]{candidate=old.xy();});
-                        });
+                    auto sample=preview(s,ray,depth,eye,f,r,u,lighting);
+                    if_(sample.w>0.f,[&]{
+                        receiver=make_uint2(s.instance,as<U>(depth));
+                        auto n=clamp(s.normal*.5f+.5f,make_float3(0.f),make_float3(1.f))*255.f+.5f;
+                        Float encoded=cast<float>(1u+cast<U>(n.x)+(cast<U>(n.y)<<8u)+(cast<U>(n.z)<<16u));
+                        color=make_float4(cubemap::safe_rgb(sample.xyz()),encoded);
                     });
-                    rgb=reflection(s,ray,lighting,candidate,hit);
                 });
             });
-            current.write(cell,make_uint4(hit.id,hit.instance,receiver,as<U>(z)));
-            _preview_color->write(cell,make_float4(rgb,encoded));
+            _preview->write(cell,make_uint4(receiver,0u,0u));
+            _preview_color->write(cell,color);
         });
         _direct=gpu.compile<2>([&](ImageFloat output,Float3 eye,Float3 f,Float3 r,Float3 u,
             Float3 sun,Float3 sf,Float3 sr,Float3 su,UInt flags,UInt faces,UInt lights,UInt model){
@@ -1633,12 +1706,12 @@ private:
                         auto c=make_uint2(cast<U>(x),cast<U>(y));
                         auto m=samples.read(c);
                         Bool compatible=false;
-                        if_(m.z==s.instance,[&]{
+                        if_(m.x==s.instance,[&]{
                             auto v=_preview_color->read(c);
                             if_(v.w>0.f,[&]{
                                 UInt bits=cast<U>(v.w)-1u;
                                 auto n=make_float3(cast<float>(bits&255u),cast<float>((bits>>8u)&255u),cast<float>((bits>>16u)&255u))*(2.f/255.f)-1.f;
-                                Float relative=abs(as<float>(m.w)-depth)/max(abs(depth),1e-4f);
+                                Float relative=abs(as<float>(m.y)-depth)/max(abs(depth),1e-4f);
                                 Float agreement=dot(n,s.normal);
                                 compatible=(agreement>.90f)&(relative<.035f);
                                 if_(compatible,[&]{sum+=v.xyz()*w;total+=w;});
@@ -1653,17 +1726,16 @@ private:
                 return make_float4(rgb,ite((total>1e-6f)|(fallback_weight>1e-6f),1.f,0.f));
             });
         });
-        _trace_exact=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,
+        _trace_exact=gpu.compile<2>([&](ImageFloat output,
             Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sf,Float3 sr,Float3 su,
             Float mirror,UInt flags,UInt faces,UInt lights,UInt model,UInt row){
             set_block_size(8u,8u);
             auto xy=dispatch_id().xy()+make_uint2(0u,row);
             Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
-            shade(output,xy,eye,f,r,u,mirror,lighting,[&](const cubemap::Surface &s,Float3 ray,Float){
-                cubemap::Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
-                auto old=samples.read(xy/STEP);
-                auto candidate=ite(old.y!=old.z,old.xy(),make_uint2(INVALID));
-                return reflection(s,ray,lighting,candidate,hit);
+            // Half a vertical pixel in world units per unit of ray distance.
+            Float spread=length(u)/float(_decoder.buffers.height);
+            shade(output,xy,eye,f,r,u,mirror,lighting,[&](const cubemap::Surface &s,Float3 ray,Float depth){
+                return reflection(s,ray,lighting,spread,depth);
             });
         });
         _publish=gpu.compile<2>([&]{
@@ -1724,12 +1796,15 @@ public:
         using namespace luisa::compute;
         auto size=luisa::make_uint2(_decoder.buffers.width,_decoder.buffers.height);
         auto grid=luisa::make_uint2((size.x+STEP-1u)/STEP,(size.y+STEP-1u)/STEP);
+        _has_emission=std::any_of(materials.begin(),materials.end(),[](const auto &m){
+            return m.emission[0]>0.f||m.emission[1]>0.f||m.emission[2]>0.f;
+        });
         _decoder.prepare_cache(gpu,stream,renderer);
         // Display-ready output, with the original tonemap applied in shade().
         _image=gpu.create_image<float>(PixelStorage::BYTE4,size);
         _exact=gpu.create_image<float>(PixelStorage::BYTE4,size);
         _preview_color=gpu.create_image<float>(PixelStorage::FLOAT4,grid);
-        for (auto &v:_preview)v=gpu.create_image<U>(PixelStorage::INT4,grid);
+        _preview=gpu.create_image<U>(PixelStorage::INT2,grid);
         _cube=gpu.create_image<U>(PixelStorage::INT4,luisa::make_uint2(6u*SIDE,(1u+_geometry.light_count)*SIDE));
         _sun=gpu.create_image<U>(PixelStorage::INT2,luisa::make_uint2(SUN_SIDE));
         _done=gpu.create_event();
@@ -1770,12 +1845,12 @@ public:
         auto u=cubemap::f3(camera.up[0],camera.up[1],camera.up[2])*camera.tan_half_fov_y;
         auto color=[](const std::array<float,3> &v){return cubemap::f3(v[0],v[1],v[2]);};
         auto sun=color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f);
-        auto flags=[&]{return U(settings.sun_enabled && settings.sun_strength>0.f && _sun_rows==SUN_SIDE);};
+        // The shadow map is published atomically. Moving before it is ready
+        // must not turn off the sun or sample stale rows after a rotation.
+        auto flags=[&]{return U(settings.sun_enabled && settings.sun_strength>0.f)|(_sun_rows==SUN_SIDE?2u:0u);};
 
-        if (dirty)
-        {
-            _exact_valid=settings.reflectivity<=0.f;_exact_rows=0u;
-        }
+        const bool reflective=settings.reflectivity>0.f&&(_has_emission||(flags()&1u));
+        if (dirty) {_exact_valid=!reflective;_exact_rows=0u;}
         bool published=false;
         if (settled && !_inflight && !dirty && !_exact_valid && _exact_rows==size.y)
         {
@@ -1784,13 +1859,15 @@ public:
         }
 
         bool submitted=false;
-        if (settled && !_inflight)
+        if (settled && !_inflight && (_has_emission||(flags()&1u)))
         {
             if (_turn || _exact_valid || dirty)submitted=bake(stream,dirty);
             if (!submitted && !dirty && !_exact_valid && _exact_rows<size.y)
             {
-                U rows=std::min(std::max(1u,size.y/32u),size.y-_exact_rows);
-                stream<<_trace_exact(_exact,_preview[_preview_index],eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
+                // Keep one unfinished idle strip from blocking the first
+                // moving frame behind a large full-resolution trace.
+                U rows=std::min(std::max(1u,8192u/size.x),size.y-_exact_rows);
+                stream<<_trace_exact(_exact,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
                     settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials),_exact_rows)
                     .dispatch(luisa::make_uint2(size.x,rows));
                 _exact_rows+=rows;submitted=true;
@@ -1802,24 +1879,15 @@ public:
             }
         }
         if (!dirty)return published;
-        _previous=settings;_exact_rows=0u;_exact_valid=settings.reflectivity<=0.f;
-        if(settings.reflectivity<=0.f) {
+        _previous=settings;_exact_rows=0u;_exact_valid=!reflective;
+        if(!reflective) {
             stream<<_direct(_image,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
                 flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
             return true;
         }
-        if (settings.reflectivity>0.f)
-        {
-            U next=_preview_index^1u;
-            stream<<_trace_preview(_preview[_preview_index],_preview[next],eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
-                _history_eye,_history_f,_history_r,_history_u,settings.reflectivity,
-                flags(),_faces,_light_faces/6u,U(settings.model_materials),U(_history)).dispatch(_preview_color.size());
-            _history_eye=eye;_history_f=f;
-            _history_r=r/cubemap::dot_cpu(r,r);
-            _history_u=u/cubemap::dot_cpu(u,u);
-            _preview_index=next;_history=true;
-        }
-        stream<<_resolve(_image,_preview[_preview_index],eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
+        stream<<_trace_preview(eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,settings.reflectivity,
+            flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(_preview_color.size());
+        stream<<_resolve(_image,_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
             settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
         return true;
     }

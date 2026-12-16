@@ -195,7 +195,8 @@ typedef struct nanite_buffers {
     uint32_t cluster_capacity; /* logical capacity; backing buffers may have spare storage */
     uint32_t page_count; /* logical page count, independent of retained table capacity */
     void *instance_id; /* Buffer<uint32_t>: winning physical transform slot, basic renderer only */
-    void *visibility_image; /* Image<uint>: RGBA32 triangle/depth/instance/unused; when non-null, use instead of depth/id/instance_id */
+    void *visibility_image; /* Image<uint>: RGBA32 triangle/depth/instance/optional geometric normal; when non-null, use instead of depth/id/instance_id */
+    void *surface_attributes; /* optional RG32: octahedral shading normal and repeating UV */
 } nanite_buffers;
 
 /* Status functions return 1 on success, 0 on failure; create returns NULL,
@@ -18647,6 +18648,7 @@ struct Visibility {
     std::shared_ptr<const BasicSourceOrder> previous_source_order;
     std::shared_ptr<BasicFrameTargets> basic_frame;
     bool basic_direct_visibility=false;
+    lcompute::Image<uint> basic_attributes;
     lcompute::Buffer<uint> depth;
     lcompute::Buffer<uint> id;
     lcompute::Buffer<uint> instance_id;
@@ -19390,7 +19392,7 @@ static_assert(sizeof(BasicRasterCameraConstants)==112u);
 
 static std::shared_ptr<lcompute::NativeRasterShader>
 create_hardware_raster_shader(
-    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool basic_voxels=false,bool compact_basic=false,bool packed_basic=false,bool instance_slots=false,bool direct_triangles=false,uint partition_mode=0u,bool indexed_basic=false,bool filtered_indexed=false,bool source_fallback=false,bool cluster_address_fallback=false)
+    lcompute::Device &gpu, bool indirect_base_instance, bool basic_cells=false,bool surface_attributes=false,bool basic_voxels=false,bool compact_basic=false,bool packed_basic=false,bool instance_slots=false,bool direct_triangles=false,uint partition_mode=0u,bool indexed_basic=false,bool filtered_indexed=false,bool source_fallback=false,bool cluster_address_fallback=false)
 {
     using namespace lcompute;
     // The native raster programs bind all scene buffers at launch time.
@@ -19401,7 +19403,7 @@ create_hardware_raster_shader(
     static std::map<ShaderKey,std::weak_ptr<NativeRasterShader>> shader_cache;
     const uint variant=uint(indirect_base_instance)|(uint(basic_cells)<<1u)|
         (uint(basic_voxels)<<2u)|(uint(compact_basic)<<3u)|
-        (uint(packed_basic)<<4u)|(uint(instance_slots)<<5u)|(uint(direct_triangles)<<6u)|(partition_mode<<7u)|(uint(indexed_basic)<<9u)|(uint(filtered_indexed)<<10u)|(uint(source_fallback)<<11u)|(uint(cluster_address_fallback)<<12u);
+        (uint(packed_basic)<<4u)|(uint(instance_slots)<<5u)|(uint(direct_triangles)<<6u)|(partition_mode<<7u)|(uint(indexed_basic)<<9u)|(uint(filtered_indexed)<<10u)|(uint(source_fallback)<<11u)|(uint(cluster_address_fallback)<<12u)|(uint(surface_attributes)<<13u);
     std::unique_lock lock(shader_mutex);
     for(auto it=shader_cache.begin();it!=shader_cache.end();) {
         if(it->second.expired())it=shader_cache.erase(it);
@@ -19426,6 +19428,7 @@ create_hardware_raster_shader(
     vertex_source += filtered_indexed ? "#define NANITE_FILTERED_INDEXED 1\n" : "#define NANITE_FILTERED_INDEXED 0\n";
     vertex_source += source_fallback ? "#define NANITE_SOURCE_FALLBACK 1\n" : "#define NANITE_SOURCE_FALLBACK 0\n";
     vertex_source += cluster_address_fallback ? "#define NANITE_CLUSTER_ADDRESS_FALLBACK 1\n" : "#define NANITE_CLUSTER_ADDRESS_FALLBACK 0\n";
+    vertex_source += surface_attributes ? "#define NANITE_SURFACE 1\n" : "#define NANITE_SURFACE 0\n";
     vertex_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -19478,10 +19481,22 @@ bool fallback_active(uint group,uint index) {
 #endif
 layout(location = 0) flat out uint visibility_id;
 layout(location = 1) out float camera_z;
+#if NANITE_SURFACE
+layout(location = 2) out vec3 relative_position;
+layout(location = 3) out vec3 shading_normal;
+layout(location = 4) out vec2 texcoord;
+layout(location = 5) flat out uint attribute_flags;
+vec3 normal_from_oct(uint bits) {
+    vec2 f=unpackUnorm2x16(bits)*2.0-1.0;
+    vec3 n=vec3(f,1.0-abs(f.x)-abs(f.y));
+    n.xy-=sign(n.xy)*max(-n.z,0.0);
+    return normalize(n);
+}
+#endif
 #if NANITE_BASIC_CELLS
 layout(location = 7) flat out uint visibility_instance;
 #endif
-#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
+#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1 && !NANITE_SURFACE
 layout(location = 2) out vec3 fragment_world;
 #endif
 #if NANITE_BASIC_VOXELS
@@ -19631,8 +19646,11 @@ void main() {
         visibility_id = 0xffffffffu;
 #if NANITE_BASIC_CELLS
         visibility_instance = 0xffffffffu;
+#if NANITE_SURFACE
+        relative_position=vec3(0);shading_normal=vec3(0);texcoord=vec2(0);attribute_flags=0u;
 #endif
-#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
+#endif
+#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1 && !NANITE_SURFACE
         fragment_world = vec3(0.0);
 #endif
 #if NANITE_BASIC_VOXELS
@@ -19671,7 +19689,7 @@ void main() {
         dot(r0.xyz, local_position) + r0.w,
         dot(r1.xyz, local_position) + r1.w,
         dot(r2.xyz, local_position) + r2.w);
-#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
+#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1 && !NANITE_SURFACE
     fragment_world = world_position;
 #endif
 #if NANITE_BASIC_VOXELS
@@ -19691,6 +19709,30 @@ void main() {
     }
 #endif
     vec3 delta = world_position - camera.eye.xyz;
+#if NANITE_SURFACE
+    // Resident meshes have one attribute mask for all their vertices.
+    relative_position=delta;
+    shading_normal=vec3(0);texcoord=vec2(0);
+#if NANITE_PACKED_BASIC
+    attribute_flags=cluster_channel(cluster_address,7u,vertex_index);
+    if((attribute_flags&2u)!=0u)
+        texcoord=uintBitsToFloat(uvec2(cluster_channel(cluster_address,5u,vertex_index),
+                                     cluster_channel(cluster_address,6u,vertex_index)));
+#else
+    uvec4 attributes=page_pool.values[page_address+128u+vertex_index];
+    attribute_flags=attributes.w;
+    texcoord=uintBitsToFloat(attributes.yz);
+#endif
+    if((attribute_flags&1u)!=0u) {
+#if NANITE_PACKED_BASIC
+        vec3 n=normal_from_oct(cluster_channel(cluster_address,4u,vertex_index));
+#else
+        vec3 n=normal_from_oct(attributes.x);
+#endif
+        vec3 x=vec3(r0.x,r1.x,r2.x),y=vec3(r0.y,r1.y,r2.y),zaxis=vec3(r0.z,r1.z,r2.z);
+        shading_normal=cross(y,zaxis)*n.x+cross(zaxis,x)*n.y+cross(x,y)*n.z;
+    }
+#endif
     vec3 view_position = vec3(
         dot(delta, camera.right.xyz),
         dot(delta, camera.up.xyz),
@@ -19709,7 +19751,11 @@ void main() {
     gl_Position = vec4(
         view_position.x / camera.right.w,
         -view_position.y / camera.up.w,
+#if NANITE_BASIC_CELLS
+        camera.eye.w, // Reversed D32. The visibility image and HZB still store linear camera Z.
+#else
         z - camera.eye.w,
+#endif
         z);
 }
 )";
@@ -19718,6 +19764,7 @@ void main() {
     pixel_source += basic_voxels ? "#define NANITE_BASIC_VOXELS 1\n" : "#define NANITE_BASIC_VOXELS 0\n";
     pixel_source += "#define NANITE_PARTITION_MODE " + std::to_string(partition_mode) + "\n";
     pixel_source += indexed_basic ? "#define NANITE_INDEXED_BASIC 1\n" : "#define NANITE_INDEXED_BASIC 0\n";
+    pixel_source += surface_attributes ? "#define NANITE_SURFACE 1\n" : "#define NANITE_SURFACE 0\n";
     pixel_source += R"(
 layout(push_constant) uniform Camera {
     vec4 eye;
@@ -19734,13 +19781,26 @@ layout(push_constant) uniform Camera {
 } camera;
 layout(location = 0) flat in uint visibility_id;
 layout(location = 1) in float camera_z;
+#if NANITE_SURFACE
+layout(location = 2) in vec3 relative_position;
+layout(location = 3) in vec3 shading_normal;
+layout(location = 4) in vec2 texcoord;
+layout(location = 5) flat in uint attribute_flags;
+layout(location = 1) out uvec2 output_attributes;
+uint normal_to_oct(vec3 n) {
+    n/=max(dot(abs(n),vec3(1)),1e-30);
+    vec2 f=n.xy;
+    if(n.z<0.0)f=(1.0-abs(f.yx))*mix(vec2(-1),vec2(1),greaterThanEqual(f,vec2(0)));
+    return packUnorm2x16(f*0.5+0.5);
+}
+#endif
 #if NANITE_BASIC_CELLS
 layout(location = 7) flat in uint visibility_instance;
 layout(location = 0) out uvec4 output_visibility;
 #else
 layout(location = 0) out uvec2 output_visibility;
 #endif
-#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
+#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1 && !NANITE_SURFACE
 layout(location = 2) in vec3 fragment_world;
 #else
 layout(early_fragment_tests) in;
@@ -19814,7 +19874,7 @@ bool trace_brick(out vec3 world_hit) {
 
 void main() {
     float z=camera_z;
-#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
+#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1 && !NANITE_SURFACE
     vec3 world=fragment_world;
 #endif
 #if NANITE_BASIC_VOXELS
@@ -19823,10 +19883,10 @@ void main() {
         if(!trace_brick(world))discard;
         z=dot(world-camera.eye.xyz,camera.forward.xyz);
         if(z<=camera.eye.w)discard;
-        gl_FragDepth=clamp(1.0-camera.eye.w/z,0.0,1.0);
+        gl_FragDepth=clamp(camera.eye.w/z,0.0,1.0);
     }
 #endif
-#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1
+#if NANITE_BASIC_CELLS && NANITE_PARTITION_MODE != 1 && !NANITE_SURFACE
     // Clip the actual triangle/voxel surface in continuous world space.
     // The streamed cell halo never becomes visible merely by being resident.
     vec3 q = (world - camera.render_center.xyz) * camera.render_inv_axes.xyz;
@@ -19837,7 +19897,21 @@ void main() {
 #else
     uint winner = visibility_id;
 #endif
-#if NANITE_BASIC_CELLS
+#if NANITE_SURFACE
+    // Both normals refer to the winning primitive, even at a depth discontinuity.
+    vec3 g=cross(dFdx(relative_position),dFdy(relative_position));
+    if(dot(g,relative_position)>0.0)g=-g;
+    vec3 n=shading_normal;
+    if(dot(n,n)<1e-20)n=g;
+    if(dot(n,g)<0.0)n=-n;
+    if(dot(g,g)<1e-30)g=n;
+    // The texture sampler repeats. Wrap *after* perspective interpolation.
+    uint uv=0xffffffffu;
+    if((attribute_flags&2u)!=0u && !any(isnan(texcoord)) && !any(isinf(texcoord)))
+        uv=min(packUnorm2x16(fract(texcoord)),0xfffffffeu);
+    output_attributes=uvec2(normal_to_oct(n),uv);
+    output_visibility=uvec4(winner,floatBitsToUint(z),visibility_instance,normal_to_oct(g));
+#elif NANITE_BASIC_CELLS
     output_visibility = uvec4(winner, floatBitsToUint(z), visibility_instance, 0u);
 #else
     output_visibility = uvec2(winner, floatBitsToUint(z));
@@ -24054,10 +24128,10 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
 static auto acquire_basic_frame_programs(lcompute::Device &gpu,bool packed_depth) {
     using namespace lcompute;
     auto build=[&] {
-        auto clear=gpu.compile<1>([](ImageUInt target,BufferVar<uint> instance,UInt width) {
+        auto clear=gpu.compile<1>([](ImageUInt target,BufferVar<uint> instance,UInt width,Bool software) {
             UInt i=dispatch_id().x;
             target->write(make_uint2(i%width,i/width),make_uint4(INVALID,FAR_DEPTH,INVALID,0u));
-            instance->write(i,INVALID);
+            if_(software,[&]{instance->write(i,INVALID);});
         });
         auto resolve=gpu.compile<1>([](ImageUInt target,BufferVar<uint> id,BufferVar<uint> depth,BufferVar<uint> instance,UInt width) {
             UInt i=dispatch_id().x;
@@ -25889,20 +25963,6 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         if(persistent_instances)return transform_slots->read(id);
         return id;
     };
-    auto raster_shader = create_hardware_raster_shader(gpu,false,true,
-        voxel_selection&&!split_voxel_raster,false,pages.packed_geometry,persistent_instances,direct_triangles,0u,false,false,source_fallback,cluster_address_fallback);
-    auto voxel_raster_shader=split_voxel_raster&&triangle_batch_count<raster_batch_count?
-        create_hardware_raster_shader(gpu,false,true,true,false,pages.packed_geometry,persistent_instances,direct_triangles,0u,false,false,source_fallback,cluster_address_fallback):
-        std::shared_ptr<NativeRasterShader>{};
-    auto indexed_shader=indexed_active?
-        create_hardware_raster_shader(gpu,false,true,false,false,pages.packed_geometry,persistent_instances,false,0u,true,indexed_hzb):
-        std::shared_ptr<NativeRasterShader>{};
-    auto opaque_shader=(opaque_partition||indexed_opaque)?
-        create_hardware_raster_shader(gpu,false,true,false,false,pages.packed_geometry,persistent_instances,direct_triangles,1u,indexed_opaque,indexed_opaque):
-        std::shared_ptr<NativeRasterShader>{};
-    auto boundary_shader=(opaque_partition||indexed_opaque)?
-        create_hardware_raster_shader(gpu,false,true,false,false,pages.packed_geometry,persistent_instances,direct_triangles,2u,indexed_opaque,indexed_opaque):
-        std::shared_ptr<NativeRasterShader>{};
     auto partition_program=acquire_basic_partition_program(gpu,opaque_partition);
     if(indexed_opaque)std::fprintf(stderr,"[basic-raster] combined indexed opaque + boundary + HZB path active\n");
     if(opaque_partition)std::fprintf(stderr,"[basic-raster] opaque/boundary partition enabled; %.2f MiB instance list\n",
@@ -27458,16 +27518,6 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     auto compact_fallback=scratch_buffer.operator()<uint>("compact_fallback",compact_enabled&&!compact_no_spill?raster_batch_count*4u:1u);
     auto compact_dispatch=scratch_indirect("compact_dispatch");
     auto compact_recovery_dispatch=scratch_indirect("compact_recovery_dispatch");
-    auto compact_shader=compact_enabled?
-        create_hardware_raster_shader(gpu,false,true,voxel_selection,true,pages.packed_geometry,persistent_instances):
-        std::shared_ptr<NativeRasterShader>{};
-
-    auto compact_opaque_shader=compact_enabled?
-        create_hardware_raster_shader(gpu,false,true,false,true,pages.packed_geometry,persistent_instances,false,1u):
-        std::shared_ptr<NativeRasterShader>{};
-    auto compact_boundary_shader=compact_enabled?
-        create_hardware_raster_shader(gpu,false,true,false,true,pages.packed_geometry,persistent_instances):
-        std::shared_ptr<NativeRasterShader>{};
     uint compact_index_capacity=0u;
     if(compact_enabled&&env_enabled("NANITE_CLUSTER_INDEXED")) {
         uint64_t bytes=16u*1024u*1024u;
@@ -27511,9 +27561,6 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     auto compact_index_programs=acquire_basic_compact_indexed_programs(gpu,compact_indexed,pages.packed_geometry);
     using CompactIndexPrograms=typename decltype(compact_index_programs)::element_type;
     auto [compact_index_prepare,compact_index_emit]=compact_index_programs?*compact_index_programs:CompactIndexPrograms{};
-    auto compact_index_shader=compact_indexed?
-        create_hardware_raster_shader(gpu,false,true,false,true,pages.packed_geometry,persistent_instances,false,1u,true):
-        std::shared_ptr<NativeRasterShader>{};
     if(compact_indexed)std::fprintf(stderr,"[cluster-indexed] bounded index arena %.2f MiB\n",double(compact_index_capacity)*4./1048576.);
     auto compact_programs=acquire_basic_compact_programs(gpu,compact_enabled);
     using CompactPrograms=typename decltype(compact_programs)::element_type;
@@ -27533,13 +27580,16 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     // The next profile uses compute microtriangles only when the device
     // can finish visibility in a single packed atomic update. An explicit
     // override still allows the old 32-bit two-pass comparison.
+    // A software winner has no interpolated attachment. Prefer the
+    // requested direct hardware path unless explicitly overridden.
+    const bool direct_target=config.direct_visibility&&scene.basic_resident_only&&bool(vis.basic_frame);
     const bool hybrid_enabled=compact_enabled&&(cluster_visibility?
         (hybrid_override?env_enabled("NANITE_CLUSTER_HYBRID"):
-            env_enabled("NANITE_CLUSTER_NEXT")&&atomic64_supported):
+            !direct_target&&env_enabled("NANITE_CLUSTER_NEXT")&&atomic64_supported):
         env_enabled("NANITE_BASIC_HYBRID_RASTER"));
     // Allow same-quality hardware-only A/B measurement of the cluster
     // visibility pipeline independently of the software rasterizer.
-    vis.basic_direct_visibility=config.direct_visibility&&scene.basic_resident_only&&bool(vis.basic_frame)&&!hybrid_enabled;
+    vis.basic_direct_visibility=direct_target&&!hybrid_enabled;
     const uint hybrid_limit=cluster_visibility?262144u:16384u;
     const uint hybrid_capacity=hybrid_enabled?std::min(hybrid_limit,compact_capacity):1u;
     const bool hybrid_atomic64=hybrid_enabled&&env_enabled("NANITE_CLUSTER_ATOMIC64")&&
@@ -27601,6 +27651,44 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     const bool packed_hzb=hybrid_atomic64&&env_enabled("NANITE_CLUSTER_PACKED_HZB");
     auto frame_programs=acquire_basic_frame_programs(gpu,packed_hzb);
     auto [clear,copy,hzb_base,hzb_reduce,gather_depth,hzb_fused,hzb_base64,hzb_fused64]=*frame_programs;
+    // Keep the packed decoder when the optional attachment would consume
+    // the remaining allocation headroom. It is never required for admission.
+    const size_t attribute_bytes=size_t(pixels)*sizeof(uint2);
+    const bool surface_attributes=vis.basic_direct_visibility&&!voxel_selection&&
+        attribute_bytes<=16u*1048576u&&basic_allocation_spare(0u,1u,attribute_bytes)==attribute_bytes&&
+        (!budget||(vis.inventory.total<budget&&attribute_bytes<=(budget-vis.inventory.total)/4u));
+    if(surface_attributes) {
+        basic_reserve_allocation(attribute_bytes);
+        vis.basic_attributes=gpu.create_image<uint>(PixelStorage::INT2,luisa::make_uint2(width,height),1u,false,true);
+        vis.inventory.add(MemoryKind::image,vis.basic_attributes.handle(),attribute_bytes,MemoryClass::frame);
+    }
+    auto raster_shader = create_hardware_raster_shader(gpu,false,true,surface_attributes,
+        voxel_selection&&!split_voxel_raster,false,pages.packed_geometry,persistent_instances,direct_triangles,0u,false,false,source_fallback,cluster_address_fallback);
+    auto voxel_raster_shader=split_voxel_raster&&triangle_batch_count<raster_batch_count?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,true,false,pages.packed_geometry,persistent_instances,direct_triangles,0u,false,false,source_fallback,cluster_address_fallback):
+        std::shared_ptr<NativeRasterShader>{};
+    auto indexed_shader=indexed_active?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,false,false,pages.packed_geometry,persistent_instances,false,0u,true,indexed_hzb):
+        std::shared_ptr<NativeRasterShader>{};
+    auto opaque_shader=(opaque_partition||indexed_opaque)?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,false,false,pages.packed_geometry,persistent_instances,direct_triangles,1u,indexed_opaque,indexed_opaque):
+        std::shared_ptr<NativeRasterShader>{};
+    auto boundary_shader=(opaque_partition||indexed_opaque)?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,false,false,pages.packed_geometry,persistent_instances,direct_triangles,2u,indexed_opaque,indexed_opaque):
+        std::shared_ptr<NativeRasterShader>{};
+    auto compact_shader=compact_enabled?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,voxel_selection,true,pages.packed_geometry,persistent_instances):
+        std::shared_ptr<NativeRasterShader>{};
+
+    auto compact_opaque_shader=compact_enabled?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,false,true,pages.packed_geometry,persistent_instances,false,1u):
+        std::shared_ptr<NativeRasterShader>{};
+    auto compact_boundary_shader=compact_enabled?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,false,true,pages.packed_geometry,persistent_instances):
+        std::shared_ptr<NativeRasterShader>{};
+    auto compact_index_shader=compact_indexed?
+        create_hardware_raster_shader(gpu,false,true,surface_attributes,false,true,pages.packed_geometry,persistent_instances,false,1u,true):
+        std::shared_ptr<NativeRasterShader>{};
     if(program_owner) {
         using F=BasicProgramOwner;
         program_owner->retain(F::frame,frame_programs);
@@ -27937,14 +28025,14 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         const bool async_measure=(triangle_budget||camera.debug_render_cells)&&!diagnostic->pending&&
             (first_binding_frame||diagnostic_frame%sample_period==0u);
         CommandList commands;
-        commands << depth.clear(1.f);
-        commands << clear(target,vis.instance_id,width).dispatch(pixels);
+        commands << depth.clear(0.f);
+        commands << clear(target,vis.instance_id,width,hybrid_enabled).dispatch(pixels);
         if(hybrid_enabled) {
             commands << hybrid_clear(hybrid_count,hybrid_processed,hybrid_depth,hybrid_id).dispatch(hybrid_atomic64?1u:pixels);
             if(hybrid_atomic64)commands << hybrid_clear64(hybrid_packed).dispatch(pixels);
         }
         RasterState raster_state{.cull_mode = CullMode::None,
-                          .depth_state = DepthState{true, Comparison::Less, true}};
+                          .depth_state = DepthState{true, Comparison::Greater, true}};
         MeshFormat format;
         auto eye=f4(camera.position[0],camera.position[1],camera.position[2],camera.near_plane);
         auto fwd=f4(camera.forward[0],camera.forward[1],camera.forward[2]);
@@ -28028,10 +28116,14 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
             auto selected_args=cluster_index?compact_index_args.view():indexed?indexed_args.view():partition==1u?opaque_args.view():partition==2u?boundary_args.view():
                 compact?compact_args.view():(compact_enabled?compact_fallback.view():raster_args.view());
             const uint stride=indexed?5u:4u;
-            commands << std::move(launcher).draw_indirect_batch(std::move(meshes),
-                selected_args.subview(size_t(first)*stride,size_t(count)*stride),
-                count, stride*sizeof(uint32_t), format,
-                Viewport{0u, 0u, width, height}, raster_state, &depth, target.view());
+            auto submit=[&](auto... extra) {
+                commands << std::move(launcher).draw_indirect_batch(std::move(meshes),
+                    selected_args.subview(size_t(first)*stride,size_t(count)*stride),
+                    count, stride*sizeof(uint32_t), format,
+                    Viewport{0u, 0u, width, height}, raster_state, &depth, target.view(),extra...);
+            };
+            if(vis.basic_attributes)submit(vis.basic_attributes.view());
+            else submit();
         };
         auto draw=[&](bool compact) {
             if(compact) {
@@ -32844,7 +32936,8 @@ nanite_buffers nanite_get_buffers(nanite_renderer *r)
             uint32_t(nanite_detail::has_shared_instances(*r->generation->bindings->scene)),uint32_t(r->generation->bindings->pages.packed_geometry),
             r->generation->bindings->vis.capacity,nanite_detail::narrow(r->generation->bindings->pages.gpu_page_count()),
             r->generation->bindings->scene->basic_flat?&r->generation->bindings->vis.instance_id:nullptr,
-            r->generation->bindings->vis.basic_direct_visibility?&r->generation->bindings->vis.basic_frame->target:nullptr};
+            r->generation->bindings->vis.basic_direct_visibility?&r->generation->bindings->vis.basic_frame->target:nullptr,
+            r->generation->bindings->vis.basic_attributes?&r->generation->bindings->vis.basic_attributes:nullptr};
 }
 
 #if NANITE_DEBUG_TIMING
