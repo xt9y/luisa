@@ -3,7 +3,6 @@
 #include "sources/cubemap.h"
 #include "sources/cam.h"
 #include <cstdint>
-#include <chrono>
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
@@ -63,21 +62,6 @@ namespace init
     static Nanite *NANITE = nullptr;
     static Cubemap *CUBEMAP = nullptr;
 
-    static uint32_t env_uint(
-        const char *name, uint32_t fallback, uint32_t lo, uint32_t hi)
-    {
-        const char *value = std::getenv(name);
-        if (!value || !*value) return fallback;
-
-        char *end = nullptr;
-        unsigned long parsed = std::strtoul(value, &end, 10);
-
-        if (end == value || *end != '\0' || parsed < lo || parsed > hi)
-            throw std::runtime_error(std::string("Invalid ") + name);
-
-        return static_cast<uint32_t>(parsed);
-    }
-
     static void luisa(char **argv)
     {
         CONTEXT = new luisa::compute::Context(argv[0]);
@@ -135,21 +119,14 @@ namespace renderer
     static model::Scene *SCENE = nullptr;
     static nanite_scene_info SCENE_INFO{};
     static Camera *CAMERA = nullptr;
-    static uint32_t FRAME = 0;
-    static uint32_t FRAME_LIMIT = 0;
     static std::optional<nanite_camera> LAST_VIEW;
     static float LAST_LOD = -1.f;
-    static uint64_t VISIBILITY_REVISION=0u,COLOR_REVISION=0u,MOVING_FRAMES=0u;
-    static uint32_t PROFILE_INTERVAL=0u;
-    static bool PROFILE_FRAME=false,GPU_TIMELINE=false;
+    static uint64_t VISIBILITY_REVISION=0u,COLOR_REVISION=0u;
     static bool SHOW_CLUSTERS=false,SHOW_LOD=false;
-    using Clock=std::chrono::steady_clock;
-    static Clock::time_point PRESENT_BEGIN;
-    static double NANITE_MS=0.,SHADING_MS=0.;
 
     static void update()
     {
-        if (!FRAME_LIMIT) CAMERA->update();
+        CAMERA->update();
     }
 
     static void luisa()
@@ -170,29 +147,11 @@ namespace renderer
 
         // The entire scene is resident and immutable. Keep the primary
         // visibility stable while exact reflection strips are restored.
-        if(GPU_TIMELINE) {
-            std::string marker="vk_timeline_mark:"+std::string(changed?"moving-frame-":"idle-frame-")+std::to_string(FRAME);
-            (void)init::GPU.query(luisa::string_view{marker});
-        }
-        // The native timestamp capture does not serialize the rendering
-        // pipeline. Synchronized legacy timings remain an explicit fallback.
-        PROFILE_FRAME=!GPU_TIMELINE&&changed&&PROFILE_INTERVAL&&++MOVING_FRAMES%PROFILE_INTERVAL==0u;
-        if(PROFILE_FRAME)init::STREAM.synchronize();
-        auto started=Clock::now();
-        if (changed || FRAME_LIMIT) {
+        if (changed) {
             model::check(nanite_render(init::NANITE->renderer, &view));
             ++VISIBILITY_REVISION;
         }
-        if(PROFILE_FRAME)init::STREAM.synchronize();
-        auto shaded_begin=Clock::now();
-
-        if(init::CUBEMAP->render(init::STREAM,view,changed,PROFILE_FRAME))++COLOR_REVISION;
-        if(PROFILE_FRAME) {
-            init::STREAM.synchronize();
-            PRESENT_BEGIN=Clock::now();
-            NANITE_MS=std::chrono::duration<double,std::milli>(shaded_begin-started).count();
-            SHADING_MS=std::chrono::duration<double,std::milli>(PRESENT_BEGIN-shaded_begin).count();
-        }
+        if(init::CUBEMAP->render(init::STREAM,view,changed))++COLOR_REVISION;
         LAST_VIEW = view;
         LAST_LOD = init::NANITE->config.lod_pixels;
 
@@ -395,7 +354,6 @@ namespace init
     static void shutdown()
     {
         if (STREAM) STREAM.synchronize();
-        if(GPU&&renderer::GPU_TIMELINE)(void)GPU.query("vk_timeline_flush");
         if (WINDOW) for (auto &shader : SHADERS) shader.unregister(WINDOW);
 
         for (auto &shader : SHADERS) shader = {};
@@ -433,19 +391,15 @@ int main(int argc, char **argv)
         init::MODEL_PATH = argc > 1 ? argv[1] : std::getenv("LUISA_SCENE_PATH");
         if (!init::MODEL_PATH || !*init::MODEL_PATH) abort();
 
-        renderer::FRAME_LIMIT = init::env_uint("NANITE_BENCHMARK_FRAMES", 0u, 1u, UINT32_MAX);
-        renderer::PROFILE_INTERVAL=init::env_uint("LUISA_MOVING_PROFILE",0u,1u,UINT32_MAX);
         luisa::log_level_warning();
 
         init::luisa(argv);
-        renderer::GPU_TIMELINE=init::GPU.query("vk_timeline_active")=="1";
         init::imgui();
         model::register_usd_plugins(argv[0]);
         init::renderer();
         init::shaders();
 
-        while (!init::WINDOW->should_close() && 
-                (!renderer::FRAME_LIMIT || renderer::FRAME < renderer::FRAME_LIMIT))
+        while (!init::WINDOW->should_close())
         {
             init::WINDOW->prepare_frame();
 
@@ -454,13 +408,6 @@ int main(int argc, char **argv)
             renderer::imgui();
 
             init::WINDOW->render_frame();
-            if(renderer::PROFILE_FRAME) {
-                init::STREAM.synchronize();
-                double present=std::chrono::duration<double,std::milli>(renderer::Clock::now()-renderer::PRESENT_BEGIN).count();
-                std::fprintf(stderr,"[moving-frame] Nanite %.3f ms | shading %.3f ms | UI/presentation %.3f ms\n",
-                    renderer::NANITE_MS,renderer::SHADING_MS,present);
-            }
-            ++renderer::FRAME;
         }
 
         init::shutdown();

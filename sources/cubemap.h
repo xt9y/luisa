@@ -373,7 +373,7 @@ namespace cubemap
             // The source is resident and immutable for this entire renderer
             // lifetime. Cap memory at 8 MiB and leave the large-scene path
             // completely untouched. The cache is indexed by shared clusters.
-            if(!buffers.packed_pages||!buffers.cluster_capacity||std::getenv("LUISA_DISABLE_ATTRIBUTE_CACHE"))return;
+            if(!buffers.packed_pages||!buffers.cluster_capacity)return;
             const auto &binding=*renderer->generation->bindings;
             if(!binding.scene->basic_resident_only)return;
             uint64_t bytes=uint64_t(buffers.cluster_capacity)*NANITE_WORDS_PER_CLUSTER*sizeof(I4);
@@ -398,7 +398,6 @@ namespace cubemap
             });
             stream<<decode().dispatch(buffers.cluster_capacity*LANES)<<synchronize();
             use_decoded=true;
-            std::fprintf(stderr,"[cubemap] %.2f MiB immutable local attribute cache\n",double(bytes)/1048576.);
         }
 
         Transform transform(UInt slot) const
@@ -484,14 +483,6 @@ namespace cubemap
             });
         }
 
-        static Float half_value(UInt bits)
-        {
-            UInt exponent=(bits>>10u)&31u,mantissa=bits&1023u,sign=(bits&32768u)<<16u;
-            Float value=ite(exponent==0u,cast<float>(mantissa)*5.960464477539063e-8f,
-                as<float>(((exponent+112u)<<23u)|(mantissa<<13u)));
-            return ite(sign!=0u,-value,value);
-        }
-
         template<bool ReceiverOnly=false,typename F>
         void primary(UInt2 xy,Float3 eye,Float3 forward,Float3 right,Float3 up,
             const Buffer<F4> &materials,U material_count,Bool model,Bool need_normal,F fn) const
@@ -504,26 +495,7 @@ namespace cubemap
                 Float3 view_ray = forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up;
                 auto d = normalize(view_ray);
                 auto p = eye+view_ray*z;
-                auto decode=[&]{
-                    surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,need_normal,[&](const Surface &s){fn(s,d,z);});
-                };
-                if(buffers.surface_attributes) {
-                    auto a=(*static_cast<HitImage *>(buffers.surface_attributes))->read(xy);
-                    if_((a.x==INVALID)|(a.y==0x7e017e01u),decode).else_([&]{
-                        Float3 gn=normal(a.x),n=normal(q.w);
-                        Float4 mat=make_float4(0.f,0.f,0.f,-1.f);
-                        Float3 color=make_float3(0.f);
-                        Float2 uv=make_float2(0.f);Bool textured=false;
-                        if constexpr(!ReceiverOnly) {
-                            UInt material=info->read(id/LANES).w;
-                            if_(material<material_count,[&]{mat=materials->read(material);});
-                            textured=model&(mat.w>=0.f)&(a.y!=0x7e007e00u);
-                            if_(textured,[&]{uv=make_float2(half_value(a.y&65535u),half_value(a.y>>16u));});
-                            if_(model&!textured,[&]{color=colors->read(instance).xyz();});
-                        }
-                        fn(Surface{p,n,gn,uv,color,mat,id,instance,textured},d,z);
-                    });
-                }else decode();
+                surface<ReceiverOnly>(id,instance,p,d,materials,material_count,model,need_normal,[&](const Surface &s){fn(s,d,z);});
             });
         }
     };
@@ -828,8 +800,6 @@ namespace cubemap
             metadata=upload(gpu,stream,nodes);
             sky_grid=upload(gpu,stream,sky_cells);
             sky_positions=upload(gpu,stream,sky_points);
-            std::fprintf(stderr,"[cubemap] %zu shared-geometry BVH nodes, %zu instances, %u sky receivers, %u emitter samples\n",nodes.size(),placements.size(),sky_count,light_count);
-            std::fprintf(stderr,"[cubemap] %.2f MiB optional tight triangle-group bounds\n",double(triangle_boxes.size()*sizeof(F4))/1048576.);
             std::vector<F4>().swap(boxes); std::vector<F4>().swap(triangle_boxes); std::vector<I4>().swap(nodes);
             std::vector<U>().swap(sky_cells); std::vector<F4>().swap(sky_points);
         }
@@ -1227,7 +1197,11 @@ private:
                 });
             });
         }
-        return ite(weight>1e-6f,sum/max(weight,1e-6f),1.f);
+        // Fade to the existing unoccluded fallback when sparse probe support
+        // vanishes, rather than normalizing a near-zero weight to full shadow.
+        constexpr float support=1.f/8.f;
+        Float missing=max(0.f,support-weight);
+        return clamp((sum+missing)/max(weight,support),0.f,1.f);
     }
 
     luisa::compute::Float sun_visibility(luisa::compute::Float3 p,luisa::compute::Float3 n,const Lighting &light)
@@ -1426,24 +1400,24 @@ private:
             UInt receiver=INVALID;
             cubemap::Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
             _decoder.primary<true>(xy,eye,f,r,u,_materials.data,_materials.count,lighting.model,Bool(true),[&](const cubemap::Surface &s,Float3 ray,Float depth){
-                receiver=s.instance;z=depth;
-                auto n=clamp(s.normal*.5f+.5f,make_float3(0.f),make_float3(1.f))*255.f+.5f;
-                encoded=cast<float>(1u+cast<U>(n.x)+(cast<U>(n.y)<<8u)+(cast<U>(n.z)<<16u));
                 if_(fresnel_weight(s,ray,mirror)>cubemap::PREVIEW_MIN_FRESNEL,[&]{
-                UInt2 candidate=make_uint2(INVALID);
-                if_(history!=0u,[&]{
-                    auto delta=s.position-old_eye;
-                    Float old_z=dot(delta,old_f);
-                    if_(old_z>1e-6f,[&]{
-                        auto uv=make_float2(dot(delta,old_r),-dot(delta,old_u))*(.5f/old_z)+.5f;
-                        if_((uv.x>=0.f)&(uv.y>=0.f)&(uv.x<1.f)&(uv.y<1.f),[&]{
-                            auto old_xy=cast<luisa::uint2>(uv*make_float2(float(_decoder.buffers.width),float(_decoder.buffers.height)));
-                            candidate=previous.read(old_xy/STEP).xy();
+                    receiver=s.instance;z=depth;
+                    auto n=clamp(s.normal*.5f+.5f,make_float3(0.f),make_float3(1.f))*255.f+.5f;
+                    encoded=cast<float>(1u+cast<U>(n.x)+(cast<U>(n.y)<<8u)+(cast<U>(n.z)<<16u));
+                    UInt2 candidate=make_uint2(INVALID);
+                    if_(history!=0u,[&]{
+                        auto delta=s.position-old_eye;
+                        Float old_z=dot(delta,old_f);
+                        if_(old_z>1e-6f,[&]{
+                            auto uv=make_float2(dot(delta,old_r),-dot(delta,old_u))*(.5f/old_z)+.5f;
+                            if_((uv.x>=0.f)&(uv.y>=0.f)&(uv.x<1.f)&(uv.y<1.f),[&]{
+                                auto old_xy=cast<luisa::uint2>(uv*make_float2(float(_decoder.buffers.width),float(_decoder.buffers.height)));
+                                candidate=previous.read(old_xy/STEP).xy();
+                            });
                         });
+                        if_(candidate.x==INVALID,[&]{candidate=previous.read(cell).xy();});
                     });
-                    if_(candidate.x==INVALID,[&]{candidate=previous.read(cell).xy();});
-                });
-                rgb=reflection(s,ray,lighting,candidate,hit);
+                    rgb=reflection(s,ray,lighting,candidate,hit);
                 });
             });
             current.write(cell,make_uint4(hit.id,hit.instance,receiver,as<U>(z)));
@@ -1526,20 +1500,6 @@ private:
         _publish=gpu.compile<2>([&]{
             auto xy=dispatch_id().xy();_image->write(xy,_exact->read(xy));
         });
-        if(gpu.query("vk_timeline_active")=="1"){
-            auto label=[&](const char *name,uint64_t handle){
-                std::string q="vk_timeline_label:shader:"+std::to_string(handle)+":"+name;
-                (void)gpu.query(luisa::string_view{q});
-            };
-            label("CubemapPreview4x4",_trace_preview.handle());
-            label("CubemapResolve",_resolve.handle());
-            label("CubemapDirect",_direct.handle());
-            label("CubemapIdleExact",_trace_exact.handle());
-            label("CubemapPublish",_publish.handle());
-            label("CubemapBake",_capture.handle());
-            label("CubemapSunBake",_capture_sun.handle());
-            label("CubemapSkyBake",_capture_sky.handle());
-        }
     }
 
     void sun_basis()
@@ -1630,19 +1590,9 @@ public:
             _exact_rows,_decoder.buffers.height,Clock::now()-_last_motion<std::chrono::milliseconds(160),!_exact_valid};
     }
 
-    bool render(luisa::compute::Stream &stream,const nanite_camera &camera,bool visibility_changed,bool profile=false)
+    bool render(luisa::compute::Stream &stream,const nanite_camera &camera,bool visibility_changed)
     {
         auto now=Clock::now();
-        auto stamp=now;
-        auto checkpoint=[&](double &ms){
-            if(profile){
-                stream.synchronize();
-                auto t=Clock::now();
-                ms=std::chrono::duration<double,std::milli>(t-stamp).count();
-                stamp=t;
-            }
-        };
-        double preview_ms=0.,resolve_ms=0.;
         if (visibility_changed || !_previous)_last_motion=now;
         bool dirty=visibility_changed || !_previous || *_previous!=settings;
         if (_azimuth!=settings.sun_azimuth || _elevation!=settings.sun_elevation)
@@ -1697,8 +1647,6 @@ public:
         if(settings.reflectivity<=0.f) {
             stream<<_direct(_image,eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
                 flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
-            checkpoint(resolve_ms);
-            if(profile)std::fprintf(stderr,"[moving-shading] direct %.3f ms | no reflections\n",resolve_ms);
             return true;
         }
         if (settings.reflectivity>0.f)
@@ -1712,11 +1660,8 @@ public:
             _history_u=u/cubemap::dot_cpu(u,u);
             _preview_index=next;_history=true;
         }
-        checkpoint(preview_ms);
         stream<<_resolve(_image,_preview[_preview_index],eye,f,r,u,sun,sky,_sun_f,_sun_r,_sun_u,
             settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
-        checkpoint(resolve_ms);
-        if(profile)std::fprintf(stderr,"[moving-shading] preview %.3f ms | resolve %.3f ms | repair disabled (exact idle)\n",preview_ms,resolve_ms);
         return true;
     }
 };
