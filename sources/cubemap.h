@@ -1376,19 +1376,27 @@ private:
         auto extent=sun_extent(light.r,light.u);
         auto texel=extent*(2.f/float(SUN_SIDE));
         Float footprint=max(texel.x,texel.y);
-        Float den=dot(n,light.f);
-        Float incidence=max(abs(den),.025f);
-        // Keep normal and numerical bias small for unrelated occluders.
-        auto delta=p+n*(.25f*min(texel.x,texel.y))+light.f*(2.f*_radius)-cubemap::constant(_probe);
+        Float incidence=max(-dot(n,light.f),0.f);
+        // Use the same light-space origin as the bake. Moving the receiver
+        // sideways before choosing the texel can sample a different roof tile.
+        auto delta=p-(cubemap::constant(_probe)-light.f*(2.f*_radius));
         auto uv=make_float2(dot(delta,light.r),-dot(delta,light.u))/extent;
         auto pixel=(uv*.5f+.5f)*float(SUN_SIDE)-.5f;
         auto cell=floor(pixel),frac=pixel-cell;
         Float depth=dot(delta,light.f);
-        Float2 slopes=make_float2(-dot(n,light.r),dot(n,light.u))*texel/min(den,-.025f);
-        // The lookup raster LOD and the LOD0 shadow caster need not
-        // coincide. Relax only self-shadow comparisons, and bound the
-        // relaxation in world units to avoid large light leaks.
-        Float self_bias=min((surface.lod_error+.35f*footprint)/incidence,2.f*footprint);
+        // Compare signed distance to the receiver plane in world units.
+        // This is the receiver-plane depth correction without a division
+        // by the light incidence (which made flat grazing surfaces shadow
+        // themselves). The signs follow the bake's +right, -up texel axes.
+        Float2 plane=make_float2(dot(n,light.r),-dot(n,light.u))*texel;
+        Float numerical=max(3.f*_bias*incidence,
+            1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+        // A same-instance caster may be on a neighboring curved triangle
+        // or the original rather than the displayed Nanite cut. Bound
+        // the additional geometric tolerance in world units.
+        Float self_bias=min(surface.lod_error,2.f*footprint)+
+            min(footprint,4.f*footprint*incidence);
+        Float transition=min(.20f*footprint,2.f*footprint*incidence);
         Float result=0.f;
         for(U k=0u;k<4u;++k) {
             Float2 q=cell+make_float2(float(k&1u),float(k>>1u));
@@ -1397,8 +1405,17 @@ private:
             if_((q.x>=0.f)&(q.y>=0.f)&(q.x<float(SUN_SIDE))&(q.y<float(SUN_SIDE)),[&]{
                 auto caster=_sun->read(cast<luisa::uint2>(q));
                 Float stored=as<float>(caster.x);
-                Float bias=3.f*_bias+ite(caster.y==surface.instance,self_bias,0.f);
-                v=ite(depth+dot(q-pixel,slopes)<=stored+bias,1.f,0.f);
+                Float separation=fma(depth-stored,incidence,dot(q-pixel,plane));
+                Bool same=caster.y==surface.instance;
+                // At a curved surface the extrapolated tangent may lie
+                // behind the actual neighboring triangle. A sample behind
+                // the receiver cannot certify a same-instance blocker.
+                separation=ite(same,min(separation,(depth-stored)*incidence),separation);
+                Float bias=numerical+ite(same,self_bias,0.f);
+                // Soften only the uncertain contact band on the same
+                // surface. A separate occluder keeps the original PCF test.
+                Float contact=1.f-clamp((separation-bias)/max(transition,1e-8f),0.f,1.f);
+                v=ite(caster.y==INVALID,1.f,ite(same,contact,ite(separation<=bias,1.f,0.f)));
             });
             result+=w*v;
         }
@@ -1434,7 +1451,9 @@ private:
         if_((lights.flags&1u)!=0u,[&]{
             Float cosine=max(dot(surface.normal,-lights.f),0.f);
             if_((cosine>0.f)&(dot(surface.geometric,-lights.f)>0.f),[&]{
-                incoming+=lights.sun*(cosine*sun_visibility(surface,lights)/cubemap::PI);
+                Float visibility=1.f;
+                if_((lights.flags&2u)!=0u,[&]{visibility=sun_visibility(surface,lights);});
+                incoming+=lights.sun*(cosine*visibility/cubemap::PI);
             });
         });
         for (U k=0u;k<_geometry.light_count;++k)
@@ -1770,7 +1789,10 @@ public:
         auto u=cubemap::f3(camera.up[0],camera.up[1],camera.up[2])*camera.tan_half_fov_y;
         auto color=[](const std::array<float,3> &v){return cubemap::f3(v[0],v[1],v[2]);};
         auto sun=color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f);
-        auto flags=[&]{return U(settings.sun_enabled && settings.sun_strength>0.f && _sun_rows==SUN_SIDE);};
+        // Sunlight is available immediately. Only the shadow lookup waits
+        // for its bake, which is paused during camera movement.
+        auto flags=[&]{return U(settings.sun_enabled && settings.sun_strength>0.f)|
+            (_sun_rows==SUN_SIDE?2u:0u);};
 
         if (dirty)
         {

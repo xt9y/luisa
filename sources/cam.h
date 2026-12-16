@@ -97,7 +97,10 @@ struct Camera {
             {f.x, f.y, f.z}, 
             {r.x, r.y, r.z}, 
             {u.x, u.y, u.z},
-            std::max(radius * .00005f, .0001f), 
+            // The former very small near plane spent most of D32's
+            // precision on empty space close to the eye. Keep the existing
+            // forward-depth raster convention with a practical near clip.
+            std::max(radius * .001f, .0001f),
             .577350269f
         };
     }
