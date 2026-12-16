@@ -655,6 +655,7 @@ namespace cubemap
                         if(it==blas_roots.end()||*it!=leaf.w)
                             throw std::runtime_error("Invalid cubemap BLAS root");
                         leaf.w=wide_roots[size_t(it-blas_roots.begin())];
+                        leaf.x=leaf.w; // Default reflection BLAS is the exact BLAS.
                     }
                     refs[k]=LEAF_BIT|U(wide_leaves.size());
                     wide_leaves.push_back(leaf);
@@ -685,7 +686,7 @@ namespace cubemap
                 throw std::runtime_error("Cubemap requires Nanite's complete resident scene");
             lo = scene.lo; hi = scene.hi;
             std::vector<Item> placements, clusters;
-            std::vector<U> blas_roots,wide_roots;
+            std::vector<U> blas_roots,wide_roots,source_draws;
             placements.reserve(scene.instance_count());
             U cached_page=INVALID,cached_cluster=INVALID;
             std::vector<U> words;
@@ -716,16 +717,16 @@ namespace cubemap
                 U indices=read(3u,t);
                 return std::array<F3,3>{positions[indices&127u],positions[(indices>>8u)&127u],positions[(indices>>16u)&127u]};
             };
-            for (const auto &d:scene.basic_draws)
-            {
-                if (d.instances.empty() || d.cluster_level != 0u) continue;
+            // Use identical spatial bounds and triangle-group construction
+            // for exact and optional reflection cuts.
+            auto collect=[&](const auto &d,size_t word_limit) {
                 clusters.clear(); clusters.reserve(d.cluster_count);
                 for(U k=0u;k<d.cluster_count;++k) {
                     auto rec=scene.cluster_record(d,k);
                     U count=scene.cluster_information(d,k).x;
                     if(!count)continue;
                     U groups=(count+TRIANGLES_PER_BOX-1u)/TRIANGLES_PER_BOX;
-                    bool sub=groups>1u&&triangle_boxes.size()+size_t(groups)*2u<=max_triangle_words;
+                    bool sub=groups>1u&&triangle_boxes.size()+size_t(groups)*2u<=word_limit;
                     U offset=sub?U(triangle_boxes.size()):INVALID;
                     F3 lo=f3(INFINITY,INFINITY,INFINITY),hi=f3(-INFINITY,-INFINITY,-INFINITY);
                     for(U g=0u;g<groups;++g) {
@@ -741,9 +742,15 @@ namespace cubemap
                     }
                     clusters.push_back(padded(lo,hi,d.first_cluster+k,count,offset));
                 }
+            };
+            for (const auto &d:scene.basic_draws)
+            {
+                if (d.instances.empty() || d.cluster_level != 0u) continue;
+                collect(d,max_triangle_words);
                 if(clusters.empty())continue;
                 U blas=build(clusters,0u,clusters.size());
                 blas_roots.push_back(blas);
+                source_draws.push_back(U(&d-scene.basic_draws.data()));
                 auto local_lo=xyz(boxes[blas*2u]),local_hi=xyz(boxes[blas*2u+1u]);
                 for(U logical:d.instances)
                     placements.push_back(placement(scene,logical,binding.vis.physical_instance_slot(logical),blas,local_lo,local_hi));
@@ -792,7 +799,7 @@ namespace cubemap
                 wide_roots.push_back(collapse(blas,INVALID,false,blas_roots,wide_roots));
             const size_t blas_leaf_count=wide_leaves.size();
             root=collapse(binary_root,INVALID,true,blas_roots,wide_roots);
-            std::vector<F4>().swap(boxes);std::vector<I4>().swap(nodes);
+            const size_t top_leaf_end=wide_leaves.size();
             if (total>0.)
             {
                 light_count=4u;
@@ -816,6 +823,86 @@ namespace cubemap
             if (budget && (binding.vis.inventory.total>budget ||
                  bytes()>budget-binding.vis.inventory.total))
                 throw std::runtime_error("Not enough free memory for Nanite cubemap BVH4 traversal metadata");
+            // Add an optional complete simplified cut for reflection rays
+            // only. Keep full-detail shadows, emitters and the receiver's
+            // own instance exact. No camera-driven rebuilds or vertex copies.
+            const uint64_t base_bytes=bytes();
+            const uint64_t lod_budget=std::min<uint64_t>(8u*1048576u,
+                budget ? (spare>base_bytes?(spare-base_bytes)/2u:0u) : 8u*1048576u);
+            std::vector<U> reflection_roots=wide_roots;
+            auto leaf_cost=[&](U begin) {
+                double sum=0.;
+                for(U k=begin;k<nodes[begin].x;++k)
+                    if(nodes[k].z!=0u)
+                        sum+=double(area(xyz(boxes[2u*k]),xyz(boxes[2u*k+1u])))*nodes[k].z;
+                return sum;
+            };
+            for(size_t i=0u;i<source_draws.size();++i) {
+                if(bytes()-base_bytes>=lod_budget)break;
+                U index=source_draws[i],exact=blas_roots[i];
+                const auto &source=scene.basic_draws[index];
+                if(source.source_draw!=index||source.kind!=0u||source.cut_count<2u||source.cluster_count<4u)continue;
+                // Keep emissive geometry exact, including the sampled
+                // source positions used by the direct-lighting cubemaps.
+                if(source.cluster_material<materials.size()) {
+                    const auto &e=materials[source.cluster_material].emission;
+                    if(e[0]>0.f||e[1]>0.f||e[2]>0.f)continue;
+                }
+                auto exact_lo=xyz(boxes[2u*exact]),exact_hi=xyz(boxes[2u*exact+1u]);
+                auto extent=exact_hi-exact_lo;
+                float diagonal=std::sqrt(dot_cpu(extent,extent));
+                if(!(diagonal>0.f))continue;
+                const double exact_cost=leaf_cost(exact);
+                // Only use a real complete uniform triangle cut with
+                // bounded local error, meaningful savings and no increase
+                // in the cluster-area/triangle traversal cost proxy.
+                for(U level=1u;level<source.cut_count;++level) {
+                    if(uint64_t(index)+level>=scene.basic_draws.size())break;
+                    const auto &cut=scene.basic_draws[index+level];
+                    if(cut.source_draw!=index||cut.kind!=0u||cut.dag_group!=INVALID||
+                        !cut.cluster_count||!cut.triangles||!std::isfinite(cut.error)||
+                        cut.error<0.f||cut.error>diagonal*.0025f||
+                        double(cut.triangles)>double(source.triangles)*.8)continue;
+                    // Bound optional work and storage before decoding.
+                    uint64_t remaining=lod_budget-(bytes()-base_bytes);
+                    uint64_t estimate=uint64_t(cut.cluster_count)*132u+
+                        (uint64_t(cut.triangles)/TRIANGLES_PER_BOX+cut.cluster_count)*2u*sizeof(F4);
+                    if(estimate>remaining)continue;
+                    size_t old_groups=triangle_boxes.size(),old_nodes=nodes.size();
+                    size_t old_wide=wide_children.size(),old_leaves=wide_leaves.size();
+                    size_t word_limit=old_groups+size_t(remaining/sizeof(F4));
+                    collect(cut,word_limit);
+                    if(clusters.empty()) {triangle_boxes.resize(old_groups);continue;}
+                    bool valid=true;
+                    for(const auto &c:clusters) {
+                        for(U axis=0u;axis<3u;++axis)
+                            valid=valid&&c.lo[axis]>=exact_lo[axis]&&c.hi[axis]<=exact_hi[axis];
+                        if(c.count>TRIANGLES_PER_BOX&&c.child==INVALID)valid=false;
+                    }
+                    if(!valid){triangle_boxes.resize(old_groups);continue;}
+                    U coarse=build(clusters,0u,clusters.size());
+                    if(leaf_cost(coarse)<exact_cost*.9) {
+                        U wide=collapse(coarse,INVALID,false,blas_roots,wide_roots);
+                        if(bytes()-base_bytes<=lod_budget) {
+                            reflection_roots[i]=wide;
+                            nodes.resize(old_nodes);boxes.resize(old_nodes*2u);
+                            break;
+                        }
+                    }
+                    nodes.resize(old_nodes);boxes.resize(old_nodes*2u);
+                    wide_children.resize(old_wide);wide_parents.resize(old_wide);wide_boxes.resize(old_wide*6u);
+                    wide_leaves.resize(old_leaves);triangle_boxes.resize(old_groups);
+                }
+            }
+            // TLAS bounds remain conservative for both cuts. Its exact
+            // root indices are sorted in construction order.
+            for(size_t i=blas_leaf_count;i<top_leaf_end;++i) {
+                auto &leaf=wide_leaves[i];
+                auto it=std::lower_bound(wide_roots.begin(),wide_roots.end(),leaf.w);
+                if(it!=wide_roots.end()&&*it==leaf.w)
+                    leaf.x=reflection_roots[size_t(it-wide_roots.begin())];
+            }
+            std::vector<F4>().swap(boxes);std::vector<I4>().swap(nodes);
             bounds=upload(gpu,stream,wide_boxes);
             triangle_bounds=upload(gpu,stream,triangle_boxes);
             metadata=upload(gpu,stream,wide_children);
@@ -958,7 +1045,8 @@ namespace cubemap
         }
 
         template<bool Any=false, typename Hint=std::nullptr_t>
-        Hit trace(Float3 origin,Float3 direction,Float limit,UInt receiver,UInt instance,UInt2 hint,Hint fallback=nullptr) const
+        Hit trace(Float3 origin,Float3 direction,Float limit,UInt receiver,UInt instance,UInt2 hint,Hint fallback=nullptr,
+            Bool reflection_cut=Bool(false)) const
         {
             Hit hit{UInt(INVALID),UInt(INVALID),limit};
             UInt tested_id=INVALID,tested_slot=INVALID;
@@ -971,6 +1059,9 @@ namespace cubemap
             if constexpr (!Any)
             {
                 auto test_hint=[&](UInt2 candidate) {
+                    // Reflection hints must refer to the same geometry cut.
+                    // The receiver's own instance always uses exact geometry.
+                    if_(!reflection_cut|(candidate.y!=instance),[&]{
                     decoder.triangle(candidate.x,candidate.y,[&](const Cluster &c,UInt local,UInt){
                         auto m=decoder.transform(candidate.y);
                         if_(abs(m.det)>1e-20f,[&]{
@@ -978,6 +1069,7 @@ namespace cubemap
                             Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
                             triangle(ray,c,decoder.position_channels(c),local,candidate.x,candidate.y);
                         });
+                    });
                     });
                 };
                 test_hint(hint);
@@ -991,7 +1083,8 @@ namespace cubemap
                 if_(abs(m.det)>1e-20f,[&]{
                     Float inverse_det=1.f/m.det;
                     Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
-                    walk<Any>(ray,meta.w,hit,[&](UInt4 leaf){
+                    UInt blas=ite(reflection_cut&(meta.y!=instance),meta.x,meta.w);
+                    walk<Any>(ray,blas,hit,[&](UInt4 leaf){
                         auto rec=decoder.clusters->read(leaf.y);
                         UInt page=decoder.table->read(rec.x);
                         if_(page!=INVALID,[&]{
@@ -1338,7 +1431,7 @@ private:
         auto origin=s.position+s.geometric*eps;
         if_(dot(direction,s.geometric)>0.f,[&]{
             auto q=_tracer.trace(origin,direction,Float(1e30f),s.id,s.instance,candidate,
-                [&]{return hint(s.position,direction,lights.faces);});
+                [&]{return hint(s.position,direction,lights.faces);},Bool(true));
             hit.id=q.id;hit.instance=q.instance;hit.distance=q.distance;
             if_(q.id!=INVALID,[&]{
                 _decoder.surface(q.id,q.instance,origin+direction*q.distance,direction,
@@ -1400,7 +1493,8 @@ private:
             auto xy=dispatch_id().xy()+make_uint2(0u,row);
             auto d=pixel_ray(xy,luisa::make_uint2(SIDE),f,r,u);
             Float offset=ite(atlas==0u,0.f,_bias);
-            auto hit=_tracer.trace(eye+d*offset,d,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
+            auto hit=_tracer.trace(eye+d*offset,d,Float(1e30f),UInt(INVALID),UInt(INVALID),
+                make_uint2(INVALID),nullptr,atlas==0u);
             _cube->write(make_uint2(face*SIDE+xy.x,atlas*SIDE+xy.y),make_uint4(hit.id,hit.instance,as<U>(hit.distance+offset),0u));
         });
         _capture_sun=gpu.compile<2>([&](Float3 eye,Float3 f,Float3 r,Float3 u,UInt row){
@@ -1435,10 +1529,14 @@ private:
                             auto uv=make_float2(dot(delta,old_r),-dot(delta,old_u))*(.5f/old_z)+.5f;
                             if_((uv.x>=0.f)&(uv.y>=0.f)&(uv.x<1.f)&(uv.y<1.f),[&]{
                                 auto old_xy=cast<luisa::uint2>(uv*make_float2(float(_decoder.buffers.width),float(_decoder.buffers.height)));
-                                candidate=previous.read(old_xy/STEP).xy();
+                                auto old=previous.read(old_xy/STEP);
+                                if_(old.y!=old.z,[&]{candidate=old.xy();});
                             });
                         });
-                        if_(candidate.x==INVALID,[&]{candidate=previous.read(cell).xy();});
+                        if_(candidate.x==INVALID,[&]{
+                            auto old=previous.read(cell);
+                            if_(old.y!=old.z,[&]{candidate=old.xy();});
+                        });
                     });
                     rgb=reflection(s,ray,lighting,candidate,hit);
                 });
@@ -1518,7 +1616,9 @@ private:
             Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
             shade(output,xy,eye,f,r,u,mirror,lighting,[&](const cubemap::Surface &s,Float3 ray,Float){
                 cubemap::Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
-                return reflection(s,ray,lighting,samples.read(xy/STEP).xy(),hit);
+                auto old=samples.read(xy/STEP);
+                auto candidate=ite(old.y!=old.z,old.xy(),make_uint2(INVALID));
+                return reflection(s,ray,lighting,candidate,hit);
             });
         });
         _publish=gpu.compile<2>([&]{
