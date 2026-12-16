@@ -183,8 +183,9 @@ namespace cubemap
     struct Surface
     {
         Float3 position, normal, geometric;
-        Float2 uv;
-        Float3 color;
+        Float2 bary;
+        Cluster cluster;
+        UInt3 vertices;
         Float4 material_data;
         UInt id, instance;
         Bool textured;
@@ -253,11 +254,11 @@ namespace cubemap
             if_(c.raw, [&] {
                 result = word(c.address+1u+(k/4u*LANES+i)*4u+k%4u);
             }).else_([&] {
-                UInt header = c.address+1u+k*3u;
-                UInt base = word(header), bits = word(header+1u);
+                auto header = raw_position(c.address+1u+k*3u);
+                UInt base = header.x, bits = header.y;
                 result = base;
                 if_(bits != 0u, [&] {
-                    UInt bit = i*bits, address = c.address+word(header+2u)+bit/32u;
+                    UInt bit = i*bits, address = c.address+header.z+bit/32u;
                     UInt shift = bit%32u, value = word(address)>>shift;
                     if_(shift+bits > 32u, [&] { value = value|(word(address+1u)<<(32u-shift)); });
                     if_(bits < 32u, [&] { value = value&((1u<<bits)-1u); });
@@ -277,11 +278,11 @@ namespace cubemap
                 UInt start=c.address+1u+(k/4u*LANES)*4u+k%4u;
                 result=make_uint3(word(start+a*4u),word(start+b*4u),word(start+d*4u));
             }).else_([&]{
-                UInt header=c.address+1u+k*3u;
-                UInt base=word(header),bits=word(header+1u);
+                auto header=raw_position(c.address+1u+k*3u);
+                UInt base=header.x,bits=header.y;
                 result=make_uint3(base);
                 if_(bits!=0u,[&]{
-                    UInt payload=c.address+word(header+2u);
+                    UInt payload=c.address+header.z;
                     auto decode=[&](UInt i){
                         UInt bit=i*bits,address=payload+bit/32u,shift=bit%32u;
                         UInt value=word(address)>>shift;
@@ -302,8 +303,8 @@ namespace cubemap
             PositionChannels p{make_uint4(0u),make_uint4(0u),make_uint4(0u)};
             if(!use_decoded&&buffers.packed_pages)if_(!c.raw,[&]{
                 for(U k=0u;k<4u;++k) {
-                    UInt h=c.address+1u+k*3u;
-                    p.base[k]=word(h);p.bits[k]=word(h+1u);p.payload[k]=c.address+word(h+2u);
+                    auto h=raw_position(c.address+1u+k*3u);
+                    p.base[k]=h.x;p.bits[k]=h.y;p.payload[k]=c.address+h.z;
                 }
             });
             return p;
@@ -465,7 +466,7 @@ namespace cubemap
                     // the quantized/interpolated raster depth alone.
                     p=p+gn*dot(a-p,gn);
                     Float lod_error=0.f;
-                    if(has_lod_errors) {
+                    if constexpr(!ReceiverOnly) if(has_lod_errors) {
                         Float local_error=lod_errors->read(id/LANES);
                         if_(local_error>0.f,[&]{
                             // Frobenius norm conservatively bounds the
@@ -474,9 +475,8 @@ namespace cubemap
                                 dot(m.b.xyz(),m.b.xyz())+dot(m.c.xyz(),m.c.xyz()));
                         });
                     }
-                    Float2 tex=make_float2(0.f);
+                    Float2 bary=make_float2(0.f);
                     Float4 mat=make_float4(0.f,0.f,0.f,-1.f);
-                    Float3 color=make_float3(0.f);
                     Bool textured=false;
                     if constexpr(!ReceiverOnly) {
                         if_(material<material_count,[&]{mat=materials->read(material);});
@@ -493,24 +493,16 @@ namespace cubemap
                         Float inv_area=1.f/area;
                         Float u=clamp(dot(cross(p-a,e2),g)*inv_area,0.f,1.f);
                         Float w=clamp(dot(cross(e1,p-a),g)*inv_area,0.f,1.f-u);
+                        bary=make_float2(u,w);
                         if_(normals,[&]{
                             auto bits=channel3(c,4u,v.ia,v.ib,v.ic);
                             auto local_n=normal(bits.x)*(1.f-u-w)+normal(bits.y)*u+normal(bits.z)*w;
                             n=safe_normal(m.normal(local_n),gn);
                             if_(dot(n,gn)<0.f,[&]{n=-n;});
                         });
-                        if constexpr(!ReceiverOnly)if_(textured,[&]{
-                            auto us=channel3(c,5u,v.ia,v.ib,v.ic),vs=channel3(c,6u,v.ia,v.ib,v.ic);
-                            auto a=make_float2(as<float>(us.x),as<float>(vs.x));
-                            auto b=make_float2(as<float>(us.y),as<float>(vs.y));
-                            auto d=make_float2(as<float>(us.z),as<float>(vs.z));
-                            tex=a*(1.f-u-w)+b*u+d*w;
-                            textured=finite(tex.x)&finite(tex.y);
-                        });
                     });
-                    if constexpr(!ReceiverOnly)if_(model&!textured,[&]{color=colors->read(instance).xyz();});
                     if_(dot(gn,direction)>0.f,[&]{gn=-gn;n=-n;});
-                    fn(Surface{p,n,gn,tex,color,mat,id,instance,textured,lod_error});
+                    fn(Surface{p,n,gn,bary,c,make_uint3(v.ia,v.ib,v.ic),mat,id,instance,textured,lod_error});
                 });
             });
         }
@@ -1228,13 +1220,23 @@ namespace cubemap
             return m;
         }
 
-        Float3 color(const Surface &s,Float4 m,Bool model) const
+        Float3 color(const Surface &s,Float4 m,Bool model,const Decoder &decoder) const
         {
-            Float3 result=s.color;
+            Float3 result=make_float3(0.f);
             if_(model,[&]{
+                // Only lit surfaces require the packed UV channels or
+                // instance color. Do not fetch them in surface().
+                Bool sampled=false;
                 if (texture_count) if_(s.textured&(m.w>=0.f)&(m.w<float(texture_count)),[&]{
+                    auto v=s.vertices;
+                    auto us=decoder.channel3(s.cluster,5u,v.x,v.y,v.z);
+                    auto vs=decoder.channel3(s.cluster,6u,v.x,v.y,v.z);
+                    Float3 bary=make_float3(1.f-s.bary.x-s.bary.y,s.bary.x,s.bary.y);
+                    Float2 tex=make_float2(dot(make_float3(as<float>(us.x),as<float>(us.y),as<float>(us.z)),bary),
+                        dot(make_float3(as<float>(vs.x),as<float>(vs.y),as<float>(vs.z)),bary));
+                    if_(finite(tex.x)&finite(tex.y),[&]{
                     auto d=textures->read(cast<U>(m.w));
-                    Float2 uv=make_float2(s.uv.x,1.f-s.uv.y);uv-=floor(uv);
+                    Float2 uv=make_float2(tex.x,1.f-tex.y);uv-=floor(uv);
                     auto p=uv*make_float2(cast<float>(d.y),cast<float>(d.z))-.5f;
                     auto cell=floor(p),f=p-cell;
                     Int x=cast<int>(cell.x),y=cast<int>(cell.y),w=cast<int>(d.y),h=cast<int>(d.z);
@@ -1248,7 +1250,10 @@ namespace cubemap
                         if_(d.w!=0u,[&]{v=make_float3(srgb->read(q&255u),srgb->read((q>>8u)&255u),srgb->read((q>>16u)&255u));});
                         result+=v*(k&1u?f.x:1.f-f.x)*(k&2u?f.y:1.f-f.y);
                     }
+                    sampled=true;
+                    });
                 });
+                if_(!sampled,[&]{result=decoder.colors->read(s.instance).xyz();});
             }).else_([&]{
                 UInt hash=s.instance*0x9e3779b9u+1u;
                 hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;
@@ -1447,7 +1452,7 @@ private:
         }
         Float3 result=make_float3(0.f);
         if_((incoming.x>0.f)|(incoming.y>0.f)|(incoming.z>0.f),[&]{
-            result=_materials.color(surface,mat,lights.model)*incoming;
+            result=_materials.color(surface,mat,lights.model,_decoder)*incoming;
         });
         return cubemap::safe_rgb(result);
     }
