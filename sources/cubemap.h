@@ -1511,7 +1511,8 @@ private:
             auto v=start+step*t;
             return make_float3((v.xy()*(.5f/max(v.z,1e-6f))+.5f)*size,v.z);
         };
-        for(auto i:range(16u)) {
+        // Both early exits need an enclosing shader loop. range() unrolls on the host.
+        for(auto i:dynamic_range(16u)) {
             auto q=project(hi);
             if_((q.z<=1e-6f)|(q.x<0.f)|(q.y<0.f)|(q.x>=size.x)|(q.y>=size.y),[&]{break_();});
             auto m=_decoder.visibility(cast<luisa::uint2>(q.xy()));
