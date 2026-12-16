@@ -510,10 +510,14 @@ namespace cubemap
     {
         struct Item { F3 lo, hi; U value, count, child; };
         static constexpr U TRIANGLES_PER_BOX=8u;
-        std::vector<F4> boxes,triangle_boxes;
-        std::vector<I4> nodes;
+        static constexpr U LEAF_BIT=0x80000000u;
+        // Binary SAH nodes are temporary CPU construction data only.
+        std::vector<F4> boxes,triangle_boxes,wide_boxes;
+        std::vector<I4> nodes,wide_children,wide_leaves;
+        std::vector<U> wide_parents;
         Buffer<F4> bounds,triangle_bounds;
-        Buffer<I4> metadata;
+        Buffer<I4> metadata,leaves;
+        Buffer<U> parents;
         U root = 0u;
         F3 lo, hi;
         std::array<Light, 4> lights{};
@@ -606,6 +610,61 @@ namespace cubemap
             return id;
         }
 
+        // Collapse the binary SAH tree into ordered frontiers of up to
+        // four children. Expand the largest internal bound first, keeping
+        // the original depth-first leaf order. BLAS roots are independent.
+        U collapse(U binary,U parent,bool top,const std::vector<U> &blas_roots,
+            const std::vector<U> &wide_roots)
+        {
+            if(wide_children.size()>=size_t(INVALID)/6u)
+                throw std::runtime_error("Cubemap BVH4 node capacity exceeded");
+            U id=U(wide_children.size());
+            wide_children.push_back(luisa::make_uint4(INVALID,INVALID,INVALID,INVALID));
+            wide_parents.push_back(parent);
+            wide_boxes.resize(wide_boxes.size()+6u);
+            std::array<U,4> frontier{binary,INVALID,INVALID,INVALID};
+            U count=1u;
+            while(count<4u) {
+                U expand=INVALID;float largest=-1.f;
+                for(U k=0u;k<count;++k) {
+                    U n=frontier[k];
+                    if(nodes[n].z!=0u)continue;
+                    float a=area(xyz(boxes[2u*n]),xyz(boxes[2u*n+1u]));
+                    if(expand==INVALID||a>largest){expand=k;largest=a;}
+                }
+                if(expand==INVALID)break;
+                U left=frontier[expand]+1u,right=nodes[left].x;
+                for(U k=count;k>expand+1u;--k)frontier[k]=frontier[k-1u];
+                frontier[expand]=left;frontier[expand+1u]=right;++count;
+            }
+            std::array<F4,6> child_bounds{};
+            I4 refs=luisa::make_uint4(INVALID,INVALID,INVALID,INVALID);
+            for(U k=0u;k<count;++k) {
+                U n=frontier[k];
+                auto a=boxes[2u*n],b=boxes[2u*n+1u];
+                for(U axis=0u;axis<3u;++axis) {
+                    child_bounds[axis][k]=a[axis];
+                    child_bounds[axis+3u][k]=b[axis];
+                }
+                auto leaf=nodes[n];
+                if(leaf.z!=0u) {
+                    if(wide_leaves.size()>=LEAF_BIT-1u)
+                        throw std::runtime_error("Cubemap BVH4 leaf capacity exceeded");
+                    if(top) {
+                        auto it=std::lower_bound(blas_roots.begin(),blas_roots.end(),leaf.w);
+                        if(it==blas_roots.end()||*it!=leaf.w)
+                            throw std::runtime_error("Invalid cubemap BLAS root");
+                        leaf.w=wide_roots[size_t(it-blas_roots.begin())];
+                    }
+                    refs[k]=LEAF_BIT|U(wide_leaves.size());
+                    wide_leaves.push_back(leaf);
+                } else refs[k]=collapse(n,id*4u+k,top,blas_roots,wide_roots);
+            }
+            for(U axis=0u;axis<6u;++axis)wide_boxes[size_t(id)*6u+axis]=child_bounds[axis];
+            wide_children[id]=refs;
+            return id;
+        }
+
         static Item placement(const nanite_detail::Scene &scene,U logical,U physical,U blas,F3 lo,F3 hi)
         {
             auto center=(lo+hi)*.5f,extent=(hi-lo)*.5f;
@@ -626,6 +685,7 @@ namespace cubemap
                 throw std::runtime_error("Cubemap requires Nanite's complete resident scene");
             lo = scene.lo; hi = scene.hi;
             std::vector<Item> placements, clusters;
+            std::vector<U> blas_roots,wide_roots;
             placements.reserve(scene.instance_count());
             U cached_page=INVALID,cached_cluster=INVALID;
             std::vector<U> words;
@@ -683,6 +743,7 @@ namespace cubemap
                 }
                 if(clusters.empty())continue;
                 U blas=build(clusters,0u,clusters.size());
+                blas_roots.push_back(blas);
                 auto local_lo=xyz(boxes[blas*2u]),local_hi=xyz(boxes[blas*2u+1u]);
                 for(U logical:d.instances)
                     placements.push_back(placement(scene,logical,binding.vis.physical_instance_slot(logical),blas,local_lo,local_hi));
@@ -725,7 +786,13 @@ namespace cubemap
                 }
             }
             if (placements.empty()) throw std::runtime_error("No resident Nanite source clusters");
-            root=build(placements,0u,placements.size());
+            U binary_root=build(placements,0u,placements.size());
+            wide_roots.reserve(blas_roots.size());
+            for(U blas:blas_roots)
+                wide_roots.push_back(collapse(blas,INVALID,false,blas_roots,wide_roots));
+            const size_t blas_leaf_count=wide_leaves.size();
+            root=collapse(binary_root,INVALID,true,blas_roots,wide_roots);
+            std::vector<F4>().swap(boxes);std::vector<I4>().swap(nodes);
             if (total>0.)
             {
                 light_count=4u;
@@ -735,20 +802,28 @@ namespace cubemap
                     lights[j].flux=lights[j].flux*scale; lights[j].area=scale;
                 }
             }
-             const uint64_t extra=uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4);
-            if(budget&&binding.vis.inventory.total<=budget&&extra>budget-binding.vis.inventory.total&&!triangle_boxes.empty()) {
+            auto bytes=[&] {
+                return uint64_t(wide_boxes.size()+triangle_boxes.size())*sizeof(F4)+
+                    uint64_t(wide_children.size()+wide_leaves.size())*sizeof(I4)+
+                    uint64_t(wide_parents.size())*sizeof(U);
+            };
+            if(budget&&binding.vis.inventory.total<=budget&&bytes()>budget-binding.vis.inventory.total&&!triangle_boxes.empty()) {
                 // Optional subcluster bounds may not prevent a resident scene
                 // from loading. Invalidate only the BLAS leaf offsets.
-                for(U i=0u;i<root;++i)if(nodes[i].z!=0u)nodes[i].w=INVALID;
+                for(size_t i=0u;i<blas_leaf_count;++i)wide_leaves[i].w=INVALID;
                 std::vector<F4>().swap(triangle_boxes);
             }
             if (budget && (binding.vis.inventory.total>budget ||
-                 uint64_t(boxes.size()+triangle_boxes.size())*sizeof(F4)+uint64_t(nodes.size())*sizeof(I4)>budget-binding.vis.inventory.total))
-                throw std::runtime_error("Not enough free memory for Nanite cubemap traversal metadata");
-            bounds=upload(gpu,stream,boxes);
+                 bytes()>budget-binding.vis.inventory.total))
+                throw std::runtime_error("Not enough free memory for Nanite cubemap BVH4 traversal metadata");
+            bounds=upload(gpu,stream,wide_boxes);
             triangle_bounds=upload(gpu,stream,triangle_boxes);
-            metadata=upload(gpu,stream,nodes);
-            std::vector<F4>().swap(boxes); std::vector<F4>().swap(triangle_boxes); std::vector<I4>().swap(nodes);
+            metadata=upload(gpu,stream,wide_children);
+            leaves=upload(gpu,stream,wide_leaves);
+            parents=upload(gpu,stream,wide_parents);
+            std::vector<F4>().swap(wide_boxes);std::vector<F4>().swap(triangle_boxes);
+            std::vector<I4>().swap(wide_children);std::vector<I4>().swap(wide_leaves);
+            std::vector<U>().swap(wide_parents);
         }
     };
 
@@ -788,6 +863,26 @@ namespace cubemap
             return valid&(start<=end);
         }
 
+        // Four independent child bounds, stored in axis-major float4s.
+        // Return each entry distance, or a value beyond any trace limit.
+        Float4 boxes4(const Buffer<F4> &bounds,UInt node,Float best) const
+        {
+            Float4 near_t=make_float4(0.f),far_t=make_float4(best);
+            for(U axis=0u;axis<3u;++axis) {
+                auto lo=bounds->read(node*6u+axis),hi=bounds->read(node*6u+axis+3u);
+                Float4 a=(lo-origin[axis])*inverse[axis],b=(hi-origin[axis])*inverse[axis];
+                Float4 guard=max(abs(a),abs(b))*4e-7f;
+                near_t=max(near_t,ite(parallel[axis],make_float4(0.f),min(a,b)-guard));
+                far_t=min(far_t,ite(parallel[axis],make_float4(best),max(a,b)+guard));
+                for(U k=0u;k<4u;++k)
+                    near_t[k]=ite(parallel[axis]&((origin[axis]<lo[k])|(origin[axis]>hi[k])),
+                        Float(1e31f),near_t[k]);
+            }
+            for(U k=0u;k<4u;++k)
+                near_t[k]=ite(near_t[k]<=far_t[k],near_t[k],Float(1e31f));
+            return near_t;
+        }
+
         Float3 project(Float3 p) const
         {
             auto q=p-origin;Float d=q[z];
@@ -817,9 +912,36 @@ namespace cubemap
         const Decoder &decoder;
         const Geometry &geometry;
 
-        Bool box(const Ray &ray,UInt node,Float best) const
+        // Parent-threaded BVH4 traversal: no per-ray traversal array and
+        // no depth limit. Test all four child boxes together; on ascent
+        // resume at the next sibling using the current closest distance.
+        template<bool Any,typename Leaf>
+        void walk(const Ray &ray,UInt root,Hit &hit,Leaf leaf) const
         {
-            return ray.box(geometry.bounds->read(node*2u).xyz(),geometry.bounds->read(node*2u+1u).xyz(),best);
+            UInt node=root,first=0u;
+            loop([&]{
+                if_(node==INVALID,[&]{break_();});
+                if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                auto refs=geometry.metadata->read(node);
+                auto near_t=ray.boxes4(geometry.bounds,node,hit.distance);
+                Bool descended=false;
+                for(auto lane:dynamic_range(first,4u)) {
+                    UInt ref=refs[lane];
+                    if_((ref!=INVALID)&(near_t[lane]<=hit.distance),[&]{
+                        if_((ref&Geometry::LEAF_BIT)!=0u,[&]{
+                            leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT));
+                        }).else_([&]{
+                            node=ref;first=0u;descended=true;break_();
+                        });
+                    });
+                    if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                }
+                if_(!descended,[&]{
+                    UInt parent=geometry.parents->read(node);
+                    node=ite(parent==INVALID,UInt(INVALID),parent/4u);
+                    first=parent%4u+1u;
+                });
+            });
         }
 
         template<bool Any=false, typename Hint=std::nullptr_t>
@@ -851,57 +973,39 @@ namespace cubemap
                 tested_id=hit.id;tested_slot=hit.instance;
             }
             Ray world(origin,direction);
-            UInt node=geometry.root,end=geometry.metadata->read(node).x;
-            loop([&]{
-                if_(node>=end,[&]{break_();});
-                if constexpr (Any) if_(hit.id!=INVALID,[&]{break_();});
-                auto meta=geometry.metadata->read(node);
-                if_(box(world,node,hit.distance),[&]{
-                    if_(meta.z==0u,[&]{node+=1u;}).else_([&]{
-                        auto m=decoder.transform(meta.y);
-                        if_(abs(m.det)>1e-20f,[&]{
-                            Float inverse_det=1.f/m.det;
-                            Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
-                            UInt local=meta.w,stop=geometry.metadata->read(local).x;
-                            loop([&]{
-                                if_(local>=stop,[&]{break_();});
-                                if constexpr (Any) if_(hit.id!=INVALID,[&]{break_();});
-                                auto leaf=geometry.metadata->read(local);
-                                if_(box(ray,local,hit.distance),[&]{
-                                    if_(leaf.z==0u,[&]{local+=1u;}).else_([&]{
-                                        auto rec=decoder.clusters->read(leaf.y);
-                                        UInt page=decoder.table->read(rec.x);
-                                        if_(page!=INVALID,[&]{
-                                            auto c=decoder.cluster(page,rec.y,leaf.y);
-                                            auto channels=decoder.position_channels(c);
-                                            constexpr U N=Geometry::TRIANGLES_PER_BOX;
-                                            Bool grouped=leaf.w!=INVALID;
-                                            UInt groups=ite(grouped,(leaf.z+N-1u)/N,1u);
-                                            for(auto group:dynamic_range(groups)) {
-                                                Bool intersects=true;
-                                                if_(grouped,[&]{
-                                                    UInt at=leaf.w+group*2u;
-                                                    intersects=ray.box(geometry.triangle_bounds->read(at).xyz(),
-                                                        geometry.triangle_bounds->read(at+1u).xyz(),hit.distance);
-                                                });
-                                                if_(intersects,[&]{
-                                                    UInt first=ite(grouped,group*N,0u),end=ite(grouped,min((group+1u)*N,leaf.z),leaf.z);
-                                                    for(auto t:dynamic_range(first,end)) {
-                                                        triangle(ray,c,channels,t,leaf.y*LANES+t,meta.y);
-                                                        if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
-                                                    }
-                                                });
-                                                if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
-                                            }
-                                        });
-                                        local=leaf.x;
-                                    });
-                                }).else_([&]{local=leaf.x;});
-                            });
+            walk<Any>(world,UInt(geometry.root),hit,[&](UInt4 meta){
+                auto m=decoder.transform(meta.y);
+                if_(abs(m.det)>1e-20f,[&]{
+                    Float inverse_det=1.f/m.det;
+                    Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
+                    walk<Any>(ray,meta.w,hit,[&](UInt4 leaf){
+                        auto rec=decoder.clusters->read(leaf.y);
+                        UInt page=decoder.table->read(rec.x);
+                        if_(page!=INVALID,[&]{
+                            auto c=decoder.cluster(page,rec.y,leaf.y);
+                            auto channels=decoder.position_channels(c);
+                            constexpr U N=Geometry::TRIANGLES_PER_BOX;
+                            Bool grouped=leaf.w!=INVALID;
+                            UInt groups=ite(grouped,(leaf.z+N-1u)/N,1u);
+                            for(auto group:dynamic_range(groups)) {
+                                Bool intersects=true;
+                                if_(grouped,[&]{
+                                    UInt at=leaf.w+group*2u;
+                                    intersects=ray.box(geometry.triangle_bounds->read(at).xyz(),
+                                        geometry.triangle_bounds->read(at+1u).xyz(),hit.distance);
+                                });
+                                if_(intersects,[&]{
+                                    UInt first=ite(grouped,group*N,0u),end=ite(grouped,min((group+1u)*N,leaf.z),leaf.z);
+                                    for(auto t:dynamic_range(first,end)) {
+                                        triangle(ray,c,channels,t,leaf.y*LANES+t,meta.y);
+                                        if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                                    }
+                                });
+                                if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                            }
                         });
-                        node=meta.x;
                     });
-                }).else_([&]{node=meta.x;});
+                });
             });
             return hit;
         }
