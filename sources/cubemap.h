@@ -656,9 +656,26 @@ namespace cubemap
                 U indices=read(3u,t);
                 return std::array<F3,3>{positions[indices&127u],positions[(indices>>8u)&127u],positions[(indices>>16u)&127u]};
             };
-            for (const auto &d:scene.basic_draws)
+            // Use one complete, camera-independent simplified triangle cut
+            // per prototype. Uniform cuts share the source's placements;
+            // adaptive DAG parts are not complete meshes.
+            for (U source_index=0u;source_index<scene.basic_draws.size();++source_index)
             {
-                if (d.instances.empty() || d.cluster_level != 0u) continue;
+                const auto &source=scene.basic_draws[source_index];
+                if (source.instances.empty() || source.source_draw!=source_index ||
+                    source.cluster_level!=0u || source.kind!=0u) continue;
+                const auto *selected=&source;
+                const uint64_t target=source.triangles/2u;
+                for (U level=1u;level<source.cut_count;++level)
+                {
+                    if (uint64_t(source_index)+level>=scene.basic_draws.size()) break;
+                    const auto &cut=scene.basic_draws[source_index+level];
+                    if (cut.source_draw!=source_index || cut.dag_group!=INVALID ||
+                        cut.kind!=0u || !cut.cluster_count || !cut.triangles) continue;
+                    if (cut.triangles<selected->triangles) selected=&cut;
+                    if (selected->triangles<=target) break;
+                }
+                const auto &d=*selected;
                 clusters.clear(); clusters.reserve(d.cluster_count);
                 for(U k=0u;k<d.cluster_count;++k) {
                     auto rec=scene.cluster_record(d,k);
@@ -684,7 +701,7 @@ namespace cubemap
                 if(clusters.empty())continue;
                 U blas=build(clusters,0u,clusters.size());
                 auto local_lo=xyz(boxes[blas*2u]),local_hi=xyz(boxes[blas*2u+1u]);
-                for(U logical:d.instances)
+                for(U logical:source.instances)
                     placements.push_back(placement(scene,logical,binding.vis.physical_instance_slot(logical),blas,local_lo,local_hi));
                 const auto material = d.cluster_material;
                 F3 emission=f3(0.f,0.f,0.f);
@@ -703,7 +720,7 @@ namespace cubemap
                     for (U t=0u;t<count;++t)
                     {
                         auto q=triangle(rec.x,rec.y,t);
-                        for (U logical:d.instances)
+                        for (U logical:source.instances)
                         {
                             auto a=point(scene,logical,q[0]),b=point(scene,logical,q[1]),c=point(scene,logical,q[2]);
                             auto n=cross_cpu(b-a,c-a);
