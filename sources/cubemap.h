@@ -188,6 +188,7 @@ namespace cubemap
         Float4 material_data;
         UInt id, instance;
         Bool textured;
+        Float lod_error;
     };
 
     struct Decoder
@@ -199,7 +200,8 @@ namespace cubemap
         // A bounded immutable local-attribute cache. No world-space copies
         // or instance expansion; larger scenes keep the packed decoder.
         Buffer<I4> decoded;
-        bool use_decoded=false;
+        Buffer<float> lod_errors;
+        bool use_decoded=false,has_lod_errors=false;
 
         explicit Decoder(nanite_renderer *renderer)
             : buffers(nanite_get_buffers(renderer)),
@@ -368,16 +370,35 @@ namespace cubemap
 
         void prepare_cache(Device &gpu,Stream &stream,nanite_renderer *renderer)
         {
-            // The source is resident and immutable for this entire renderer
-            // lifetime. Cap memory at 8 MiB and leave the large-scene path
-            // completely untouched. The cache is indexed by shared clusters.
-            if(!buffers.packed_pages||!buffers.cluster_capacity)return;
             const auto &binding=*renderer->generation->bindings;
-            if(!binding.scene->basic_resident_only)return;
-            uint64_t bytes=uint64_t(buffers.cluster_capacity)*NANITE_WORDS_PER_CLUSTER*sizeof(I4);
+            if(!binding.scene->basic_resident_only||!buffers.cluster_capacity)return;
+            const auto &scene=*binding.scene;
             uint64_t budget=nanite_detail::basic_gpu_resident_budget_bytes();
-            if(bytes>8u*1048576u||(budget&&(binding.vis.inventory.total>=budget||
-                bytes>(budget-binding.vis.inventory.total)/16u)))return;
+            uint64_t spare=budget?(binding.vis.inventory.total<budget?budget-binding.vis.inventory.total:0u):256u*1048576u;
+            // Keep the simplifier's actual local-space error for both
+            // complete uniform cuts and adaptive DAG cuts. The latter's
+            // error belongs to the group replaced by the current part.
+            uint64_t error_bytes=uint64_t(buffers.cluster_capacity)*sizeof(float);
+            if(error_bytes<=std::min<uint64_t>(8u*1048576u,spare/16u)) {
+                std::vector<float> errors(buffers.cluster_capacity,0.f);
+                bool nonzero=false;
+                for(const auto &d:scene.basic_draws) {
+                    float error=d.error;
+                    if(d.dag_group!=INVALID)
+                        error=d.dag_child!=INVALID&&d.dag_child<scene.basic_dag_groups.size()?
+                            scene.basic_dag_groups[d.dag_child].error:0.f;
+                    if(!std::isfinite(error)||!(error>0.f))continue;
+                    size_t first=d.first_cluster,end=std::min<size_t>(errors.size(),first+d.cluster_count);
+                    if(first<end){std::fill(errors.begin()+first,errors.begin()+end,error);nonzero=true;}
+                }
+                if(nonzero){lod_errors=upload(gpu,stream,errors);has_lod_errors=true;spare-=error_bytes;}
+            }
+            // Small/medium scenes benefit from avoiding packed channel
+            // decoding in every pixel and secondary triangle test. Keep
+            // this immutable cache bounded; large scenes stay packed.
+            if(!buffers.packed_pages)return;
+            uint64_t bytes=uint64_t(buffers.cluster_capacity)*NANITE_WORDS_PER_CLUSTER*sizeof(I4);
+            if(bytes>std::min<uint64_t>(32u*1048576u,spare/8u))return;
             decoded=gpu.create_buffer<I4>(size_t(buffers.cluster_capacity)*NANITE_WORDS_PER_CLUSTER);
             auto decode=gpu.compile<1>([&]{
                 UInt i=dispatch_id().x,index=i/LANES,lane=i%LANES;
@@ -440,6 +461,19 @@ namespace cubemap
                 Float area = dot(g, g);
                 if_(area > 1e-20f, [&] {
                     Float3 gn=g/sqrt(area),n=gn;
+                    // Reconstruct against the actual triangle plane, not
+                    // the quantized/interpolated raster depth alone.
+                    p=p+gn*dot(a-p,gn);
+                    Float lod_error=0.f;
+                    if(has_lod_errors) {
+                        Float local_error=lod_errors->read(id/LANES);
+                        if_(local_error>0.f,[&]{
+                            // Frobenius norm conservatively bounds the
+                            // local-to-world displacement, including scale.
+                            lod_error=local_error*sqrt(dot(m.a.xyz(),m.a.xyz())+
+                                dot(m.b.xyz(),m.b.xyz())+dot(m.c.xyz(),m.c.xyz()));
+                        });
+                    }
                     Float2 tex=make_float2(0.f);
                     Float4 mat=make_float4(0.f,0.f,0.f,-1.f);
                     Float3 color=make_float3(0.f);
@@ -476,7 +510,7 @@ namespace cubemap
                     });
                     if constexpr(!ReceiverOnly)if_(model&!textured,[&]{color=colors->read(instance).xyz();});
                     if_(dot(gn,direction)>0.f,[&]{gn=-gn;n=-n;});
-                    fn(Surface{p,n,gn,tex,color,mat,id,instance,textured});
+                    fn(Surface{p,n,gn,tex,color,mat,id,instance,textured,lod_error});
                 });
             });
         }
@@ -1240,8 +1274,8 @@ private:
     cubemap::Geometry _geometry;
     cubemap::Materials _materials;
     cubemap::Tracer _tracer;
-    Image _image, _exact, _preview_color, _sun;
-    HitImage _cube;
+    Image _image, _exact, _preview_color;
+    HitImage _cube,_sun;
 
     std::array<HitImage,2> _preview;
 
@@ -1330,30 +1364,36 @@ private:
         return max(make_float2(dot(abs(r),half),dot(abs(u),half))*1.01f,make_float2(.001f));
     }
 
-    luisa::compute::Float sun_visibility(luisa::compute::Float3 p,luisa::compute::Float3 n,const Lighting &light)
+    luisa::compute::Float sun_visibility(const cubemap::Surface &surface,const Lighting &light)
     {
         using namespace luisa::compute;
+        auto p=surface.position,n=surface.geometric;
         auto extent=sun_extent(light.r,light.u);
         auto texel=extent*(2.f/float(SUN_SIDE));
-        // Offset toward the light-facing geometric normal, then compare
-        // each tap against the receiver plane rather than its center depth.
+        Float footprint=max(texel.x,texel.y);
+        Float den=dot(n,light.f);
+        Float incidence=max(abs(den),.025f);
+        // Keep normal and numerical bias small for unrelated occluders.
         auto delta=p+n*(.25f*min(texel.x,texel.y))+light.f*(2.f*_radius)-cubemap::constant(_probe);
         auto uv=make_float2(dot(delta,light.r),-dot(delta,light.u))/extent;
         auto pixel=(uv*.5f+.5f)*float(SUN_SIDE)-.5f;
         auto cell=floor(pixel),frac=pixel-cell;
-        Float depth=dot(delta,light.f),den=dot(n,light.f);
-        Float2 slopes=make_float2(0.f);
-        if_(abs(den)>.02f,[&]{
-            slopes=make_float2(-dot(n,light.r),dot(n,light.u))*texel/den;
-        });
+        Float depth=dot(delta,light.f);
+        Float2 slopes=make_float2(-dot(n,light.r),dot(n,light.u))*texel/min(den,-.025f);
+        // The lookup raster LOD and the LOD0 shadow caster need not
+        // coincide. Relax only self-shadow comparisons, and bound the
+        // relaxation in world units to avoid large light leaks.
+        Float self_bias=min((surface.lod_error+.35f*footprint)/incidence,2.f*footprint);
         Float result=0.f;
         for(U k=0u;k<4u;++k) {
             Float2 q=cell+make_float2(float(k&1u),float(k>>1u));
             Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
             Float v=1.f;
             if_((q.x>=0.f)&(q.y>=0.f)&(q.x<float(SUN_SIDE))&(q.y<float(SUN_SIDE)),[&]{
-                Float stored=_sun->read(cast<luisa::uint2>(q)).x;
-                v=ite(depth+dot(q-pixel,slopes)<=stored+3.f*_bias,1.f,0.f);
+                auto caster=_sun->read(cast<luisa::uint2>(q));
+                Float stored=as<float>(caster.x);
+                Float bias=3.f*_bias+ite(caster.y==surface.instance,self_bias,0.f);
+                v=ite(depth+dot(q-pixel,slopes)<=stored+bias,1.f,0.f);
             });
             result+=w*v;
         }
@@ -1389,7 +1429,7 @@ private:
         if_((lights.flags&1u)!=0u,[&]{
             Float cosine=max(dot(surface.normal,-lights.f),0.f);
             if_((cosine>0.f)&(dot(surface.geometric,-lights.f)>0.f),[&]{
-                incoming+=lights.sun*(cosine*sun_visibility(surface.position,surface.geometric,lights)/cubemap::PI);
+                incoming+=lights.sun*(cosine*sun_visibility(surface,lights)/cubemap::PI);
             });
         });
         for (U k=0u;k<_geometry.light_count;++k)
@@ -1503,7 +1543,7 @@ private:
             auto extent=sun_extent(r,u);
             auto origin=eye+r*(uv.x*extent.x)-u*(uv.y*extent.y);
             auto hit=_tracer.trace(origin,f,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
-            _sun->write(xy,make_float4(hit.distance,0.f,0.f,0.f));
+            _sun->write(xy,make_uint4(as<U>(hit.distance),hit.instance,0u,0u));
         });
         _trace_preview=gpu.compile<2>([&](ImageUInt previous,ImageUInt current,
             Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sun,Float3 sf,Float3 sr,Float3 su,
@@ -1686,7 +1726,7 @@ public:
         _preview_color=gpu.create_image<float>(PixelStorage::FLOAT4,grid);
         for (auto &v:_preview)v=gpu.create_image<U>(PixelStorage::INT4,grid);
         _cube=gpu.create_image<U>(PixelStorage::INT4,luisa::make_uint2(6u*SIDE,(1u+_geometry.light_count)*SIDE));
-        _sun=gpu.create_image<float>(PixelStorage::FLOAT1,luisa::make_uint2(SUN_SIDE));
+        _sun=gpu.create_image<U>(PixelStorage::INT2,luisa::make_uint2(SUN_SIDE));
         _done=gpu.create_event();
         _probe=(_geometry.lo+_geometry.hi)*.5f;
         auto extent=_geometry.hi-_geometry.lo;
