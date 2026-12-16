@@ -918,28 +918,41 @@ namespace cubemap
         template<bool Any,typename Leaf>
         void walk(const Ray &ray,UInt root,Hit &hit,Leaf leaf) const
         {
-            UInt node=root,first=0u;
+            UInt node=root,first=0u,depth=0u,pending=0u;
             loop([&]{
                 if_(node==INVALID,[&]{break_();});
                 if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
-                auto refs=geometry.metadata->read(node);
-                auto near_t=ray.boxes4(geometry.bounds,node,hit.distance);
                 Bool descended=false;
-                for(auto lane:dynamic_range(first,4u)) {
-                    UInt ref=refs[lane];
-                    if_((ref!=INVALID)&(near_t[lane]<=hit.distance),[&]{
-                        if_((ref&Geometry::LEAF_BIT)!=0u,[&]{
-                            leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT));
-                        }).else_([&]{
-                            node=ref;first=0u;descended=true;break_();
+                // A single register records whether an ancestor has any
+                // potentially intersecting siblings. Deeper trees retain
+                // the original conservative parent-threaded traversal.
+                UInt bit=1u<<min(depth,31u);
+                if_((first<4u)&((first==0u)|(depth>=32u)|((pending&bit)!=0u)),[&]{
+                    auto refs=geometry.metadata->read(node);
+                    auto near_t=ray.boxes4(geometry.bounds,node,hit.distance);
+                    UInt mask=0u;
+                    for(U k=0u;k<4u;++k)
+                        mask|=ite((refs[k]!=INVALID)&(near_t[k]<=hit.distance),UInt(1u<<k),UInt(0u));
+                    for(auto lane:dynamic_range(first,4u)) {
+                        UInt ref=refs[lane];
+                        if_(((mask&(1u<<lane))!=0u)&(near_t[lane]<=hit.distance),[&]{
+                            if_((ref&Geometry::LEAF_BIT)!=0u,[&]{
+                                leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT));
+                            }).else_([&]{
+                                if_(depth<32u,[&]{
+                                    pending=(pending&~bit)|ite((mask>>(lane+1u))!=0u,bit,UInt(0u));
+                                });
+                                node=ref;first=0u;depth+=1u;descended=true;break_();
+                            });
                         });
-                    });
-                    if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
-                }
+                        if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                    }
+                });
                 if_(!descended,[&]{
                     UInt parent=geometry.parents->read(node);
                     node=ite(parent==INVALID,UInt(INVALID),parent/4u);
                     first=parent%4u+1u;
+                    depth=depth-ite(depth>0u,1u,0u);
                 });
             });
         }
@@ -1217,30 +1230,41 @@ private:
         return result;
     }
 
+    luisa::compute::Float2 sun_extent(luisa::compute::Float3 r,luisa::compute::Float3 u)
+    {
+        using namespace luisa::compute;
+        auto half=cubemap::constant((_geometry.hi-_geometry.lo)*.5f);
+        return max(make_float2(dot(abs(r),half),dot(abs(u),half))*1.01f,make_float2(.001f));
+    }
+
     luisa::compute::Float sun_visibility(luisa::compute::Float3 p,luisa::compute::Float3 n,const Lighting &light)
     {
         using namespace luisa::compute;
-        auto delta=p-cubemap::constant(_probe)+light.f*(2.f*_radius);
-        auto uv=make_float2(dot(delta,light.r),-dot(delta,light.u))/_radius;
+        auto extent=sun_extent(light.r,light.u);
+        auto texel=extent*(2.f/float(SUN_SIDE));
+        // Offset toward the light-facing geometric normal, then compare
+        // each tap against the receiver plane rather than its center depth.
+        auto delta=p+n*(.25f*min(texel.x,texel.y))+light.f*(2.f*_radius)-cubemap::constant(_probe);
+        auto uv=make_float2(dot(delta,light.r),-dot(delta,light.u))/extent;
         auto pixel=(uv*.5f+.5f)*float(SUN_SIDE)-.5f;
-        auto cell=floor(pixel+.5f);
+        auto cell=floor(pixel),frac=pixel-cell;
         Float depth=dot(delta,light.f),den=dot(n,light.f);
         Float2 slopes=make_float2(0.f);
-        if_(abs(den)>.02f,[&]{slopes=make_float2(-dot(n,light.r),dot(n,light.u))*(2.f*_radius/float(SUN_SIDE))/den;});
-        Float result=0.f,weights=0.f;
-        for (int j=-1;j<=1;++j) for (int i=-1;i<=1;++i)
-        {
-            Float2 q=cell+make_float2(float(i),float(j));
-            Float2 offset=q-pixel;
-            Float w=max(0.f,1.5f-abs(offset.x))*max(0.f,1.5f-abs(offset.y));
+        if_(abs(den)>.02f,[&]{
+            slopes=make_float2(-dot(n,light.r),dot(n,light.u))*texel/den;
+        });
+        Float result=0.f;
+        for(U k=0u;k<4u;++k) {
+            Float2 q=cell+make_float2(float(k&1u),float(k>>1u));
+            Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
             Float v=1.f;
             if_((q.x>=0.f)&(q.y>=0.f)&(q.x<float(SUN_SIDE))&(q.y<float(SUN_SIDE)),[&]{
                 Float stored=_sun->read(cast<luisa::uint2>(q)).x;
-                v=ite(depth+dot(offset,slopes)<=stored+3.f*_bias,1.f,0.f);
+                v=ite(depth+dot(q-pixel,slopes)<=stored+3.f*_bias,1.f,0.f);
             });
-            result+=w*v;weights+=w;
+            result+=w*v;
         }
-        return result/max(weights,1e-6f);
+        return clamp(result,0.f,1.f);
     }
 
     luisa::compute::Float source_visibility(luisa::compute::Float3 p,luisa::compute::Float3 normal,F3 source,U index)
@@ -1358,8 +1382,10 @@ private:
                     if_(fresnel>cubemap::PREVIEW_MIN_FRESNEL,[&]{
                         Float w=clamp((fresnel-cubemap::PREVIEW_MIN_FRESNEL)/
                             (cubemap::PREVIEW_FULL_FRESNEL-cubemap::PREVIEW_MIN_FRESNEL),0.f,1.f);
-                        reflected=reflect(s,ray,z)*w;
-                    });
+                        auto sample=reflect(s,ray,z);
+                        reflected=sample.xyz();
+                        fresnel*=w*sample.w;
+                    }).else_([&]{fresnel=0.f;});
                 }else reflected=reflect(s,ray,z);
                 rgb=emission+direct*(1.f-fresnel)+reflected*fresnel;
             });
@@ -1380,7 +1406,8 @@ private:
         _capture_sun=gpu.compile<2>([&](Float3 eye,Float3 f,Float3 r,Float3 u,UInt row){
             auto xy=dispatch_id().xy()+make_uint2(0u,row);
             auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)*(2.f/float(SUN_SIDE))-1.f;
-            auto origin=eye+(r*uv.x-u*uv.y)*_radius;
+            auto extent=sun_extent(r,u);
+            auto origin=eye+r*(uv.x*extent.x)-u*(uv.y*extent.y);
             auto hit=_tracer.trace(origin,f,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
             _sun->write(xy,make_float4(hit.distance,0.f,0.f,0.f));
         });
@@ -1478,8 +1505,9 @@ private:
                         });
                     });
                 }
-                return ite(total>1e-6f,sum/max(total,1e-6f),
+                auto rgb=ite(total>1e-6f,sum/max(total,1e-6f),
                     ite(fallback_weight>1e-6f,fallback/max(fallback_weight,1e-6f),make_float3(0.f)));
+                return make_float4(rgb,ite((total>1e-6f)|(fallback_weight>1e-6f),1.f,0.f));
             });
         });
         _trace_exact=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,
