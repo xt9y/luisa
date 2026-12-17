@@ -154,6 +154,7 @@ namespace renderer
             ++VISIBILITY_REVISION;
         }
         if(init::CUBEMAP->render(init::STREAM,view,changed))++COLOR_REVISION;
+        if(ImGui::IsKeyPressed(ImGuiKey_F8,false))init::CUBEMAP->profile_shadows(init::STREAM,view);
         LAST_VIEW = view;
         LAST_LOD = init::NANITE->config.lod_pixels;
 

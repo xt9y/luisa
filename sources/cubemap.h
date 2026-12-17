@@ -1620,6 +1620,9 @@ private:
     HitImage _cube,_sun;
 
     HitImage _preview;
+    static constexpr U PROFILE_SAMPLES=4096u;
+    luisa::compute::Buffer<U> _profile_cells;
+    luisa::compute::Shader1D<F3,F3,F3,F3,F3,F3,F3,U> _profile_grid;
     // One entry per screen pixel at most. Only ambiguous shadow receivers
     // enter this queue; no CPU readback or camera-dependent allocations.
     luisa::compute::Buffer<U> _shadow_pixels,_shadow_count;
@@ -2259,6 +2262,25 @@ private:
                 [&](const cubemap::Surface &s,Float3,Float depth){return preview_reflection(samples,xy,s,depth);},&uncertain);
             if_(uncertain,[&]{enqueue_shadow(xy,coalesce);});
         });
+        _profile_grid=gpu.compile<1>([&](Float3 eye,Float3 f,Float3 r,Float3 u,Float3 sf,Float3 sr,Float3 su,UInt flags){
+            set_block_size(64u);
+            UInt sample=dispatch_id().x,count=_shadow_count->read(0u),n=min(count,PROFILE_SAMPLES);
+            UInt result=0u;
+            if_(sample<n,[&]{
+                // Sample evenly across the actual compacted queue, avoiding
+                // overflow of sample*count for larger images.
+                UInt at=sample*(count/n)+(sample*(count%n))/n;
+                UInt pixel=_shadow_pixels->read(at);
+                auto xy=make_uint2(pixel%_decoder.buffers.width,pixel/_decoder.buffers.width);
+                Lighting light{make_float3(1.f),sf,sr,su,flags,0u,0u,Bool(false)};
+                _decoder.primary<true>(xy,eye,f,r,u,_materials.data,_materials.count,Bool(false),Bool(false),
+                    [&](const cubemap::Surface &receiver,Float3,Float){
+                        auto tile=sun_tile(receiver,light);
+                        result=ite(tile.y==INVALID,2u,ite(tile.y==0u,3u,1u));
+                    });
+            });
+            _profile_cells->write(sample,result);
+        });
         _shadow_correct=gpu.compile<1>([&](ImageFloat output,ImageUInt samples,Float3 eye,Float3 f,Float3 r,Float3 u,
             Float3 sun,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
             set_block_size(64u);
@@ -2352,6 +2374,7 @@ public:
         _exact=gpu.create_image<float>(PixelStorage::BYTE4,size);
         _preview_color=gpu.create_image<float>(PixelStorage::FLOAT4,grid);
         _preview=gpu.create_image<U>(PixelStorage::INT4,grid);
+        _profile_cells=gpu.create_buffer<U>(PROFILE_SAMPLES);
         _shadow_pixels=gpu.create_buffer<U>(size_t(size.x)*size.y);
         _shadow_count=gpu.create_buffer<U>(1u);
         _shadow_args=gpu.create_indirect_dispatch_buffer(1u);
@@ -2379,6 +2402,61 @@ public:
     {
         return {_faces,_light_faces,_geometry.light_count*6u,_sun_rows,
             _exact_rows,_decoder.buffers.height,Clock::now()-_last_motion<std::chrono::milliseconds(160),!_exact_valid};
+    }
+
+    // Diagnostic branch only. F8 measures repeated stages on the current
+    // visibility buffer with explicit fences. These are elapsed submission +
+    // completion times, not GPU timestamp queries.
+    void profile_shadows(luisa::compute::Stream &stream,const nanite_camera &camera)
+    {
+        if(!settings.sun_enabled||settings.sun_strength<=0.f||_sun_rows!=SUN_SIDE||settings.reflectivity>0.f) {
+            std::fprintf(stderr,"[shadow-profile] Enable Sun, finish its bake, set Reflectivity to zero, then press F8.\n");
+            return;
+        }
+        auto size=_image.size();
+        auto eye=cubemap::f3(camera.position[0],camera.position[1],camera.position[2]);
+        auto f=cubemap::f3(camera.forward[0],camera.forward[1],camera.forward[2]);
+        auto r=cubemap::f3(camera.right[0],camera.right[1],camera.right[2])*(camera.tan_half_fov_y*float(size.x)/float(size.y));
+        auto u=cubemap::f3(camera.up[0],camera.up[1],camera.up[2])*camera.tan_half_fov_y;
+        auto sun=cubemap::f3(settings.sun_color[0],settings.sun_color[1],settings.sun_color[2])*settings.sun_strength;
+        U lights=_light_faces/6u,flags=3u|(lights<<2u)|(_sun_index_side<<8u),model=U(settings.model_materials);
+        auto direct=[&](U active,U sources){
+            stream<<_direct(_image,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,active,_faces,sources,model).dispatch(size);
+        };
+        auto correct=[&](U active){
+            stream<<_shadow_prepare(_shadow_args).dispatch(1u);
+            stream<<_shadow_correct(_image,_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
+                0.f,active,_faces,lights,model).dispatch(_shadow_args,0u,1u);
+        };
+        auto median=[&](auto submit){
+            std::array<double,5> samples{};
+            stream.synchronize();submit();stream.synchronize();
+            for(auto &ms:samples){
+                auto begin=Clock::now();submit();stream.synchronize();
+                ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+            }
+            std::sort(samples.begin(),samples.end());return samples[2];
+        };
+        double no_sun=median([&]{direct(0u,0u);});
+        double unshadowed=median([&]{direct(1u,0u);});
+        double classify=median([&]{stream<<_shadow_reset().dispatch(1u);direct(flags,lights);});
+        U queued=0u;
+        stream<<_shadow_count.copy_to(&queued)<<luisa::compute::synchronize();
+        double trace=median([&]{correct(flags);});
+        std::array<U,PROFILE_SAMPLES> samples{};
+        stream<<_profile_grid(eye,f,r,u,_sun_f,_sun_r,_sun_u,flags).dispatch(PROFILE_SAMPLES);
+        stream<<_profile_cells.copy_to(samples.data())<<luisa::compute::synchronize();
+        U indexed=0u,fallback=0u,empty=0u;
+        for(U v:samples){indexed+=v==1u;fallback+=v==2u;empty+=v==3u;}
+        double bvh=median([&]{correct(flags&255u);});
+        correct(flags);stream.synchronize();
+        _exact_valid=false;_exact_rows=0u;_last_motion=Clock::now();
+        std::fprintf(stderr,"[shadow-profile] %ux%u | emitter sources %u | sun grid %u | groups %zu | grid capacity %u\n",
+            size.x,size.y,lights,_sun_index_side,_geometry.sun_grid.groups.size(),_geometry.sun_grid.capacity);
+        std::fprintf(stderr,"[shadow-profile] emission %.2f ms | unshadowed sun %.2f ms | classify %.2f ms | exact correction %.2f ms | correction BVH only %.2f ms\n",
+            no_sun,unshadowed,classify,trace,bvh);
+        std::fprintf(stderr,"[shadow-profile] ambiguous %u/%zu | sampled complete %u, empty %u, fallback %u (fenced medians; same visibility)\n",
+            queued,size_t(size.x)*size.y,indexed,empty,fallback);
     }
 
     bool render(luisa::compute::Stream &stream,const nanite_camera &camera,bool visibility_changed)
