@@ -587,89 +587,168 @@ namespace cubemap
     // A complete, non-duplicating hierarchy in the sun's orthographic
     // projection. One leaf per original triangle group, not one reference
     // per overlapped tile. All coordinates are conservatively quantized.
-    struct SunTree
+    // Camera-independent front-layer bins. Every resident source triangle
+    // is conservatively projected into the light's image. A whole-cell
+    // covering triangle provides a depth cap: triangles behind that cap
+    // cannot block any receiver in front of it. Unlike the old group grid,
+    // these lists contain actual clipped triangle candidates, not AABBs
+    // for every hidden layer of the scene.
+    struct SunAtlas
     {
-        static constexpr U GROUPS=LANES/8u,LEAF=0x80000000u;
-        struct Group { F3 lo,hi; U key; };
-        struct Projected { U x0,y0,x1,y1,z0,z1,key; };
-        std::vector<Group> groups;
-        Buffer<I4> nodes;
+        static constexpr U SIDE=1024u, MAX_REFS=32u, INCOMPLETE=0x80000000u;
+        struct Projected { double x[3],y[3],z[3],guard,depth_guard; };
+        struct Cell { float upper=INFINITY,lower=INFINITY; U winner=INVALID,slot=INVALID,count=0u; };
+        Buffer<I4> cells;
+        Buffer<luisa::uint2> refs;
         Buffer<F4> rays;
+        nanite_renderer *renderer=nullptr;
         U slots=0u,capacity=0u;
         bool enabled() const { return capacity!=0u; }
-
-        static double project(F3 a,F3 b) {
-            return double(a.x)*b.x+double(a.y)*b.y+double(a.z)*b.z;
-        }
+        static double project(F3 a,F3 b) {return double(a.x)*b.x+double(a.y)*b.y+double(a.z)*b.z;}
         static double extent(F3 axis,F3 half) {
-            return std::abs(double(axis.x))*half.x+std::abs(double(axis.y))*half.y+
-                std::abs(double(axis.z))*half.z;
+            return std::abs(double(axis.x))*half.x+std::abs(double(axis.y))*half.y+std::abs(double(axis.z))*half.z;
         }
-
+        // Sample the signed edge extrema over a square, with a guard for
+        // projection and receiver arithmetic. Reject only a separating
+        // edge. For coverage all three edges must contain the entire tile.
+        template<class F>static void visit(const Projected &t,F fn) {
+            double x0=std::min({t.x[0],t.x[1],t.x[2]}),x1=std::max({t.x[0],t.x[1],t.x[2]});
+            double y0=std::min({t.y[0],t.y[1],t.y[2]}),y1=std::max({t.y[0],t.y[1],t.y[2]});
+            if(x1+t.guard<0.||y1+t.guard<0.||x0-t.guard>SIDE||y0-t.guard>SIDE)return;
+            U lx=U(std::clamp(std::floor(x0-t.guard),0.,double(SIDE-1u))),hx=U(std::clamp(std::floor(x1+t.guard),0.,double(SIDE-1u)));
+            U ly=U(std::clamp(std::floor(y0-t.guard),0.,double(SIDE-1u))),hy=U(std::clamp(std::floor(y1+t.guard),0.,double(SIDE-1u)));
+            double dx=t.x[1]-t.x[0],dy=t.y[1]-t.y[0],ex=t.x[2]-t.x[0],ey=t.y[2]-t.y[0];
+            double area=dx*ey-dy*ex,sign=area<0.?-1.:1.;
+            double global_lo=std::min({t.z[0],t.z[1],t.z[2]})-t.depth_guard;
+            double global_hi=std::max({t.z[0],t.z[1],t.z[2]})+t.depth_guard;
+            // Near edge-on triangles may still block a ray at a shared
+            // edge. Keep their conservative AABB but never certify coverage.
+            bool plane=std::abs(area)>1e-9;
+            double a[3]{},b[3]{},c[3]{},e[3]{};
+            if(plane)for(U i=0;i<3u;++i){
+                U j=(i+1u)%3u;double vx=t.x[j]-t.x[i],vy=t.y[j]-t.y[i];
+                double len=std::hypot(vx,vy);
+                if(len<1e-12){plane=false;break;}
+                a[i]=-vy*sign/len;b[i]=vx*sign/len;c[i]=-a[i]*t.x[i]-b[i]*t.y[i];
+                e[i]=.5*(std::abs(a[i])+std::abs(b[i]));
+            }
+            double zx=0.,zy=0.,zmargin=0.;
+            if(plane){
+                zx=((t.z[1]-t.z[0])*ey-(t.z[2]-t.z[0])*dy)/area;
+                zy=(dx*(t.z[2]-t.z[0])-ex*(t.z[1]-t.z[0]))/area;
+                zmargin=(.5+t.guard)*(std::abs(zx)+std::abs(zy))+t.depth_guard;
+                if(!std::isfinite(zmargin))plane=false;
+            }
+            for(U y=ly;y<=hy;++y)for(U x=lx;x<=hx;++x){
+                bool overlap=true,cover=plane;
+                double cx=double(x)+.5,cy=double(y)+.5;
+                if(plane)for(U k=0;k<3u;++k){
+                    double v=a[k]*cx+b[k]*cy+c[k];
+                    overlap&=v+e[k]>=-t.guard;
+                    cover&=v-e[k]>t.guard;
+                }
+                if(!overlap)continue;
+                double lo=global_lo,hi=global_hi;
+                if(plane){double z=t.z[0]+zx*(cx-t.x[0])+zy*(cy-t.y[0]);
+                    lo=std::max(lo,z-zmargin);hi=std::min(hi,z+zmargin);}
+                fn(y*SIDE+x,std::nextafter(float(lo),-INFINITY),std::nextafter(float(hi),INFINITY),cover);
+            }
+        }
         U build(Stream &stream,F3 probe,F3 half,F3 f,F3 r,F3 u) const
         {
-            if(!enabled()||groups.empty()||groups.size()*2u-1u>capacity)return 0u;
-            double ex=std::max(.001,extent(r,half)*1.01);
-            double ey=std::max(.001,extent(u,half)*1.01);
-            double ez=std::max(.001,extent(f,half)*1.01);
-            auto down=[](double x,double e) {return U(std::clamp(std::floor((x/e*.5+.5)*65535.),0.,65535.));};
-            auto up=[](double x,double e) {return U(std::clamp(std::ceil((x/e*.5+.5)*65535.),0.,65535.));};
-            std::vector<Projected> projected;
-            projected.reserve(groups.size());
-            for(const auto &g:groups) {
-                auto center=(g.lo+g.hi)*.5f-probe,rad=(g.hi-g.lo)*.5f;
-                double guard=8e-6*std::max({1.,double(std::abs(probe.x)),double(std::abs(probe.y)),
-                    double(std::abs(probe.z)),double(std::abs(center.x))+rad.x,
-                    double(std::abs(center.y))+rad.y,double(std::abs(center.z))+rad.z,ex,ey,ez});
-                double x=project(center,r),y=-project(center,u),z=project(center,f);
-                double dx=extent(r,rad)+guard,dy=extent(u,rad)+guard,dz=extent(f,rad)+guard;
-                if(!std::isfinite(x-dx)||!std::isfinite(x+dx)||!std::isfinite(y-dy)||!std::isfinite(y+dy)||
-                    !std::isfinite(z-dz)||!std::isfinite(z+dz))return 0u;
-                projected.push_back({down(x-dx,ex),down(y-dy,ey),up(x+dx,ex),up(y+dy,ey),
-                    down(z-dz,ez),up(z+dz,ez),g.key});
-            }
-            // Escape-link traversal: internal nodes skip their whole subtree
-            // on a miss, leaves advance by one. No stack, sibling rescan,
-            // ray-box divisions, duplicated bins or dense-cell fallback.
-            std::vector<I4> data;
-            data.reserve(projected.size()*2u-1u);
-            auto center=[](const Projected &g,U a){return a==0u?g.x0+g.x1:a==1u?g.y0+g.y1:g.z0+g.z1;};
-            auto visit=[&](auto &&self,size_t first,size_t end)->void {
-                U id=U(data.size());data.emplace_back();
-                U x0=65535u,y0=65535u,x1=0u,y1=0u,z0=65535u;
-                U slot=projected[first].key%slots;
-                std::array<U,3> c0{131070u,131070u,131070u},c1{};
-                for(size_t i=first;i<end;++i){
-                    auto &p=projected[i];
-                    x0=std::min(x0,p.x0);y0=std::min(y0,p.y0);x1=std::max(x1,p.x1);y1=std::max(y1,p.y1);z0=std::min(z0,p.z0);
-                    if(slot!=p.key%slots)slot=INVALID;
-                    for(U k=0;k<3u;++k){U c=center(p,k);c0[k]=std::min(c0[k],c);c1[k]=std::max(c1[k],c);}
-                }
-                U ref;
-                if(end-first==1u)ref=LEAF|projected[first].key;
-                else {
-                    // Split all three projected axes: depth removes whole
-                    // layers in front of/behind a receiver, XY removes rays.
-                    U axis=0u;
-                    for(U k=1u;k<3u;++k)if(c1[k]-c0[k]>c1[axis]-c0[axis])axis=k;
-                    size_t mid=first+(end-first)/2u;
-                    std::nth_element(projected.begin()+first,projected.begin()+mid,projected.begin()+end,
-                        [&](auto &a,auto &b){return center(a,axis)<center(b,axis);});
-                    U left=65535u,right=65535u;
-                    for(size_t i=first;i<mid;++i)left=std::min(left,projected[i].z0);
-                    for(size_t i=mid;i<end;++i)right=std::min(right,projected[i].z0);
-                    // Prefer potential blockers nearer the sun. Order never
-                    // changes the conservative coverage or any-hit result.
-                    if(right<left){self(self,mid,end);self(self,first,mid);}
-                    else {self(self,first,mid);self(self,mid,end);}
-                    ref=U(data.size());
-                }
-                U uniform=slot<65535u?slot+1u:0u;
-                data[id]=luisa::make_uint4(x0|(x1<<16u),y0|(y1<<16u),z0|(uniform<<16u),ref);
+            if(!enabled())return 0u;
+            const auto &binding=*renderer->generation->bindings;
+            const auto &scene=*binding.scene;
+            double ex=std::max(.001,extent(r,half)*1.01),ey=std::max(.001,extent(u,half)*1.01);
+            auto enumerate=[&](auto fn){
+                U cached_page=INVALID,cached_cluster=INVALID;
+                uint64_t visits=0u;
+                std::vector<U> words;
+                std::array<F3,LANES> positions{};
+                for(const auto &d:scene.basic_draws){
+                    if(d.cluster_level||d.instances.empty())continue;
+                    for(U k=0;k<d.cluster_count;++k){
+                        U count=scene.cluster_information(d,k).x;if(!count)continue;if(count>LANES)return false;
+                        auto rec=scene.cluster_record(d,k);
+                        if(cached_page!=rec.x){auto decoded=nanite_detail::decode_geometry_page(scene.pages[rec.x],true);
+                            words.resize(decoded.size()*4u);std::memcpy(words.data(),decoded.data(),words.size()*sizeof(U));
+                            cached_page=rec.x;cached_cluster=INVALID;}
+                        if(cached_cluster!=rec.y){for(U i=0;i<LANES;++i)positions[i]=f3(
+                            std::bit_cast<float>(nanite_packed::decode_channel(words,rec.y,0u,i)),
+                            std::bit_cast<float>(nanite_packed::decode_channel(words,rec.y,1u,i)),
+                            std::bit_cast<float>(nanite_packed::decode_channel(words,rec.y,2u,i)));cached_cluster=rec.y;}
+                        std::array<U,LANES> indices{};
+                        for(U t=0;t<count;++t)indices[t]=nanite_packed::decode_channel(words,rec.y,3u,t);
+                        for(U logical:d.instances){
+                            U slot=binding.vis.physical_instance_slot(logical);if(slot>=slots)return false;
+                            auto a=scene.instance_transform(logical,0u),b=scene.instance_transform(logical,1u),c=scene.instance_transform(logical,2u);
+                            auto ax=f3(a.x,b.x,c.x),ay=f3(a.y,b.y,c.y),az=f3(a.z,b.z,c.z);
+                            double determinant=project(ax,cross_cpu(ay,az));
+                            double scale=std::sqrt(project(ax,ax)*project(ay,ay)*project(az,az));
+                            if(!std::isfinite(determinant)||std::abs(determinant)<=1e-20||std::abs(determinant)<1e-7*scale)return false;
+                            std::array<double,LANES> x{},y{},z{},error{};
+                            for(U i=0;i<LANES;++i){
+                                auto p=positions[i];
+                                // Bound cancellation in affine rows as well as
+                                // world-to-light projection. CPU doubles keep
+                                // the bounds conservative relative to GPU FP32.
+                                double wx=project(xyz(a),p)+a.w,wy=project(xyz(b),p)+b.w,wz=project(xyz(c),p)+c.w;
+                                auto magnitude=[&](F4 row){return std::abs(double(row.x)*p.x)+std::abs(double(row.y)*p.y)+std::abs(double(row.z)*p.z)+std::abs(row.w);};
+                                error[i]=8e-6*std::max({1.,magnitude(a),magnitude(b),magnitude(c),std::abs(double(probe.x)),std::abs(double(probe.y)),std::abs(double(probe.z)),ex,ey});
+                                wx-=probe.x;wy-=probe.y;wz-=probe.z;
+                                auto dot=[&](F3 q){return wx*q.x+wy*q.y+wz*q.z;};
+                                x[i]=(dot(r)/ex*.5+.5)*SIDE;y[i]=(-dot(u)/ey*.5+.5)*SIDE;z[i]=dot(f);
+                            }
+                            for(U t=0;t<count;++t){U v=indices[t],i=v&255u,j=(v>>8u)&255u,l=(v>>16u)&255u;
+                                if(i>=LANES||j>=LANES||l>=LANES)return false;
+                                double guard=std::max({error[i],error[j],error[l]});
+                                Projected tri{{x[i],x[j],x[l]},{y[i],y[j],y[l]},{z[i],z[j],z[l]},
+                                    std::max(1e-5,guard*SIDE/std::min(ex,ey)),guard*3.};
+                                if(!std::isfinite(tri.x[0]+tri.x[1]+tri.x[2]+tri.y[0]+tri.y[1]+tri.y[2]+tri.z[0]+tri.z[1]+tri.z[2]+tri.guard+tri.depth_guard))return false;
+                                double w=std::min(double(SIDE),std::max({tri.x[0],tri.x[1],tri.x[2]})-std::min({tri.x[0],tri.x[1],tri.x[2]})+2.*tri.guard+2.);
+                                double h=std::min(double(SIDE),std::max({tri.y[0],tri.y[1],tri.y[2]})-std::min({tri.y[0],tri.y[1],tri.y[2]})+2.*tri.guard+2.);
+                                visits+=uint64_t(std::ceil(w)*std::ceil(h));if(visits>180000000ull)return false;
+                                fn(tri,(d.first_cluster+k)*LANES+t,slot);
+                            }
+                        }
+                    }
+                }return true;
             };
-            visit(visit,0u,projected.size());
-            stream<<nodes.view(0u,data.size()).copy_from(data.data())<<synchronize();
-            return U(data.size());
+            std::vector<Cell> work(size_t(SIDE)*SIDE);
+            // First determine a proven depth cap plus the conservative
+            // earliest possible blocker for each cell, independent of order.
+            if(!enumerate([&](const Projected &tri,U id,U slot){visit(tri,[&](U i,float lo,float hi,bool cover){
+                auto &cell=work[i];cell.lower=std::min(cell.lower,lo);
+                if(cover&&hi<cell.upper){cell.upper=hi;cell.winner=id;cell.slot=slot;}
+            });}))return 0u;
+            // Count only the visible front layer, not buried geometry.
+            if(!enumerate([&](const Projected &tri,U id,U slot){visit(tri,[&](U i,float lo,float,bool){
+                auto &cell=work[i];if(lo<=cell.upper&&(id!=cell.winner||slot!=cell.slot)&&cell.count<=MAX_REFS)++cell.count;
+            });}))return 0u;
+            std::vector<I4> directory(work.size());std::vector<luisa::uint2> data;
+            data.reserve(capacity);
+            // Prefer short complete lists first. Overflowing cells may
+            // still retain their covering triangle. When
+            // the global entry budget is exhausted.
+            for(U i=0;i<work.size();++i){auto &c=work[i];directory[i]=luisa::make_uint4(0u,INCOMPLETE,std::bit_cast<U>(c.upper),std::bit_cast<U>(c.lower));}
+            for(U count=0;count<=MAX_REFS;++count)for(U i=0;i<work.size();++i){
+                auto &c=work[i];if(c.count!=count||(directory[i].y&INCOMPLETE)==0u)continue;
+                U n=count+U(c.winner!=INVALID);
+                if(data.size()+n>capacity)continue;
+                auto &d=directory[i];d.x=U(data.size());d.y=n;
+                data.resize(data.size()+n);if(c.winner!=INVALID)data[d.x]=luisa::make_uint2(c.winner,c.slot);
+                c.count=U(c.winner!=INVALID);
+            }
+            // Incomplete cells can still certify a blocker through the
+            // covering triangle. They never certify clear on a missed list.
+            for(U i=0;i<work.size();++i){auto &c=work[i];auto &d=directory[i];if((d.y&INCOMPLETE)&&c.winner!=INVALID&&data.size()<capacity){
+                d.x=U(data.size());d.y=INCOMPLETE|1u;data.push_back(luisa::make_uint2(c.winner,c.slot));}}
+            if(!enumerate([&](const Projected &tri,U id,U slot){visit(tri,[&](U i,float lo,float,bool){
+                auto &c=work[i];auto &d=directory[i];if((d.y&INCOMPLETE)==0u&&lo<=c.upper&&(id!=c.winner||slot!=c.slot)&&c.count<d.y){data[d.x+c.count++]=luisa::make_uint2(id,slot);}
+            });}))return 0u;
+            for(U i=0;i<work.size();++i)if(!(directory[i].y&INCOMPLETE)&&work[i].count!=directory[i].y)directory[i].y=INCOMPLETE;
+            stream<<cells.copy_from(directory.data());if(!data.empty())stream<<refs.view(0u,data.size()).copy_from(data.data());stream<<synchronize();
+            return 1u;
         }
     };
 
@@ -690,7 +769,7 @@ namespace cubemap
         Buffer<U> shadow_offsets;
         Buffer<I4> shadow_positions;
         bool shadow_cached=false,shadow_complete=false;
-        SunTree sun_tree;
+        SunAtlas sun_atlas;
         U root = 0u;
         F3 lo, hi;
         std::array<Light, 4> lights{};
@@ -1075,76 +1154,27 @@ namespace cubemap
                 if(it!=wide_roots.end()&&*it==leaf.w)
                     leaf.x=reflection_roots[size_t(it-wide_roots.begin())];
             }
-            // Retain only small CPU bounds and encoded leaf/group/slot
-            // identities. Packed vertices remain owned by Nanite.
+            // The atlas replaces the light-space tree. Its directory and
+            // compact front-layer list share a fixed geometry budget.
             uint64_t spend=bytes();
-            uint64_t index_budget=std::min<uint64_t>(20u*1048576u,
-                spare>spend?(spare-spend)/6u:0u);
-            uint64_t slots=binding.vis.transforms.size()/3u;
-            uint64_t ray_bytes=slots*6u*sizeof(F4);
-            if(index_budget>=ray_bytes+1048576u && slots && slots<=INVALID/6u &&
-                uint64_t(wide_leaves.size())*SunTree::GROUPS<=uint64_t(SunTree::LEAF-1u)/slots) {
-                sun_tree.slots=U(slots);
-                bool complete=true;
-                const size_t max_groups=std::min<size_t>(32u*1048576u/sizeof(SunTree::Group),
-                    size_t((index_budget-ray_bytes)/sizeof(I4)+1u)/2u);
-                for(size_t i=0u;i<source_draws.size()&&complete;++i) {
-                    const auto &source=scene.basic_draws[source_draws[i]];
-                    for(U logical:source.instances) {
-                        U slot=binding.vis.physical_instance_slot(logical);
-                        if(slot>=slots){complete=false;break;}
-                        auto a=scene.instance_transform(logical,0u),b=scene.instance_transform(logical,1u),
-                            c=scene.instance_transform(logical,2u);
-                        auto append=[&](F3 lo,F3 hi,U leaf,U group) {
-                            if(sun_tree.groups.size()>=max_groups){complete=false;return;}
-                            if(sun_tree.groups.size()==sun_tree.groups.capacity())
-                                sun_tree.groups.reserve(std::min(max_groups,std::max<size_t>(1024u,sun_tree.groups.capacity()*2u)));
-                            auto center=(lo+hi)*.5f,rad=(hi-lo)*.5f;
-                            auto p=f3(dot_cpu(xyz(a),center)+a.w,dot_cpu(xyz(b),center)+b.w,dot_cpu(xyz(c),center)+c.w);
-                            auto e=f3(float(SunTree::extent(xyz(a),rad)),float(SunTree::extent(xyz(b),rad)),
-                                float(SunTree::extent(xyz(c),rad)));
-                            auto bound=padded(p-e,p+e,0u,0u,0u);
-                            U key=(leaf*SunTree::GROUPS+group)*sun_tree.slots+slot;
-                            sun_tree.groups.push_back({bound.lo,bound.hi,key});
-                        };
-                        auto visit=[&](auto &&self,U node)->void {
-                            if(!complete)return;
-                            auto refs=wide_children[node];
-                            for(U k=0u;k<4u&&complete;++k) {
-                                U ref=refs[k];
-                                if(ref==INVALID)continue;
-                                if((ref&LEAF_BIT)==0u){self(self,ref);continue;}
-                                U id=ref&~LEAF_BIT;
-                                auto leaf=wide_leaves[id];
-                                if(leaf.w!=INVALID) {
-                                    U n=(leaf.z+TRIANGLES_PER_BOX-1u)/TRIANGLES_PER_BOX;
-                                    for(U g=0u;g<n&&complete;++g)
-                                        append(xyz(triangle_boxes[leaf.w+g*2u]),xyz(triangle_boxes[leaf.w+g*2u+1u]),id,g);
-                                } else {
-                                    F3 lo=f3(wide_boxes[node*6u][k],wide_boxes[node*6u+1u][k],wide_boxes[node*6u+2u][k]);
-                                    F3 hi=f3(wide_boxes[node*6u+3u][k],wide_boxes[node*6u+4u][k],wide_boxes[node*6u+5u][k]);
-                                    append(lo,hi,id,0u);
-                                }
-                            }
-                        };
-                        visit(visit,wide_roots[i]);
-                        if(!complete)break;
-                    }
-                }
-                if(complete&&!sun_tree.groups.empty()) {
-                    sun_tree.capacity=U(sun_tree.groups.size()*2u-1u);
-                    sun_tree.nodes=gpu.create_buffer<I4>(sun_tree.capacity);
-                    sun_tree.rays=gpu.create_buffer<F4>(size_t(slots)*6u);
-                } else std::vector<SunTree::Group>().swap(sun_tree.groups);
+            uint64_t atlas_budget=std::min<uint64_t>(48u*1048576u,spare>spend?(spare-spend)/3u:0u);
+            uint64_t slots=binding.vis.transforms.size()/3u,ray_bytes=slots*6u*sizeof(F4);
+            constexpr uint64_t directory_bytes=uint64_t(SunAtlas::SIDE)*SunAtlas::SIDE*sizeof(I4);
+            if(slots&&slots<=INVALID/6u&&atlas_budget>directory_bytes+ray_bytes+4u*1048576u){
+                sun_atlas.renderer=renderer;sun_atlas.slots=U(slots);
+                sun_atlas.capacity=U((atlas_budget-directory_bytes-ray_bytes)/sizeof(luisa::uint2));
+                sun_atlas.cells=gpu.create_buffer<I4>(size_t(SunAtlas::SIDE)*SunAtlas::SIDE);
+                sun_atlas.refs=gpu.create_buffer<luisa::uint2>(sun_atlas.capacity);
+                sun_atlas.rays=gpu.create_buffer<F4>(size_t(slots)*6u);
             }
             // The hot any-hit kernel needs only three coordinates and the
             // local triangle indices. Cache frequent source clusters first,
             // not the full Nanite LOD archive. All words are exactly decoded
             // from the resident source; partial caches retain packed fallback.
             const auto buffer_info=nanite_get_buffers(renderer);
-            uint64_t cache_budget=std::min<uint64_t>(24u*1048576u,spare/8u);
+            uint64_t cache_budget=std::min<uint64_t>(16u*1048576u,spare/8u);
             uint64_t directory=uint64_t(buffer_info.cluster_capacity)*sizeof(U);
-            if(sun_tree.enabled()&&buffer_info.packed_pages&&directory<cache_budget) {
+            if(sun_atlas.enabled()&&buffer_info.packed_pages&&directory<cache_budget) {
                 size_t capacity=size_t((cache_budget-directory)/sizeof(I4));
                 std::vector<U> offsets(buffer_info.cluster_capacity,INVALID);
                 std::vector<I4> decoded;
@@ -1289,25 +1319,25 @@ namespace cubemap
         const Decoder &decoder;
         const Geometry &geometry;
 
-        template<typename F>
-        void cached_sun_ray(Float3 origin,UInt slot,F test) const
+        UInt sun_certificate(UInt4 entry,UInt receiver,UInt instance,Float min_t,Float self_min_t,Float depth) const
         {
-            UInt at=slot*6u;
-            auto dir=geometry.sun_tree.rays->read(at+3u);
-            if_(dir.w!=0.f,[&]{
-                auto a=geometry.sun_tree.rays->read(at),b=geometry.sun_tree.rays->read(at+1u),
-                    c=geometry.sun_tree.rays->read(at+2u);
-                auto p=origin-make_float3(a.w,b.w,c.w);
-                auto o=make_float3(dot(a.xyz(),p),dot(b.xyz(),p),dot(c.xyz(),p))*dir.w;
-                auto inv=geometry.sun_tree.rays->read(at+4u),shear=geometry.sun_tree.rays->read(at+5u);
-                test(Ray(o,dir.xyz(),inv.xyz(),as<U>(inv.w),shear.xyz()));
-            });
+            UInt result=2u;
+            if_(depth-min_t<=as<float>(entry.w),[&]{result=1u;}).else_([&]{
+                if_(((entry.y&~SunAtlas::INCOMPLETE)!=0u)&(as<float>(entry.z)<1e30f),[&]{
+                    auto first=geometry.sun_atlas.refs->read(entry.x);
+                    if_(((first.x!=receiver)|(first.y!=instance))&
+                        (depth-ite(first.y==instance,self_min_t,min_t)>as<float>(entry.z)),[&]{result=0u;});
+                });
+            });return result;
         }
 
-        Hit sun_any(Float3 origin,Float limit,UInt receiver,UInt instance,UInt2 hint,
-            Float min_t,Float self_min_t,UInt4 query,UInt count) const
+        // Returns 0 = blocked, 1 = definitely clear, 2 = requires the
+        // ordinary exact BVH. An incomplete list can prove a hit but never
+        // a miss. Keep expensive fallback out of the ray-only shader.
+        UInt sun_cell(Float3 origin,UInt receiver,UInt instance,Float min_t,Float self_min_t,
+            UInt cell,Float depth) const
         {
-            Hit hit{UInt(INVALID),UInt(INVALID),limit};
+            Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
             auto triangle=[&](const Ray &ray,const Vertices &v,UInt id,UInt slot){
                 Float t=ray.intersect(v,hit.distance);
                 if_((t<hit.distance)&(t>ite(slot==instance,self_min_t,min_t)),[&]{hit.id=id;hit.instance=slot;hit.distance=t;});
@@ -1339,57 +1369,37 @@ namespace cubemap
                     else {if_(base!=INVALID,[&]{cached();}).else_([&]{packed();});}
                 } else packed();
             };
-            if_((hint.x!=INVALID)&((hint.x!=receiver)|(hint.y!=instance)),[&]{
-                // The hint must identify a resident triangle. A skipped or
-                // missed hint is never used as proof of light.
-                decoder.triangle(hint.x,hint.y,[&](const Cluster &,UInt local,UInt){
-                    cached_sun_ray(origin,hint.y,[&](const Ray &ray){range(ray,hint.x/LANES,local,local+1u,hint.y);});
+            UInt result=2u;
+            if_(cell!=INVALID,[&]{
+                auto entry=geometry.sun_atlas.cells->read(cell);
+                Float upper=as<float>(entry.z);
+                UInt count=entry.y&~SunAtlas::INCOMPLETE;
+                Bool complete=(entry.y&SunAtlas::INCOMPLETE)==0u;
+                result=sun_certificate(entry,receiver,instance,min_t,self_min_t,depth);
+                if_(result==2u,[&]{
+                        UInt last_slot=INVALID,axes=0u;
+                        Bool valid=false;
+                        Float3 o=make_float3(0.f),d=make_float3(0.f),inv=make_float3(0.f),shear=make_float3(0.f);
+                        for(auto k:dynamic_range(count)){
+                            auto ref=geometry.sun_atlas.refs->read(entry.x+k);
+                            if_((ref.x!=receiver)|(ref.y!=instance),[&]{
+                                if_(ref.y!=last_slot,[&]{
+                                    last_slot=ref.y;UInt at=ref.y*6u;
+                                    auto direction=geometry.sun_atlas.rays->read(at+3u);valid=direction.w!=0.f;
+                                    if_(valid,[&]{
+                                        auto a=geometry.sun_atlas.rays->read(at),b=geometry.sun_atlas.rays->read(at+1u),c=geometry.sun_atlas.rays->read(at+2u);
+                                        auto p=origin-make_float3(a.w,b.w,c.w);
+                                        o=make_float3(dot(a.xyz(),p),dot(b.xyz(),p),dot(c.xyz(),p))*direction.w;d=direction.xyz();
+                                        auto packed=geometry.sun_atlas.rays->read(at+4u);inv=packed.xyz();axes=as<U>(packed.w);shear=geometry.sun_atlas.rays->read(at+5u).xyz();
+                                    });
+                                });
+                                if_(valid,[&]{Ray ray(o,d,inv,axes,shear);range(ray,ref.x/LANES,ref.x%LANES,ref.x%LANES+1u,ref.y);});
+                            });
+                            if_(hit.id!=INVALID,[&]{break_();});
+                        }
+                        if_(hit.id!=INVALID,[&]{result=0u;}).else_([&]{if_(complete&(depth-min_t<=upper),[&]{result=1u;});});
                 });
-            });
-            UInt node=0u,last_slot=INVALID,axes=0u;
-            Bool valid_ray=false;
-            Float3 o=make_float3(0.f),d=make_float3(0.f),inv=make_float3(0.f),shear=make_float3(0.f);
-            loop([&]{
-                if_((node>=count)|(hit.id!=INVALID),[&]{break_();});
-                auto entry=geometry.sun_tree.nodes->read(node);
-                Bool leaf=(entry.w&SunTree::LEAF)!=0u;
-                UInt slot_code=entry.z>>16u;
-                UInt cutoff=ite((slot_code!=0u)&(slot_code-1u==instance),query.w,query.z);
-                Bool eligible=(query.x>=(entry.x&65535u))&(query.x<=(entry.x>>16u))&
-                    (query.y>=(entry.y&65535u))&(query.y<=(entry.y>>16u))&((entry.z&65535u)<=cutoff);
-                if_(leaf&eligible,[&]{
-                    UInt key=entry.w&~SunTree::LEAF,slot=key%geometry.sun_tree.slots;
-                    key=key/geometry.sun_tree.slots;
-                    UInt group=key%SunTree::GROUPS;
-                    auto meta=geometry.leaves->read(key/SunTree::GROUPS);
-                    if_(slot!=last_slot,[&]{
-                        last_slot=slot;
-                        UInt at=slot*6u;
-                        auto dir=geometry.sun_tree.rays->read(at+3u);
-                        valid_ray=dir.w!=0.f;
-                        if_(valid_ray,[&]{
-                            auto a=geometry.sun_tree.rays->read(at),b=geometry.sun_tree.rays->read(at+1u),c=geometry.sun_tree.rays->read(at+2u);
-                            auto p=origin-make_float3(a.w,b.w,c.w);
-                            o=make_float3(dot(a.xyz(),p),dot(b.xyz(),p),dot(c.xyz(),p))*dir.w;d=dir.xyz();
-                            auto packed=geometry.sun_tree.rays->read(at+4u);
-                            inv=packed.xyz();axes=as<U>(packed.w);shear=geometry.sun_tree.rays->read(at+5u).xyz();
-                        });
-                    });
-                    if_(valid_ray,[&]{
-                        Ray ray(o,d,inv,axes,shear);
-                        Bool intersects=true;
-                        UInt first=0u,end=meta.z;
-                        if_(meta.w!=INVALID,[&]{
-                            UInt at=meta.w+group*2u;
-                            intersects=ray.box(geometry.triangle_bounds->read(at).xyz(),geometry.triangle_bounds->read(at+1u).xyz(),hit.distance);
-                            first=group*Geometry::TRIANGLES_PER_BOX;end=min(first+Geometry::TRIANGLES_PER_BOX,meta.z);
-                        });
-                        if_(intersects,[&]{range(ray,meta.y,first,end,slot);});
-                    });
-                });
-                node=ite(leaf|eligible,node+1u,entry.w);
-            });
-            return hit;
+            });return result;
         }
 
         // Parent-threaded BVH4 traversal: no per-ray traversal array and
@@ -1708,8 +1718,8 @@ private:
     luisa::compute::Shader2D<> _publish;
     luisa::compute::Event _done;
     bool _inflight=false, _exact_valid=false, _turn=false;
-    bool _sun_index_pending=true;
-    U _sun_index_nodes=0u;
+    bool _sun_atlas_pending=true;
+    U _sun_atlas_ready=0u;
     U _faces=0u, _light_faces=0u, _cube_row=0u, _cube_atlas=INVALID;
     U _sun_rows=0u, _exact_rows=0u, _sun_slots=0u;
     F3 _probe, _sun_f{}, _sun_r{}, _sun_u{};
@@ -1816,28 +1826,24 @@ private:
         return hint;
     }
 
-    luisa::compute::UInt4 sun_query(luisa::compute::Float3 origin,const Lighting &light,
-        luisa::compute::Float min_t,luisa::compute::Float self_min_t) const
+    luisa::compute::UInt2 sun_query(luisa::compute::Float3 origin,const Lighting &light) const
     {
         using namespace luisa::compute;
         auto p=origin-cubemap::constant(_probe);
         auto uv=make_float2(dot(p,light.r),-dot(p,light.u))/sun_extent(light.r,light.u);
-        // Both receiver and caster bounds use the same saturating mapping.
-        // Outside coordinates may admit extra edge candidates, never omit one.
-        auto q=cast<luisa::uint2>(floor(clamp(uv*.5f+.5f,make_float2(0.f),make_float2(1.f))*65535.f));
-        auto half=cubemap::constant((_geometry.hi-_geometry.lo)*.5f);
-        Float ez=max(.001f,dot(abs(light.f),half)*1.01f);
-        Float z=dot(p,light.f);
-        auto depth=[&](Float tolerance){
-            return cast<U>(ceil(clamp(((z-tolerance)/ez)*.5f+.5f,0.f,1.f)*65535.f))+2u;
-        };
-        return make_uint4(q.x,q.y,depth(min_t),depth(self_min_t));
+        auto xy=floor((uv*.5f+.5f)*float(cubemap::SunAtlas::SIDE));
+        UInt cell=INVALID;
+        if_((xy.x>=0.f)&(xy.y>=0.f)&(xy.x<float(cubemap::SunAtlas::SIDE))&(xy.y<float(cubemap::SunAtlas::SIDE)),[&]{
+            cell=cast<U>(xy.y)*cubemap::SunAtlas::SIDE+cast<U>(xy.x);
+        });
+        return make_uint2(cell,as<U>(dot(p,light.f)));
     }
 
     enum class ShadowQuality { Map, Classify, Hybrid, Exact };
     struct ShadowWork {
-        luisa::compute::Bool sun=false,emitter=false;
-        luisa::compute::Float3 lit_direct=luisa::compute::make_float3(0.f);
+        luisa::compute::Bool sun=false,emitter=false,bounds_valid=true;
+        luisa::compute::Float3 lit_direct=luisa::compute::make_float3(0.f),
+            upper_direct=luisa::compute::make_float3(0.f),lit_upper_direct=luisa::compute::make_float3(0.f);
         luisa::compute::UInt4 receiver=luisa::compute::make_uint4(0u),interval=luisa::compute::make_uint4(0u);
         luisa::compute::Float4 lit=luisa::compute::make_float4(0.f),shaded=luisa::compute::make_float4(0.f);
     };
@@ -1880,12 +1886,12 @@ private:
         using namespace luisa::compute;
         Float visible=1.f;
         auto ordinary=[&]{visible=shadow_ray<ManyHints>(surface,-light.f,Float(1e30f),hint,ids,slots);};
-        if(_geometry.sun_tree.enabled()) {
+        if(_geometry.sun_atlas.enabled()) {
             if_((light.flags>>8u)!=0u,[&]{
                 Float eps=shadow_epsilon(surface),self_min=eps+surface.lod_error/max(dot(surface.geometric,-light.f),.001f);
-                auto hit=_tracer.sun_any(surface.position,Float(1e30f),surface.id,surface.instance,hint,eps,self_min,
-                    sun_query(surface.position,light,eps,self_min),light.flags>>8u);
-                visible=ite(hit.id==INVALID,1.f,0.f);
+                auto query=sun_query(surface.position,light);
+                UInt result=_tracer.sun_cell(surface.position,surface.id,surface.instance,eps,self_min,query.x,as<float>(query.y));
+                if_(result==2u,[&]{ordinary();}).else_([&]{visible=cast<float>(result);});
             }).else_([&]{ordinary();});
         } else ordinary();
         return visible;
@@ -1906,7 +1912,7 @@ private:
     }
 
     template<ShadowQuality Quality>
-    luisa::compute::Float sun_visibility(const cubemap::Surface &surface,const Lighting &light,luisa::compute::Bool *uncertain=nullptr)
+    luisa::compute::Float sun_map_visibility(const cubemap::Surface &surface,const Lighting &light,luisa::compute::Bool *uncertain=nullptr)
     {
         using namespace luisa::compute;
         auto p=surface.position,n=surface.geometric;
@@ -1972,6 +1978,23 @@ private:
     }
 
     template<ShadowQuality Quality>
+    luisa::compute::Float sun_visibility(const cubemap::Surface &surface,const Lighting &light,luisa::compute::Bool *uncertain=nullptr)
+    {
+        using namespace luisa::compute;
+        Float visibility=1.f;UInt certified=2u;
+        if(_geometry.sun_atlas.enabled())if_((light.flags>>8u)!=0u,[&]{
+            auto q=sun_query(surface.position,light);
+            if_(q.x!=INVALID,[&]{
+                Float eps=shadow_epsilon(surface),self_min=eps+surface.lod_error/max(dot(surface.geometric,-light.f),.001f);
+                certified=_tracer.sun_certificate(_geometry.sun_atlas.cells->read(q.x),surface.id,surface.instance,eps,self_min,as<float>(q.y));
+            });
+        });
+        if_(certified==2u,[&]{visibility=sun_map_visibility<Quality>(surface,light,uncertain);})
+            .else_([&]{visibility=cast<float>(certified);});
+        return visibility;
+    }
+
+    template<ShadowQuality Quality>
     luisa::compute::Float source_visibility(const cubemap::Surface &surface,luisa::compute::Float3 source,luisa::compute::UInt index,luisa::compute::Bool *uncertain=nullptr)
     {
         using namespace luisa::compute;
@@ -2024,7 +2047,7 @@ private:
     {
         using namespace luisa::compute;
         auto mat=surface.material_data;
-        Float3 incoming=make_float3(0.f),lit_incoming=make_float3(0.f);
+        Float3 incoming=make_float3(0.f),lit_incoming=make_float3(0.f),upper=make_float3(0.f),lit_upper=make_float3(0.f);
         if_((lights.flags&1u)!=0u,[&]{
             Float cosine=max(dot(surface.normal,-lights.f),0.f);
             if_((cosine>0.f)&(dot(surface.geometric,-lights.f)>0.f),[&]{
@@ -2036,6 +2059,7 @@ private:
                     if_(work->sun,[&]{lit_incoming=lights.sun*(cosine/cubemap::PI);visibility=0.f;});
                 } else if_((lights.flags&2u)!=0u,[&]{visibility=sun_visibility<Quality>(surface,lights);});
                 incoming+=lights.sun*(cosine*visibility/cubemap::PI);
+                if constexpr(Quality==ShadowQuality::Classify){upper=incoming;lit_upper=lit_incoming;}
             });
         });
         if(_geometry.light_count) {
@@ -2052,15 +2076,21 @@ private:
                 if_((d2>_bias*_bias)&(nd>0.f)&(gd>0.f),[&]{
                     Float sd=abs(dot(normals[k],d));
                     Float vis=1.f;
+                    Bool emitter_uncertain=false;
                     if constexpr(Quality==ShadowQuality::Exact) {
                         Float dist=sqrt(d2);
                         vis=shadow_ray(surface,d/dist,dist,source_hint(-d,k,lights.flags));
                     } else if constexpr(Quality==ShadowQuality::Classify) {
-                        vis=source_visibility<Quality>(surface,source,k,&work->emitter);
+                        vis=source_visibility<Quality>(surface,source,k,&emitter_uncertain);
+                        if_(emitter_uncertain,[&]{vis=0.f;work->emitter=true;});
                     } else vis=source_visibility<Quality>(surface,source,k);
                     auto term=flux[k]*(nd*sd*vis/(d2*cubemap::PI*max(d2+areas[k]/cubemap::PI,_bias*_bias)));
                     incoming+=term;
-                    if constexpr(Quality==ShadowQuality::Classify)if_(work->sun,[&]{lit_incoming+=term;});
+                    if constexpr(Quality==ShadowQuality::Classify){
+                        auto high=flux[k]*(nd*sd*ite(emitter_uncertain,1.f,vis)/(d2*cubemap::PI*max(d2+areas[k]/cubemap::PI,_bias*_bias)));
+                        upper+=high;
+                        if_(work->sun,[&]{lit_incoming+=term;lit_upper+=high;});
+                    }
                 });
             }
         }
@@ -2068,10 +2098,17 @@ private:
         Bool lit=(incoming.x>0.f)|(incoming.y>0.f)|(incoming.z>0.f);
         if constexpr(Quality==ShadowQuality::Classify) {
             Bool alt=work->sun&((lit_incoming.x>0.f)|(lit_incoming.y>0.f)|(lit_incoming.z>0.f));
-            if_(!work->emitter&(lit|alt),[&]{
+            if_(lit|alt|work->emitter,[&]{
                 auto color=_materials.color(surface,mat,lights.model,_decoder);
                 if_(lit,[&]{result=color*incoming;});
                 if_(alt,[&]{work->lit_direct=cubemap::safe_rgb(color*lit_incoming);});
+                if_(work->emitter,[&]{
+                    auto high=color*upper;auto high_lit=color*lit_upper;
+                    for(U k=0;k<3u;++k)work->bounds_valid=work->bounds_valid&cubemap::finite(high[k])&cubemap::finite(high_lit[k])&
+                        cubemap::finite(color[k])&(color[k]>=0.f)&(upper[k]>=incoming[k]);
+                    work->upper_direct=cubemap::safe_rgb(high);
+                    if_(work->sun,[&]{work->lit_upper_direct=cubemap::safe_rgb(high_lit);});
+                });
             });
         } else if_(lit,[&]{result=_materials.color(surface,mat,lights.model,_decoder)*incoming;});
         return cubemap::safe_rgb(result);
@@ -2120,13 +2157,27 @@ private:
         return mirror+(1.f-mirror)*x2*x2*x;
     }
 
+    static luisa::compute::Bool same_display_bytes(luisa::compute::Float3 a,luisa::compute::Float3 b)
+    {
+        using namespace luisa::compute;
+        auto lo=cubemap::display_color(a).xyz()*255.f,hi=cubemap::display_color(b).xyz()*255.f;
+        // Both monotonic endpoints must be in the same safely interior
+        // half-byte interval. This is stronger than the UNORM rounding
+        // requirement and does not rely on implementation-specific ties.
+        auto minimum=min(lo,hi),maximum=max(lo,hi);
+        auto x=floor(minimum*2.f),y=floor(maximum*2.f);
+        Bool safe=true;
+        for(U k=0;k<3u;++k)safe=safe&((lo[k]==hi[k])|((x[k]==y[k])&((minimum[k]*2.f-x[k])>1e-3f)&((x[k]+1.f-maximum[k]*2.f)>1e-3f)));
+        return safe;
+    }
+
     template<bool Reflective=true,bool Interactive=false,ShadowQuality Quality=ShadowQuality::Hybrid,typename Reflect>
     void shade(luisa::compute::ImageFloat &output,luisa::compute::UInt2 xy,luisa::compute::Float3 eye,
         luisa::compute::Float3 f,luisa::compute::Float3 r,luisa::compute::Float3 u,
         luisa::compute::Float mirror,const Lighting &lights,Reflect reflect,ShadowWork *work=nullptr)
     {
         using namespace luisa::compute;
-        Float3 rgb=make_float3(0.f),lit_rgb=make_float3(0.f);
+        Float3 rgb=make_float3(0.f),lit_rgb=make_float3(0.f),upper_rgb=make_float3(0.f),lit_upper_rgb=make_float3(0.f);
         Bool need_normal=((lights.flags&1u)!=0u)|(lights.lights!=0u);
         if constexpr(Reflective)need_normal=need_normal|(mirror>0.f);
         _decoder.primary(xy,eye,f,r,u,_materials.data,_materials.count,lights.model,need_normal,[&](const cubemap::Surface &s,Float3 ray,Float z){
@@ -2137,8 +2188,8 @@ private:
             rgb=emission+direct;
             Bool reflect_pixel=mirror>0.f;
             if constexpr(Quality==ShadowQuality::Classify) {
-                reflect_pixel=reflect_pixel&!work->emitter;
-                if_(work->sun&!work->emitter,[&]{
+                if_(work->emitter,[&]{upper_rgb=emission+work->upper_direct;lit_upper_rgb=emission+work->lit_upper_direct;});
+                if_(work->sun,[&]{
                     lit_rgb=emission+work->lit_direct;
                     Float eps=shadow_epsilon(s),self_min=eps+s.lod_error/max(dot(s.geometric,-lights.f),.001f);
                     work->receiver=make_uint4(as<U>(s.position.x),as<U>(s.position.y),as<U>(s.position.z),s.id);
@@ -2158,15 +2209,24 @@ private:
                     }).else_([&]{fresnel=0.f;});
                 }else reflected=reflect(s,ray,z);
                 rgb=emission+direct*(1.f-fresnel)+reflected*fresnel;
-                if constexpr(Quality==ShadowQuality::Classify)if_(work->sun,[&]{
-                    lit_rgb=emission+work->lit_direct*(1.f-fresnel)+reflected*fresnel;
-                });
+                if constexpr(Quality==ShadowQuality::Classify){
+                    if_(work->sun,[&]{lit_rgb=emission+work->lit_direct*(1.f-fresnel)+reflected*fresnel;});
+                    if_(work->emitter,[&]{
+                        upper_rgb=emission+work->upper_direct*(1.f-fresnel)+reflected*fresnel;
+                        lit_upper_rgb=emission+work->lit_upper_direct*(1.f-fresnel)+reflected*fresnel;
+                    });
+                }
             });
         });
         // All ordinary pixels are final. For a directional-only ambiguous
         // receiver the two colors differ solely by the exact binary sun
         // visibility. Keep emitter ambiguity on the original exact path.
         if constexpr(Quality==ShadowQuality::Classify) {
+            if_(work->emitter,[&]{
+                Bool harmless=work->bounds_valid&same_display_bytes(rgb,upper_rgb);
+                if_(work->sun,[&]{harmless=harmless&same_display_bytes(lit_rgb,lit_upper_rgb);});
+                work->emitter=!harmless;
+            });
             if_(!work->emitter,[&]{
                 if_(work->sun,[&]{work->shaded=cubemap::display_color(rgb);work->lit=cubemap::display_color(lit_rgb);})
                     .else_([&]{output.write(xy,cubemap::display_color(rgb));});
@@ -2249,7 +2309,7 @@ private:
     void shaders(luisa::compute::Device &gpu)
     {
         using namespace luisa::compute;
-        if(_geometry.sun_tree.enabled()) _prepare_sun_rays=gpu.compile<1>([&](Float3 direction){
+        if(_geometry.sun_atlas.enabled()) _prepare_sun_rays=gpu.compile<1>([&](Float3 direction){
             UInt slot=dispatch_id().x,at=slot*6u;
             auto m=_decoder.transform(slot);
             Float inv=0.f;
@@ -2261,12 +2321,12 @@ private:
                 reciprocal=ray.inverse;shear=make_float3(ray.sx,ray.sy,ray.sz);
                 axes=ray.x|(ray.y<<2u)|(ray.z<<4u);
             });
-            _geometry.sun_tree.rays->write(at,make_float4(m.x,m.a.w));
-            _geometry.sun_tree.rays->write(at+1u,make_float4(m.y,m.b.w));
-            _geometry.sun_tree.rays->write(at+2u,make_float4(m.z,m.c.w));
-            _geometry.sun_tree.rays->write(at+3u,make_float4(d,inv));
-            _geometry.sun_tree.rays->write(at+4u,make_float4(reciprocal,as<float>(axes)));
-            _geometry.sun_tree.rays->write(at+5u,make_float4(shear,0.f));
+            _geometry.sun_atlas.rays->write(at,make_float4(m.x,m.a.w));
+            _geometry.sun_atlas.rays->write(at+1u,make_float4(m.y,m.b.w));
+            _geometry.sun_atlas.rays->write(at+2u,make_float4(m.z,m.c.w));
+            _geometry.sun_atlas.rays->write(at+3u,make_float4(d,inv));
+            _geometry.sun_atlas.rays->write(at+4u,make_float4(reciprocal,as<float>(axes)));
+            _geometry.sun_atlas.rays->write(at+5u,make_float4(shear,0.f));
         });
         _capture=gpu.compile<2>([&](Float3 eye,Float3 f,Float3 r,Float3 u,UInt atlas,UInt face,UInt row){
             auto xy=dispatch_id().xy()+make_uint2(0u,row);
@@ -2352,12 +2412,15 @@ private:
                 auto origin=make_float3(as<float>(a.x),as<float>(a.y),as<float>(a.z));
                 Float eps=as<float>(b.x),self_min=as<float>(b.y);
                 Lighting light{make_float3(0.f),sf,sr,su,flags,0u,0u,Bool(false)};
-                auto hint=sun_hint(origin,light);
-                auto hit=_tracer.sun_any(origin,Float(1e30f),a.w,b.z,hint,eps,self_min,
-                    sun_query(origin,light,eps,self_min),flags>>8u);
-                auto color=_sun_records->read(at+ite(hit.id==INVALID,2u,3u));
-                auto xy=make_uint2(b.w%_decoder.buffers.width,b.w/_decoder.buffers.width);
-                output.write(xy,make_float4(as<float>(color.x),as<float>(color.y),as<float>(color.z),as<float>(color.w)));
+                auto query=sun_query(origin,light);
+                UInt result=_tracer.sun_cell(origin,a.w,b.z,eps,self_min,query.x,as<float>(query.y));
+                if_(result==2u,[&]{
+                    UInt slot=reserve_shadow(0u,coalesce);_shadow_pixels->write(slot,b.w|0x80000000u);
+                }).else_([&]{
+                    auto color=_sun_records->read(at+ite(result==1u,2u,3u));
+                    auto xy=make_uint2(b.w%_decoder.buffers.width,b.w/_decoder.buffers.width);
+                    output.write(xy,make_float4(as<float>(color.x),as<float>(color.y),as<float>(color.z),as<float>(color.w)));
+                });
             });
         });
         _direct=gpu.compile<2>([&](ImageFloat output,Float3 eye,Float3 f,Float3 r,Float3 u,
@@ -2401,9 +2464,10 @@ private:
             set_block_size(64u);
             UInt lane=dispatch_id().x;
             if_(lane<_shadow_count->read(0u),[&]{
-                UInt pixel=_shadow_pixels->read(lane);
+                UInt queued=_shadow_pixels->read(lane),pixel=queued&0x7fffffffu;
+                UInt active=ite((queued&0x80000000u)!=0u,flags&255u,flags);
                 auto xy=make_uint2(pixel%_decoder.buffers.width,pixel/_decoder.buffers.width);
-                Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
+                Lighting lighting{sun,sf,sr,su,active,faces,lights,model!=0u};
                 shade<true,true,ShadowQuality::Hybrid>(output,xy,eye,f,r,u,mirror,lighting,
                     [&](const cubemap::Surface &s,Float3,Float depth){return preview_reflection(samples,xy,s,depth);});
             });
@@ -2493,7 +2557,7 @@ public:
         _shadow_count=gpu.create_buffer<U>(2u);
         _shadow_args=gpu.create_indirect_dispatch_buffer(1u);
         _sun_args=gpu.create_indirect_dispatch_buffer(1u);
-        if(_geometry.sun_tree.enabled()) {
+        if(_geometry.sun_atlas.enabled()) {
             _sun_capacity=U(std::min<size_t>(196608u,size_t(size.x)*size.y));
             _sun_records=gpu.create_buffer<luisa::uint4>(size_t(_sun_capacity)*4u);
         }
@@ -2532,15 +2596,15 @@ public:
         {
             _azimuth=settings.sun_azimuth;_elevation=settings.sun_elevation;
             sun_basis();_sun_rows=0u;dirty=true;
-            _sun_index_nodes=0u;_sun_index_pending=true;_last_sun_change=now;
+            _sun_atlas_ready=0u;_sun_atlas_pending=true;_last_sun_change=now;
         }
         if (_inflight && _done.is_completed())_inflight=false;
         bool settled=now-_last_motion>=std::chrono::milliseconds(160);
-        if(settled&&!_inflight&&_sun_index_pending&&settings.sun_enabled&&settings.sun_strength>0.f&&
+        if(settled&&!_inflight&&_sun_atlas_pending&&settings.sun_enabled&&settings.sun_strength>0.f&&
             now-_last_sun_change>=std::chrono::milliseconds(160)) {
-            _sun_index_pending=false;
-            _sun_index_nodes=_geometry.sun_tree.build(stream,_probe,(_geometry.hi-_geometry.lo)*.5f,_sun_f,_sun_r,_sun_u);
-            if(_sun_index_nodes)stream<<_prepare_sun_rays(-_sun_f).dispatch(_geometry.sun_tree.slots);
+            _sun_atlas_pending=false;
+            _sun_atlas_ready=_geometry.sun_atlas.build(stream,_probe,(_geometry.hi-_geometry.lo)*.5f,_sun_f,_sun_r,_sun_u);
+            if(_sun_atlas_ready)stream<<_prepare_sun_rays(-_sun_f).dispatch(_geometry.sun_atlas.slots);
         }
         const auto size=_image.size();
         auto eye=cubemap::f3(camera.position[0],camera.position[1],camera.position[2]);
@@ -2550,7 +2614,7 @@ public:
         auto color=[](const std::array<float,3> &v){return cubemap::f3(v[0],v[1],v[2]);};
         auto sun=color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f);
         auto flags=[&]{return U(settings.sun_enabled && settings.sun_strength>0.f)|
-            (_sun_rows==SUN_SIDE?2u:0u)|((_light_faces/6u)<<2u)|(_sun_index_nodes<<8u);};
+            (_sun_rows==SUN_SIDE?2u:0u)|((_light_faces/6u)<<2u)|(_sun_atlas_ready<<8u);};
         const bool refine=settings.reflectivity>0.f||(flags()&1u)!=0u||_geometry.light_count!=0u;
         if (dirty)
         {
@@ -2605,7 +2669,10 @@ public:
         }
         if(correct) {
             stream<<_shadow_prepare(_shadow_args,_sun_args).dispatch(1u);
-            if(_sun_capacity&&_sun_index_nodes)stream<<_sun_correct(_image,_sun_f,_sun_r,_sun_u,active).dispatch(_sun_args,0u,1u);
+            if(_sun_capacity&&_sun_atlas_ready){
+                stream<<_sun_correct(_image,_sun_f,_sun_r,_sun_u,active).dispatch(_sun_args,0u,1u);
+                stream<<_shadow_prepare(_shadow_args,_sun_args).dispatch(1u);
+            }
             stream<<_shadow_correct(_image,_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
                 mirror,active,_faces,lights,U(settings.model_materials)).dispatch(_shadow_args,0u,1u);
         }
