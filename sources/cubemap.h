@@ -1620,6 +1620,12 @@ private:
     HitImage _cube,_sun;
 
     HitImage _preview;
+    // One entry per screen pixel at most. Only ambiguous shadow receivers
+    // enter this queue; no CPU readback or camera-dependent allocations.
+    luisa::compute::Buffer<U> _shadow_pixels,_shadow_count;
+    luisa::compute::IndirectDispatchBuffer _shadow_args;
+    luisa::compute::Shader1D<> _shadow_reset;
+    luisa::compute::Shader1D<luisa::compute::IndirectDispatchBuffer> _shadow_prepare;
 
     using CaptureShader = luisa::compute::Shader2D<F3,F3,F3,F3,U,U,U>;
     using SunShader = luisa::compute::Shader2D<F3,F3,F3,F3,U>;
@@ -1632,6 +1638,8 @@ private:
     PreviewShader _trace_preview;
     ResolveShader _resolve;
     luisa::compute::Shader2D<Image,F3,F3,F3,F3,F3,F3,F3,F3,U,U,U,U> _direct;
+    using CorrectionShader = luisa::compute::Shader1D<Image,HitImage,F3,F3,F3,F3,F3,F3,F3,F3,float,U,U,U,U>;
+    CorrectionShader _shadow_correct;
     ExactShader _trace_exact;
     luisa::compute::Shader2D<> _publish;
     luisa::compute::Event _done;
@@ -1772,7 +1780,7 @@ private:
         return result;
     }
 
-    enum class ShadowQuality { Map, Hybrid, Exact };
+    enum class ShadowQuality { Map, Classify, Hybrid, Exact };
 
     // There is no shadow-map texel size in the ray bias. The receiver is
     // reconstructed on its triangle; only floating-point precision and
@@ -1816,17 +1824,20 @@ private:
 
     template<ShadowQuality Quality,typename Trace>
     luisa::compute::Float resolve_shadow(luisa::compute::Float result,
-        luisa::compute::Float minimum,luisa::compute::Float maximum,Trace trace)
+        luisa::compute::Float minimum,luisa::compute::Float maximum,Trace trace,luisa::compute::Bool *uncertain)
     {
         using namespace luisa::compute;
+        auto mixed=(minimum<.99999f)&(maximum>.00001f);
         if constexpr(Quality==ShadowQuality::Hybrid) {
-            if_((minimum<.99999f)&(maximum>.00001f),[&]{result=trace();});
+            if_(mixed,[&]{result=trace();});
+        } else if constexpr(Quality==ShadowQuality::Classify) {
+            *uncertain=*uncertain|mixed;
         }
         return clamp(result,0.f,1.f);
     }
 
     template<ShadowQuality Quality>
-    luisa::compute::Float sun_visibility(const cubemap::Surface &surface,const Lighting &light)
+    luisa::compute::Float sun_visibility(const cubemap::Surface &surface,const Lighting &light,luisa::compute::Bool *uncertain=nullptr)
     {
         using namespace luisa::compute;
         auto p=surface.position,n=surface.geometric;
@@ -1878,7 +1889,7 @@ private:
                 // surface. A separate occluder keeps the original PCF test.
                 Float contact=1.f-clamp((separation-bias)/max(transition,1e-8f),0.f,1.f);
                 v=ite(id==INVALID,1.f,ite(same,contact,ite(separation<=bias,1.f,0.f)));
-                if_(v<.99999f,[&]{
+                if constexpr(Quality==ShadowQuality::Hybrid) if_(v<.99999f,[&]{
                     ids[k]=id;slots[k]=slot;
                     if_(w>best_weight,[&]{hint=make_uint2(id,slot);best_weight=w;});
                 });
@@ -1888,11 +1899,11 @@ private:
         }
         return resolve_shadow<Quality>(result,minimum,maximum,[&]{
             return sun_shadow_ray<true>(surface,light,hint,ids,slots);
-        });
+        },uncertain);
     }
 
     template<ShadowQuality Quality>
-    luisa::compute::Float source_visibility(const cubemap::Surface &surface,luisa::compute::Float3 source,luisa::compute::UInt index)
+    luisa::compute::Float source_visibility(const cubemap::Surface &surface,luisa::compute::Float3 source,luisa::compute::UInt index,luisa::compute::Bool *uncertain=nullptr)
     {
         using namespace luisa::compute;
         auto delta=surface.position-source,normal=surface.geometric;
@@ -1926,7 +1937,7 @@ private:
             Float contact=1.f-clamp((separation-bias)/max(transition,1e-8f),0.f,1.f);
             Float v=ite(caster.x==INVALID,1.f,ite(same,contact,ite(separation<=bias,1.f,0.f)));
             Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-            if_(v<.99999f,[&]{
+            if constexpr(Quality==ShadowQuality::Hybrid) if_(v<.99999f,[&]{
                 ids[k]=caster.x;slots[k]=caster.y;
                 if_(w>best_weight,[&]{hint=caster.xy();best_weight=w;});
             });
@@ -1936,11 +1947,11 @@ private:
         if_((cell.x<0.f)|(cell.y<0.f)|(cell.x>=float(SIDE-1u))|(cell.y>=float(SIDE-1u)),[&]{maximum=1.f;});
         return resolve_shadow<Quality>(result,minimum,maximum,[&]{
             return shadow_ray<true>(surface,-direction,distance,hint,ids,slots);
-        });
+        },uncertain);
     }
 
     template<ShadowQuality Quality=ShadowQuality::Hybrid>
-    luisa::compute::Float3 diffuse(const cubemap::Surface &surface,const Lighting &lights)
+    luisa::compute::Float3 diffuse(const cubemap::Surface &surface,const Lighting &lights,luisa::compute::Bool *uncertain=nullptr)
     {
         using namespace luisa::compute;
         auto mat=surface.material_data;
@@ -1951,7 +1962,7 @@ private:
                 Float visibility=1.f;
                 if constexpr(Quality==ShadowQuality::Exact)
                     visibility=sun_shadow_ray(surface,lights,sun_hint(surface,lights));
-                else if_((lights.flags&2u)!=0u,[&]{visibility=sun_visibility<Quality>(surface,lights);});
+                else if_((lights.flags&2u)!=0u,[&]{visibility=sun_visibility<Quality>(surface,lights,uncertain);});
                 incoming+=lights.sun*(cosine*visibility/cubemap::PI);
             });
         });
@@ -1972,15 +1983,15 @@ private:
                     if constexpr(Quality==ShadowQuality::Exact) {
                         Float dist=sqrt(d2);
                         vis=shadow_ray(surface,d/dist,dist,source_hint(-d,k,lights.flags));
-                    } else vis=source_visibility<Quality>(surface,source,k);
+                    } else vis=source_visibility<Quality>(surface,source,k,uncertain);
                     incoming+=flux[k]*(nd*sd*vis/(d2*cubemap::PI*max(d2+areas[k]/cubemap::PI,_bias*_bias)));
                 });
             }
         }
         Float3 result=make_float3(0.f);
-        if_((incoming.x>0.f)|(incoming.y>0.f)|(incoming.z>0.f),[&]{
-            result=_materials.color(surface,mat,lights.model,_decoder)*incoming;
-        });
+        Bool lit=(incoming.x>0.f)|(incoming.y>0.f)|(incoming.z>0.f);
+        if constexpr(Quality==ShadowQuality::Classify)lit=lit&!*uncertain;
+        if_(lit,[&]{result=_materials.color(surface,mat,lights.model,_decoder)*incoming;});
         return cubemap::safe_rgb(result);
     }
 
@@ -2030,7 +2041,7 @@ private:
     template<bool Reflective=true,bool Interactive=false,ShadowQuality Quality=ShadowQuality::Hybrid,typename Reflect>
     void shade(luisa::compute::ImageFloat &output,luisa::compute::UInt2 xy,luisa::compute::Float3 eye,
         luisa::compute::Float3 f,luisa::compute::Float3 r,luisa::compute::Float3 u,
-        luisa::compute::Float mirror,const Lighting &lights,Reflect reflect)
+        luisa::compute::Float mirror,const Lighting &lights,Reflect reflect,luisa::compute::Bool *uncertain=nullptr)
     {
         using namespace luisa::compute;
         Float3 rgb=make_float3(0.f);
@@ -2039,10 +2050,12 @@ private:
         _decoder.primary(xy,eye,f,r,u,_materials.data,_materials.count,lights.model,need_normal,[&](const cubemap::Surface &s,Float3 ray,Float z){
             auto emission=s.material_data.xyz();
             Float3 direct=make_float3(0.f);
-            if constexpr(Interactive) direct=diffuse<Quality>(s,lights);
-            else if_(mirror!=1.f,[&]{direct=diffuse<Quality>(s,lights);});
+            if constexpr(Interactive) direct=diffuse<Quality>(s,lights,uncertain);
+            else if_(mirror!=1.f,[&]{direct=diffuse<Quality>(s,lights,uncertain);});
             rgb=emission+direct;
-            if constexpr(Reflective) if_(mirror>0.f,[&]{
+            Bool reflect_pixel=mirror>0.f;
+            if constexpr(Quality==ShadowQuality::Classify)reflect_pixel=reflect_pixel&!*uncertain;
+            if constexpr(Reflective) if_(reflect_pixel,[&]{
                 Float fresnel=fresnel_weight(s,ray,mirror);
                 Float3 reflected=make_float3(0.f);
                 if constexpr(Interactive) {
@@ -2057,7 +2070,61 @@ private:
                 rgb=emission+direct*(1.f-fresnel)+reflected*fresnel;
             });
         });
-        output.write(xy,cubemap::display_color(rgb));
+        // The correction dispatch will write these pixels before the image
+        // is presented. Do not fetch textures/reflections twice.
+        if constexpr(Quality==ShadowQuality::Classify) {
+            if_(!*uncertain,[&]{output.write(xy,cubemap::display_color(rgb));});
+        } else output.write(xy,cubemap::display_color(rgb));
+    }
+
+    luisa::compute::Float4 preview_reflection(luisa::compute::ImageUInt &samples,
+        luisa::compute::UInt2 xy,const cubemap::Surface &s,luisa::compute::Float depth)
+    {
+        using namespace luisa::compute;
+        auto grid=make_uint2((_decoder.buffers.width+STEP-1u)/STEP,(_decoder.buffers.height+STEP-1u)/STEP);
+        auto p=(make_float2(cast<float>(xy.x),cast<float>(xy.y))-float(STEP/2u))/float(STEP);
+        auto base=floor(p),frac=p-base;
+        Float3 sum=make_float3(0.f);Float total=0.f;
+        Float3 fallback=make_float3(0.f);Float fallback_weight=0.f;
+        for (U k=0u;k<4u;++k)
+        {
+            Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
+            if_(w>0.f,[&]{
+                Int x=clamp(cast<int>(base.x)+int(k&1u),0,cast<int>(grid.x)-1);
+                Int y=clamp(cast<int>(base.y)+int(k>>1u),0,cast<int>(grid.y)-1);
+                auto c=make_uint2(cast<U>(x),cast<U>(y));
+                auto m=samples.read(c);
+                Bool compatible=false;
+                if_(m.z==s.instance,[&]{
+                    auto v=_preview_color->read(c);
+                    if_(v.w>0.f,[&]{
+                        UInt bits=cast<U>(v.w)-1u;
+                        auto n=make_float3(cast<float>(bits&255u),cast<float>((bits>>8u)&255u),cast<float>((bits>>16u)&255u))*(2.f/255.f)-1.f;
+                        Float relative=abs(as<float>(m.w)-depth)/max(abs(depth),1e-4f);
+                        Float agreement=dot(n,s.normal);
+                        compatible=(agreement>.90f)&(relative<.035f);
+                        if_(compatible,[&]{sum+=v.xyz()*w;total+=w;});
+                        Float soft=w*clamp((agreement-.65f)/.25f,0.f,1.f)*clamp(1.f-relative/.15f,0.f,1.f);
+                        fallback+=v.xyz()*soft;fallback_weight+=soft;
+                    });
+                });
+            });
+        }
+        auto rgb=ite(total>1e-6f,sum/max(total,1e-6f),
+            ite(fallback_weight>1e-6f,fallback/max(fallback_weight,1e-6f),make_float3(0.f)));
+        return make_float4(rgb,ite((total>1e-6f)|(fallback_weight>1e-6f),1.f,0.f));
+    }
+
+    void enqueue_shadow(luisa::compute::UInt2 xy,bool coalesce)
+    {
+        using namespace luisa::compute;
+        UInt slot=0u;
+        if(coalesce) {
+            UInt n=warp_active_count_bits(Bool(true)),prefix=warp_prefix_count_bits(Bool(true)),base=0u;
+            if_(warp_is_first_active_lane(),[&]{base=_shadow_count->atomic(0u).fetch_add(n);});
+            slot=warp_read_first_active_lane(base)+prefix;
+        } else slot=_shadow_count->atomic(0u).fetch_add(1u);
+        _shadow_pixels->write(slot,xy.y*_decoder.buffers.width+xy.x);
     }
 
     void shaders(luisa::compute::Device &gpu)
@@ -2144,6 +2211,18 @@ private:
             current.write(cell,make_uint4(candidate.x,candidate.y,receiver,as<U>(z)));
             _preview_color->write(cell,make_float4(cubemap::safe_rgb(rgb),encoded));
         });
+        // The classifier has no BVH or exact triangle-query code in its
+        // compiled shader. Compact only the pixels that need that code.
+        auto subgroup=gpu.query("subgroup_ops");
+        char *end=nullptr;
+        auto ops=std::strtoul(subgroup.c_str(),&end,0);
+        const bool coalesce=end!=subgroup.c_str()&&!*end&&(ops&0xbu)==0xbu;
+        _shadow_reset=gpu.compile<1>([&]{_shadow_count->write(0u,0u);});
+        _shadow_prepare=gpu.compile<1>([&](IndirectDispatchBufferVar args){
+            // Same logical invocation ABI used by Nanite's resident path.
+            args.set_dispatch_count(1u);
+            args.set_kernel(0u,make_uint3(64u,1u,1u),make_uint3(max(1u,_shadow_count->read(0u)),1u,1u));
+        });
         _direct=gpu.compile<2>([&](ImageFloat output,Float3 eye,Float3 f,Float3 r,Float3 u,
             Float3 sun,Float3 sf,Float3 sr,Float3 su,UInt flags,UInt faces,UInt lights,UInt model){
             set_block_size(8u,8u);
@@ -2164,8 +2243,10 @@ private:
                 });
                 output.write(xy,cubemap::display_color(rgb));
             }).else_([&]{
-                shade<false>(output,xy,eye,f,r,u,Float(0.f),lighting,
-                    [](const cubemap::Surface &,Float3,Float){return make_float3(0.f);});
+                Bool uncertain=false;
+                shade<false,false,ShadowQuality::Classify>(output,xy,eye,f,r,u,Float(0.f),lighting,
+                    [](const cubemap::Surface &,Float3,Float){return make_float3(0.f);},&uncertain);
+                if_(uncertain,[&]{enqueue_shadow(xy,coalesce);});
             });
         });
         _resolve=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,Float3 eye,Float3 f,Float3 r,Float3 u,
@@ -2173,39 +2254,21 @@ private:
             set_block_size(8u,8u);
             auto xy=dispatch_id().xy();
             Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
-            shade<true,true>(output,xy,eye,f,r,u,mirror,lighting,[&](const cubemap::Surface &s,Float3,Float depth){
-                auto grid=make_uint2((_decoder.buffers.width+STEP-1u)/STEP,(_decoder.buffers.height+STEP-1u)/STEP);
-                auto p=(make_float2(cast<float>(xy.x),cast<float>(xy.y))-float(STEP/2u))/float(STEP);
-                auto base=floor(p),frac=p-base;
-                Float3 sum=make_float3(0.f);Float total=0.f;
-                Float3 fallback=make_float3(0.f);Float fallback_weight=0.f;
-                for (U k=0u;k<4u;++k)
-                {
-                    Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-                    if_(w>0.f,[&]{
-                        Int x=clamp(cast<int>(base.x)+int(k&1u),0,cast<int>(grid.x)-1);
-                        Int y=clamp(cast<int>(base.y)+int(k>>1u),0,cast<int>(grid.y)-1);
-                        auto c=make_uint2(cast<U>(x),cast<U>(y));
-                        auto m=samples.read(c);
-                        Bool compatible=false;
-                        if_(m.z==s.instance,[&]{
-                            auto v=_preview_color->read(c);
-                            if_(v.w>0.f,[&]{
-                                UInt bits=cast<U>(v.w)-1u;
-                                auto n=make_float3(cast<float>(bits&255u),cast<float>((bits>>8u)&255u),cast<float>((bits>>16u)&255u))*(2.f/255.f)-1.f;
-                                Float relative=abs(as<float>(m.w)-depth)/max(abs(depth),1e-4f);
-                                Float agreement=dot(n,s.normal);
-                                compatible=(agreement>.90f)&(relative<.035f);
-                                if_(compatible,[&]{sum+=v.xyz()*w;total+=w;});
-                                Float soft=w*clamp((agreement-.65f)/.25f,0.f,1.f)*clamp(1.f-relative/.15f,0.f,1.f);
-                                fallback+=v.xyz()*soft;fallback_weight+=soft;
-                            });
-                        });
-                    });
-                }
-                auto rgb=ite(total>1e-6f,sum/max(total,1e-6f),
-                    ite(fallback_weight>1e-6f,fallback/max(fallback_weight,1e-6f),make_float3(0.f)));
-                return make_float4(rgb,ite((total>1e-6f)|(fallback_weight>1e-6f),1.f,0.f));
+            Bool uncertain=false;
+            shade<true,true,ShadowQuality::Classify>(output,xy,eye,f,r,u,mirror,lighting,
+                [&](const cubemap::Surface &s,Float3,Float depth){return preview_reflection(samples,xy,s,depth);},&uncertain);
+            if_(uncertain,[&]{enqueue_shadow(xy,coalesce);});
+        });
+        _shadow_correct=gpu.compile<1>([&](ImageFloat output,ImageUInt samples,Float3 eye,Float3 f,Float3 r,Float3 u,
+            Float3 sun,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
+            set_block_size(64u);
+            UInt lane=dispatch_id().x;
+            if_(lane<_shadow_count->read(0u),[&]{
+                UInt pixel=_shadow_pixels->read(lane);
+                auto xy=make_uint2(pixel%_decoder.buffers.width,pixel/_decoder.buffers.width);
+                Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
+                shade<true,true,ShadowQuality::Hybrid>(output,xy,eye,f,r,u,mirror,lighting,
+                    [&](const cubemap::Surface &s,Float3,Float depth){return preview_reflection(samples,xy,s,depth);});
             });
         });
         _trace_exact=gpu.compile<2>([&](ImageFloat output,ImageUInt samples,
@@ -2289,6 +2352,9 @@ public:
         _exact=gpu.create_image<float>(PixelStorage::BYTE4,size);
         _preview_color=gpu.create_image<float>(PixelStorage::FLOAT4,grid);
         _preview=gpu.create_image<U>(PixelStorage::INT4,grid);
+        _shadow_pixels=gpu.create_buffer<U>(size_t(size.x)*size.y);
+        _shadow_count=gpu.create_buffer<U>(1u);
+        _shadow_args=gpu.create_indirect_dispatch_buffer(1u);
         _cube=gpu.create_image<U>(PixelStorage::INT4,luisa::make_uint2(6u*SIDE,(1u+_geometry.light_count)*SIDE));
         // Preserve the two-word shadow map whenever the triangle/instance
         // pair fits. Large scenes use the lossless wide representation.
@@ -2381,15 +2447,25 @@ public:
         }
         _previous=settings;
         if (!preview_dirty||(!dirty&&refine&&_exact_valid))return published;
-        if(settings.reflectivity<=0.f || !_faces) {
+        auto active=flags();
+        U lights=_light_faces/6u;
+        bool correct=((active&3u)==3u)||lights!=0u;
+        if(correct)stream<<_shadow_reset().dispatch(1u);
+        float mirror=settings.reflectivity>0.f&&_faces?settings.reflectivity:0.f;
+        if(mirror==0.f) {
             stream<<_direct(_image,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
-                flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
-            return true;
+                active,_faces,lights,U(settings.model_materials)).dispatch(size);
+        } else {
+            stream<<_trace_preview(_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
+                mirror,active,_faces,lights,U(settings.model_materials)).dispatch(_preview_color.size());
+            stream<<_resolve(_image,_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
+                mirror,active,_faces,lights,U(settings.model_materials)).dispatch(size);
         }
-        stream<<_trace_preview(_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
-            settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(_preview_color.size());
-        stream<<_resolve(_image,_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
-            settings.reflectivity,flags(),_faces,_light_faces/6u,U(settings.model_materials)).dispatch(size);
+        if(correct) {
+            stream<<_shadow_prepare(_shadow_args).dispatch(1u);
+            stream<<_shadow_correct(_image,_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
+                mirror,active,_faces,lights,U(settings.model_materials)).dispatch(_shadow_args,0u,1u);
+        }
         return true;
     }
 };
