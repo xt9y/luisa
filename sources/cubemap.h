@@ -2523,6 +2523,64 @@ public:
             _exact_rows,_decoder.buffers.height,Clock::now()-_last_motion<std::chrono::milliseconds(160),!_exact_valid};
     }
 
+    // Diagnostic branch only: F8 measures repeated stages on the same
+    // visibility buffer. Each timing includes submission and completion.
+    bool profile_shadows(luisa::compute::Stream &stream,const nanite_camera &camera)
+    {
+        if(!settings.sun_enabled||settings.sun_strength<=0.f||_sun_rows!=SUN_SIDE||
+            _light_faces!=_geometry.light_count*6u||settings.reflectivity>0.f) {
+            std::fprintf(stderr,"[shadow-profile] Enable Sun, finish all light bakes, set Reflectivity to zero, then press F8.\n");
+            return false;
+        }
+        auto size=_image.size();
+        auto eye=cubemap::f3(camera.position[0],camera.position[1],camera.position[2]);
+        auto f=cubemap::f3(camera.forward[0],camera.forward[1],camera.forward[2]);
+        auto r=cubemap::f3(camera.right[0],camera.right[1],camera.right[2])*(camera.tan_half_fov_y*float(size.x)/float(size.y));
+        auto u=cubemap::f3(camera.up[0],camera.up[1],camera.up[2])*camera.tan_half_fov_y;
+        auto sun=cubemap::f3(settings.sun_color[0],settings.sun_color[1],settings.sun_color[2])*settings.sun_strength;
+        U lights=_light_faces/6u,flags=3u|(lights<<2u)|(_sun_index_nodes<<8u),model=U(settings.model_materials);
+        auto direct=[&](U active,U sources){
+            stream<<_direct(_image,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,active,_faces,sources,model).dispatch(size);
+        };
+        auto classify=[&](U active){stream<<_shadow_reset().dispatch(1u);direct(active,lights);};
+        auto prepare=[&]{stream<<_shadow_prepare(_shadow_args,_sun_args).dispatch(1u);};
+        auto directional=[&]{if(_sun_capacity&&_sun_index_nodes)stream<<_sun_correct(_image,_sun_f,_sun_r,_sun_u,flags).dispatch(_sun_args,0u,1u);};
+        auto general=[&](U active){stream<<_shadow_correct(_image,_preview,eye,f,r,u,sun,_sun_f,_sun_r,_sun_u,
+                0.f,active,_faces,lights,model).dispatch(_shadow_args,0u,1u);};
+        auto median=[&](auto submit){
+            std::array<double,5> samples{};
+            stream.synchronize();submit();stream.synchronize();
+            for(auto &ms:samples){
+                auto begin=Clock::now();submit();stream.synchronize();
+                ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+            }
+            std::sort(samples.begin(),samples.end());return samples[2];
+        };
+        double emission=median([&]{direct(0u,0u);});
+        double unshadowed=median([&]{direct(1u,0u);});
+        double classification=median([&]{classify(flags);});
+        std::array<U,2> counts{};
+        stream<<_shadow_count.copy_to(counts.data())<<luisa::compute::synchronize();
+        double setup=median(prepare);
+        double sun_ms=_sun_capacity&&_sun_index_nodes?median(directional):0.;
+        double general_ms=median([&]{general(flags);});
+        // Unlike the production fast path, this comparison reruns the
+        // classifier with the directional tree disabled; no queued pixel is lost.
+        U bvh_flags=flags&255u;
+        classify(bvh_flags);prepare();stream.synchronize();
+        double bvh_ms=median([&]{general(bvh_flags);});
+        classify(flags);prepare();directional();general(flags);stream.synchronize();
+        _exact_valid=false;_exact_rows=0u;
+        U accepted=std::min(counts[1],_sun_capacity);
+        std::fprintf(stderr,"[shadow-profile] %ux%u | emitter sources %u | sun tree nodes %u | groups %zu | cache %s\n",
+            size.x,size.y,lights,_sun_index_nodes,_geometry.sun_tree.groups.size(),_geometry.shadow_complete?"complete":_geometry.shadow_cached?"partial":"disabled");
+        std::fprintf(stderr,"[shadow-profile] emission %.2f ms | unshadowed sun %.2f ms | classify %.2f ms | prepare %.2f ms | direct sun rays %.2f ms | general correction %.2f ms | combined BVH correction %.2f ms\n",
+            emission,unshadowed,classification,setup,sun_ms,general_ms,bvh_ms);
+        std::fprintf(stderr,"[shadow-profile] sun-only %u | generic %u | overflow %u | ambiguous %zu/%zu (fenced medians; same visibility)\n",
+            accepted,counts[0],counts[1]-accepted,size_t(accepted)+counts[0],size_t(size.x)*size.y);
+        return true;
+    }
+
     bool render(luisa::compute::Stream &stream,const nanite_camera &camera,bool visibility_changed)
     {
         auto now=Clock::now();
