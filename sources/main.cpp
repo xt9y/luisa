@@ -241,8 +241,8 @@ namespace renderer
                 ImGui::ProgressBar(float(p.sun_rows)/float(cubemap::SUN_SIDE), ImVec2(-1.f,0.f), "Sun shadow bake");
             if (p.total_light_faces)
                 ImGui::ProgressBar(float(p.light_faces)/float(p.total_light_faces), ImVec2(-1.f,0.f), "Emitter shadow bake");
-            if (s.reflectivity > 0.f && p.refining)
-                ImGui::ProgressBar(float(p.exact_rows)/float(p.height), ImVec2(-1.f,0.f), "Restoring exact reflections");
+            if (p.refining)
+                ImGui::ProgressBar(float(p.exact_rows)/float(p.height), ImVec2(-1.f,0.f), "Refining exact lighting");
         }
 
         ImGui::End();
