@@ -164,6 +164,16 @@ namespace renderer
                 std::fprintf(stderr,"[visibility-profile] fenced visibility %.2f ms | %s view | candidate %llu | submitted %llu | recovery %llu | stats %s\n",
                     ms,changed?"moving/changed":"unchanged",static_cast<unsigned long long>(vis.basic_pre_hzb_triangles),
                     static_cast<unsigned long long>(vis.basic_submitted_triangles),static_cast<unsigned long long>(vis.basic_recovery_triangles),vis.basic_stats_valid?"last completed sample":"unavailable");
+                auto &sample=init::NANITE->renderer->generation->bindings->vis;
+                sample.basic_pass_profile_valid=false;
+                sample.basic_pass_profile_requested=true;
+                model::check(nanite_render(init::NANITE->renderer,&view));
+                const auto &passes=init::NANITE->renderer->generation->bindings->vis;
+                if(passes.basic_pass_profile_valid){
+                    const auto &t=passes.basic_pass_ms;
+                    std::fprintf(stderr,"[visibility-stages] unchanged-view fenced segments: clear %.2f | selection %.2f | compact %.2f | raster %.2f | first HZB %.2f | recovery %.2f | final HZB %.2f | resolve/other %.2f ms (includes per-segment fence cost)\n",
+                        t[0],t[1],t[2],t[3],t[4],t[5],t[6],t[7]);
+                }
             }
             ++VISIBILITY_REVISION;
         }

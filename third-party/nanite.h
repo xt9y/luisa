@@ -18679,6 +18679,10 @@ struct Visibility {
     uint64_t basic_stats_frame{},basic_pre_hzb_triangles{};
     float basic_effective_lod{},basic_sample_lod{};
     double basic_frame_pressure_ms{};
+    // F8 only. Fenced wall timings of individual command-list segments;
+    // never inserts fences into the ordinary moving-camera render.
+    bool basic_pass_profile_requested=false,basic_pass_profile_valid=false;
+    std::array<double,8> basic_pass_ms{};
     bool basic_history_valid{};
     nanite_camera basic_history_camera{};
     std::vector<std::array<int64_t,3>> basic_visible_cells;
@@ -22153,7 +22157,7 @@ static lcompute::UInt basic_cluster_append(const lcompute::BufferVar<uint> &coun
     return slot;
 }
 static bool basic_cluster_warp_append(lcompute::Device &gpu) {
-    if(!env_enabled("NANITE_CLUSTER_WARP_APPEND"))return false;
+    if(std::getenv("NANITE_CLUSTER_WARP_APPEND")&&!env_enabled("NANITE_CLUSTER_WARP_APPEND"))return false;
     const auto value=gpu.query("subgroup_ops");
     if(value.empty())return false;
     char *end=nullptr;
@@ -22220,9 +22224,9 @@ static auto acquire_basic_compact_programs(lcompute::Device &gpu,bool enabled) {
             UInt2 ref=compact_queue->read(j);
             UInt cluster=ref.x&0x01ffffffu;
             UInt bucket=ref.x>>25u;
-            UInt triangles=raster_list->read(cluster).z;
-            // Sample only: include both software and hardware clusters.
-            if_(measure,[&]{metrics->atomic(stage*66u+2u+j%64u).fetch_add(triangles);});
+            // Never fetch the per-cluster triangle count on an ordinary
+            // frame. The scatter already contains the routing class.
+            if_(measure,[&]{metrics->atomic(stage*66u+2u+j%64u).fetch_add(raster_list->read(cluster).z);});
             if_(bucket>=96u,[&]{return_();});
             UInt slot=compact_work->read(bucket)+basic_cluster_append(compact_cursor,bucket,coalesce);
             compact_work->write(96u+2u*slot,cluster);
@@ -23544,10 +23548,15 @@ static auto acquire_basic_compact_visibility_programs(lcompute::Device &gpu,bool
                     // Route contained triangles before software admission.
                     Bool voxel=false;
                     if(voxel_selection)voxel=voxel_meta->read(cluster)!=INVALID;
-                    Float3 q=(bound.xyz()-volume_center.xyz())*volume_inv.xyz();
+                    Bool contained=(bound.w>=0.f)&(bound.w<FLT_MAX);
                     Float reach=max(volume_inv.x,max(volume_inv.y,volume_inv.z));
-                    Bool contained=(bound.w>=0.f)&(bound.w<FLT_MAX)&
-                        (length(q)+bound.w*reach<=.9999f);
+                    // A resident, unbounded view has no spatial volume
+                    // clipping. A finite center with zero inverse axes
+                    // is always contained; skip the redundant sphere test.
+                    if_(reach!=0.f,[&]{
+                        Float3 q=(bound.xyz()-volume_center.xyz())*volume_inv.xyz();
+                        contained=contained&(length(q)+bound.w*reach<=.9999f);
+                    }).else_([&]{contained=contained&all(abs(bound.xyz()-volume_center.xyz())<=make_float3(FLT_MAX));});
                     Bool software=false;
                     if(hybrid_enabled) {
                         if_(contained&hybrid_eligible(cluster,bound,eye,fwd,right,up)&(hybrid_count->read(0u)<hybrid_capacity),[&]{
@@ -23567,19 +23576,31 @@ static auto acquire_basic_compact_visibility_programs(lcompute::Device &gpu,bool
             set_block_size(64u,1u,1u);
             UInt tile=dispatch_id().x/64u+dispatch_id().y*65535u;
             if_(tile>=work_count->read(0u),[&]{return_();});
-            UInt2 entry=work->read(tile);
-            UInt batch=entry.x;
-            UInt n=raster_args->read(batch*4u+1u);
-            UInt4 dag=make_uint4(INVALID);
-            if_(direct_dag,[&]{
-                dag=direct_meta->read(batch);
-                if_(dag.x!=INVALID,[&]{n=draw_args->read(dag.x*4u+1u);});
-            });
-            UInt lane=dispatch_id().x%64u;
-            UInt2 frontier=frontier_ranges->read(batch);
+            // All lanes in this workgroup refer to the same tile and
+            // batch. Load the immutable directory once per subgroup.
+            UInt2 entry=make_uint2(0u),frontier=make_uint2(0u);
+            UInt n=0u;
+            UInt4 dag=make_uint4(INVALID),meta=make_uint4(0u);
+            auto load_tile=[&]{
+                entry=work->read(tile);
+                UInt batch=entry.x;
+                n=raster_args->read(batch*4u+1u);
+                if_(direct_dag,[&]{
+                    dag=direct_meta->read(batch);
+                    if_(dag.x!=INVALID,[&]{n=draw_args->read(dag.x*4u+1u);});
+                });
+                frontier=frontier_ranges->read(batch);
+                meta=raster_batch_meta->read(batch);
+            };
+            if(coalesce){
+                if_(warp_is_first_active_lane(),load_tile);
+                entry=warp_read_first_active_lane(entry);frontier=warp_read_first_active_lane(frontier);
+                dag=warp_read_first_active_lane(dag);meta=warp_read_first_active_lane(meta);
+                n=warp_read_first_active_lane(n);
+            }else load_tile();
+            UInt batch=entry.x,lane=dispatch_id().x%64u;
             UInt index=entry.y+lane/frontier.y;
             if_(index>=n,[&]{return_();});
-            UInt4 meta=raster_batch_meta->read(batch);
             UInt base=meta.y;
             if_(dag.x!=INVALID,[&]{
                 Bool keep=basic_dag_state_read(dag_state,dag_group_bases,dag.y,index,packed_dag);
@@ -23588,9 +23609,21 @@ static auto acquire_basic_compact_visibility_programs(lcompute::Device &gpu,bool
                 base=dag.w;
             });
             UInt id=instance_ids->read(base+index);
-            UInt physical=physical_instance(id);
-            Float4 r0=transforms->read(physical*3u),r1=transforms->read(physical*3u+1u),r2=transforms->read(physical*3u+2u);
-            Float scale=instance_scales->read(physical);
+            Float4 r0=make_float4(0.f),r1=make_float4(0.f),r2=make_float4(0.f);
+            Float scale=0.f;
+            auto load_transform=[&]{
+                UInt physical=physical_instance(id);
+                r0=transforms->read(physical*3u);r1=transforms->read(physical*3u+1u);r2=transforms->read(physical*3u+2u);
+                scale=instance_scales->read(physical);
+            };
+            if(coalesce){
+                Bool shared=warp_active_all_equal(id);
+                if_(!shared|warp_is_first_active_lane(),load_transform);
+                if_(shared,[&]{
+                    r0=warp_read_first_active_lane(r0);r1=warp_read_first_active_lane(r1);r2=warp_read_first_active_lane(r2);
+                    scale=warp_read_first_active_lane(scale);
+                });
+            }else load_transform();
             UInt root=frontier_nodes->read(frontier.x+lane%frontier.y);
             UInt2 root_meta=cluster_nodes->read(root);
             UInt stop=ite((root_meta.x&0x80000000u)!=0u,root_meta.y,root+1u);
@@ -23603,7 +23636,9 @@ static auto acquire_basic_compact_visibility_programs(lcompute::Device &gpu,bool
                 // its coverage. Stop generating work rather than wrapping
                 // the queue counters on a massive source scene.
                 if_(node>=stop,[&]{break_();});
-                if_((compact_count->read(0u)>compact_capacity)&(batch_overflow->read(batch)!=0u),[&]{break_();});
+                if_(compact_count->read(0u)>compact_capacity,[&]{
+                    if_(batch_overflow->read(batch)!=0u,[&]{break_();});
+                });
                 UInt2 info=cluster_nodes->read(node);
                 Bool leaf=(info.x&0x80000000u)==0u;
                 UInt escape=ite(leaf,node+1u,info.y);
@@ -23713,10 +23748,15 @@ static auto acquire_basic_compact_visibility_programs(lcompute::Device &gpu,bool
                     // Route contained triangles before software admission.
                     Bool voxel=false;
                     if(voxel_selection)voxel=voxel_meta->read(cluster)!=INVALID;
-                    Float3 q=(bound.xyz()-volume_center.xyz())*volume_inv.xyz();
+                    Bool contained=(bound.w>=0.f)&(bound.w<FLT_MAX);
                     Float reach=max(volume_inv.x,max(volume_inv.y,volume_inv.z));
-                    Bool contained=(bound.w>=0.f)&(bound.w<FLT_MAX)&
-                        (length(q)+bound.w*reach<=.9999f);
+                    // A resident, unbounded view has no spatial volume
+                    // clipping. A finite center with zero inverse axes
+                    // is always contained; skip the redundant sphere test.
+                    if_(reach!=0.f,[&]{
+                        Float3 q=(bound.xyz()-volume_center.xyz())*volume_inv.xyz();
+                        contained=contained&(length(q)+bound.w*reach<=.9999f);
+                    }).else_([&]{contained=contained&all(abs(bound.xyz()-volume_center.xyz())<=make_float3(FLT_MAX));});
                     Bool software=false;
                     if(hybrid_enabled) {
                         if_(contained&hybrid_eligible(cluster,bound,eye,fwd,right,up)&(hybrid_count->read(0u)<hybrid_capacity),[&]{
@@ -24054,10 +24094,11 @@ static auto acquire_basic_hybrid_programs(lcompute::Device &gpu,bool enabled,uin
 static auto acquire_basic_frame_programs(lcompute::Device &gpu,bool packed_depth) {
     using namespace lcompute;
     auto build=[&] {
-        auto clear=gpu.compile<1>([](ImageUInt target,BufferVar<uint> instance,UInt width) {
-            UInt i=dispatch_id().x;
-            target->write(make_uint2(i%width,i/width),make_uint4(INVALID,FAR_DEPTH,INVALID,0u));
-            instance->write(i,INVALID);
+        auto clear=gpu.compile<2>([](ImageUInt target,BufferVar<uint> instance,UInt width,Bool reset_instances) {
+            set_block_size(8u,8u);
+            UInt2 xy=dispatch_id().xy();
+            target->write(xy,make_uint4(INVALID,FAR_DEPTH,INVALID,0u));
+            if_(reset_instances,[&]{instance->write(xy.y*width+xy.x,INVALID);});
         });
         auto resolve=gpu.compile<1>([](ImageUInt target,BufferVar<uint> id,BufferVar<uint> depth,BufferVar<uint> instance,UInt width) {
             UInt i=dispatch_id().x;
@@ -27937,12 +27978,23 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         const bool async_measure=(triangle_budget||camera.debug_render_cells)&&!diagnostic->pending&&
             (first_binding_frame||diagnostic_frame%sample_period==0u);
         CommandList commands;
+        const bool pass_profile=std::exchange(vis.basic_pass_profile_requested,false);
+        if(pass_profile){vis.basic_pass_ms.fill(0.);vis.basic_pass_profile_valid=false;stream.synchronize();}
+        auto profile_segment=[&](uint phase){
+            if(!pass_profile||commands.empty())return;
+            const auto start=std::chrono::steady_clock::now();
+            stream << std::move(commands.commit());stream.synchronize();
+            vis.basic_pass_ms[phase]+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        };
         commands << depth.clear(1.f);
-        commands << clear(target,vis.instance_id,width).dispatch(pixels);
+        // The native visibility image already carries the winning slot.
+        // Hybrid and resolved-buffer consumers retain the old clear.
+        commands << clear(target,vis.instance_id,width,!vis.basic_direct_visibility||hybrid_enabled).dispatch(width,height);
         if(hybrid_enabled) {
             commands << hybrid_clear(hybrid_count,hybrid_processed,hybrid_depth,hybrid_id).dispatch(hybrid_atomic64?1u:pixels);
             if(hybrid_atomic64)commands << hybrid_clear64(hybrid_packed).dispatch(pixels);
         }
+        profile_segment(0u);
         RasterState raster_state{.cull_mode = CullMode::None,
                           .depth_state = DepthState{true, Comparison::Less, true}};
         MeshFormat format;
@@ -28100,6 +28152,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         auto draw_selected=[&](bool current_hzb) {
             if(indexed_hzb) {
                 draw_filtered(current_hzb?2u:0u,current_hzb||history_valid);
+                profile_segment(current_hzb?5u:3u);
                 return;
             }
             if(compact_enabled) {
@@ -28112,7 +28165,9 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
                     .dispatch(compact_tile_dispatch,0u,1u);
                 commands << compact_prepare(compact_dispatch,compact_count,compact_deferred_count,compact_recovery_count,compact_overflow,compact_histogram,compact_work,compact_cursor,compact_args,compact_capacity,!current_hzb,compact_metrics,current_hzb?2u:0u,async_measure).dispatch(1u);
                 commands << compact_scatter(compact_count,compact_queue,raster_list,compact_work,compact_cursor,compact_metrics,current_hzb?2u:0u,async_measure,compact_capacity).dispatch(compact_dispatch,0u,1u);
+                profile_segment(current_hzb?5u:2u);
                 draw(true);
+                profile_segment(current_hzb?5u:3u);
                 if(compact_no_spill)return;
                 // The partially filled visibility buffer is a valid, conservative
                 // occluder. Re-cull spilled cuts against it in the recovery pass
@@ -28123,6 +28178,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
                     source_fallback,direct_dag_meta,draw_args,cluster_address_fallback,fallback_cluster_ranges).dispatch(raster_batch_count);
             }
             draw(false);
+            profile_segment(current_hzb?5u:3u);
         };
         auto flush_hybrid_depth=[&] {
             if(!hybrid_enabled)return;
@@ -28233,11 +28289,14 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
             if(split_batch_count)commands << cull_raster_batches(split_batches,raster_batch_meta,draw_args,raster_batch_bounds,instance_ids,instance_scales,transform_slots,vis.transforms,raster_args,split_batch_count,eye,fwd,right,up,volume_center,volume_inv).dispatch(split_batch_count*64u);
         }
         if(measure)commands << copy_raster_counts(raster_args,pre_hzb_profile_counts,raster_batch_count,false).dispatch(raster_batch_count);
+        profile_segment(1u);
         draw_selected(false);
         if(measure)commands << snapshot_counts(dag_kind,draw_args,indexed_hzb?indexed_filter_args:raster_args,profile_counts,raster_profile_counts,gpu_draw_count,raster_batch_count,false).dispatch(std::max(gpu_draw_count,raster_batch_count));
+        profile_segment(3u);
         if(occlusion) {
             if(history_valid) {
                 pyramid();
+                profile_segment(4u);
                 if(indexed_hzb) {
                     // Recover the previously deferred batch members before
                     // the original selection/instance lists are overwritten.
@@ -28285,7 +28344,9 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
                 draw_selected(true);
                 if(measure)commands << snapshot_counts(dag_kind,draw_args,indexed_hzb?indexed_filter_args:raster_args,profile_counts,raster_profile_counts,gpu_draw_count,raster_batch_count,true).dispatch(std::max(gpu_draw_count,raster_batch_count));
             }
+            profile_segment(5u);
             pyramid();
+            profile_segment(6u);
             history_valid=true;previous=camera;
             vis.basic_history_valid=true;vis.basic_history_camera=camera;
         }
@@ -28328,7 +28389,8 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
                      << pre_hzb_profile_counts.view(0u,raster_batch_count).copy_to(diagnostic->pre_hzb_batches.data());
             if(compact_enabled)commands << compact_metrics.view(0u,3u*66u).copy_to(diagnostic->compact_metrics.data());
         }
-        stream << std::move(commands.commit());
+        if(pass_profile){profile_segment(7u);vis.basic_pass_profile_valid=true;}
+        else stream << std::move(commands.commit());
         if(async_measure) {
             auto signal=diagnostic->event.signal();
             diagnostic->fence=signal.fence;diagnostic->pending=true;
