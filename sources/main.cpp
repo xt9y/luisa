@@ -6,6 +6,7 @@
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -147,14 +148,27 @@ namespace renderer
 
         bool changed = !LAST_VIEW || !same(*LAST_VIEW, view) || LAST_LOD != init::NANITE->config.lod_pixels;
 
-        // The entire scene is resident and immutable. Keep the primary
+        // The entire scene is resident and immutable. Keep primary
         // visibility stable while exact reflection strips are restored.
-        if (changed) {
+        // F8 deliberately measures one real visibility pass, fenced only
+        // for the capture; no per-frame synchronization is introduced.
+        bool profile=ImGui::IsKeyPressed(ImGuiKey_F8,false);
+        if (changed||profile) {
+            if(profile)init::STREAM.synchronize();
+            auto begin=profile?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
             model::check(nanite_render(init::NANITE->renderer, &view));
+            if(profile){
+                init::STREAM.synchronize();
+                double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+                const auto &vis=init::NANITE->renderer->generation->bindings->vis;
+                std::fprintf(stderr,"[visibility-profile] fenced visibility %.2f ms | %s view | candidate %llu | submitted %llu | recovery %llu | stats %s\n",
+                    ms,changed?"moving/changed":"unchanged",static_cast<unsigned long long>(vis.basic_pre_hzb_triangles),
+                    static_cast<unsigned long long>(vis.basic_submitted_triangles),static_cast<unsigned long long>(vis.basic_recovery_triangles),vis.basic_stats_valid?"last completed sample":"unavailable");
+            }
             ++VISIBILITY_REVISION;
         }
-        if(init::CUBEMAP->render(init::STREAM,view,changed))++COLOR_REVISION;
-        if(ImGui::IsKeyPressed(ImGuiKey_F8,false)&&init::CUBEMAP->profile_shadows(init::STREAM,view))++COLOR_REVISION;
+        if(init::CUBEMAP->render(init::STREAM,view,changed||profile))++COLOR_REVISION;
+        if(profile&&init::CUBEMAP->profile_shadows(init::STREAM,view))++COLOR_REVISION;
         LAST_VIEW = view;
         LAST_LOD = init::NANITE->config.lod_pixels;
 

@@ -150,7 +150,7 @@ namespace cubemap
     {
         Float4 a, b, c;
         Float3 x, y, z;
-        Float det;
+        Float det,inv_det,error_scale;
 
         Float3 vector(Float3 p) const
         {
@@ -178,7 +178,7 @@ namespace cubemap
         }
     };
 
-    struct Cluster { UInt address; Bool raw; };
+    struct Cluster { UInt address; Bool raw; UInt index; };
     struct Vertices { Float3 a, b, c; UInt ia, ib, ic; };
     struct Surface
     {
@@ -200,9 +200,10 @@ namespace cubemap
         const Buffer<F4> &transforms, &colors;
         // A bounded immutable local-attribute cache. No world-space copies
         // or instance expansion; larger scenes keep the packed decoder.
-        Buffer<I4> decoded,cluster_descriptors;
+        Buffer<I4> decoded,cluster_descriptors,channel_descriptors;
+        Buffer<F4> transform_cache;
         Buffer<float> lod_errors;
-        bool use_decoded=false,has_lod_errors=false,use_descriptors=false;
+        bool use_decoded=false,has_lod_errors=false,use_descriptors=false,has_channel_descriptors=false,has_transform_cache=false;
 
         explicit Decoder(nanite_renderer *renderer)
             : buffers(nanite_get_buffers(renderer)),
@@ -234,13 +235,13 @@ namespace cubemap
 
         Cluster cluster(UInt page,UInt local,UInt index) const
         {
-            if(use_decoded)return {index*NANITE_WORDS_PER_CLUSTER,Bool(true)};
+            if(use_decoded)return {index*NANITE_WORDS_PER_CLUSTER,Bool(true),index};
             if (buffers.packed_pages)
             {
                 UInt address = page*4u+word(page*4u+1u+local);
-                return {address, word(address)==0u};
+                return {address, word(address)==0u,index};
             }
-            return {(page+local)*NANITE_WORDS_PER_CLUSTER, Bool(true)};
+            return {(page+local)*NANITE_WORDS_PER_CLUSTER, Bool(true),index};
         }
 
         UInt channel(const Cluster &c, U k, UInt i) const
@@ -301,6 +302,9 @@ namespace cubemap
         PositionChannels position_channels(const Cluster &c) const
         {
             PositionChannels p{make_uint4(0u),make_uint4(0u),make_uint4(0u)};
+            if(has_channel_descriptors){
+                UInt at=c.index*3u;return {channel_descriptors->read(at),channel_descriptors->read(at+1u),channel_descriptors->read(at+2u)};
+            }
             if(!use_decoded&&buffers.packed_pages)if_(!c.raw,[&]{
                 // Four adjacent channel headers occupy twelve words. Load
                 // the overlapping words only once rather than four times.
@@ -463,13 +467,46 @@ namespace cubemap
             });
             stream<<resolve().dispatch(buffers.cluster_capacity)<<synchronize();
             use_descriptors=true;
+            uint64_t header_bytes=uint64_t(buffers.cluster_capacity)*3u*sizeof(I4);
+            if(!use_decoded&&buffers.packed_pages&&header_bytes<=std::min<uint64_t>(8u*1048576u,spare/16u)){
+                channel_descriptors=gpu.create_buffer<I4>(size_t(buffers.cluster_capacity)*3u);
+                auto headers=gpu.compile<1>([&]{
+                    UInt i=dispatch_id().x;auto c=cluster_descriptors->read(i);
+                    PositionChannels p{make_uint4(0u),make_uint4(0u),make_uint4(0u)};
+                    if_(c.z!=0u,[&]{p=position_channels(Cluster{c.x,c.y!=0u,i});});
+                    UInt at=i*3u;
+                    channel_descriptors->write(at,p.base);channel_descriptors->write(at+1u,p.bits);channel_descriptors->write(at+2u,p.payload);
+                });
+                stream<<headers().dispatch(buffers.cluster_capacity)<<synchronize();
+                has_channel_descriptors=true;
+            }
         }
 
         Transform transform(UInt slot) const
         {
+            if(has_transform_cache){
+                UInt at=slot*6u;
+                auto a=transform_cache->read(at),b=transform_cache->read(at+1u),c=transform_cache->read(at+2u);
+                auto x=transform_cache->read(at+3u),y=transform_cache->read(at+4u),z=transform_cache->read(at+5u);
+                return {a,b,c,x.xyz(),y.xyz(),z.xyz(),x.w,y.w,z.w};
+            }
             Float4 a = transforms->read(slot*3u), b = transforms->read(slot*3u+1u), c = transforms->read(slot*3u+2u);
             auto x = make_float3(a.x, b.x, c.x), y = make_float3(a.y, b.y, c.y), z = make_float3(a.z, b.z, c.z);
-            return {a, b, c, cross(y, z), cross(z, x), cross(x, y), dot(x, cross(y, z))};
+            Float det=dot(x,cross(y,z));
+            return {a,b,c,cross(y,z),cross(z,x),cross(x,y),det,1.f/det,Float(0.f)};
+        }
+
+        void prepare_transforms(Device &gpu,Stream &stream){
+            size_t slots=transforms.size()/3u;
+            if(!slots||slots>INVALID/6u||slots*6u*sizeof(F4)>2u*1048576u)return;
+            transform_cache=gpu.create_buffer<F4>(slots*6u);
+            auto prepare=gpu.compile<1>([&]{
+                UInt i=dispatch_id().x,at=i*6u;auto m=transform(i);
+                transform_cache->write(at,m.a);transform_cache->write(at+1u,m.b);transform_cache->write(at+2u,m.c);
+                transform_cache->write(at+3u,make_float4(m.x,m.det));transform_cache->write(at+4u,make_float4(m.y,m.inv_det));
+                transform_cache->write(at+5u,make_float4(m.z,sqrt(dot(m.a.xyz(),m.a.xyz())+dot(m.b.xyz(),m.b.xyz())+dot(m.c.xyz(),m.c.xyz()))));
+            });
+            stream<<prepare().dispatch(U(slots))<<synchronize();has_transform_cache=true;
         }
 
         static Float3 normal(UInt bits)
@@ -489,7 +526,7 @@ namespace cubemap
             if_((id != INVALID)&(index < buffers.cluster_capacity)&(instance < U(colors.size()))&(instance < U(transforms.size()/3u)), [&] {
                 if(use_descriptors) {
                     auto meta=cluster_descriptors->read(index);
-                    if_(local<meta.z,[&]{fn(Cluster{meta.x,meta.y!=0u},local,meta.w);});
+                    if_(local<meta.z,[&]{fn(Cluster{meta.x,meta.y!=0u,index},local,meta.w);});
                 } else {
                     auto record = clusters->read(index), metadata = info->read(index);
                     if_((record.x < buffers.page_count)&(local < metadata.x), [&] {
@@ -521,8 +558,8 @@ namespace cubemap
                         if_(local_error>0.f,[&]{
                             // Frobenius norm conservatively bounds the
                             // local-to-world displacement, including scale.
-                            lod_error=local_error*sqrt(dot(m.a.xyz(),m.a.xyz())+
-                                dot(m.b.xyz(),m.b.xyz())+dot(m.c.xyz(),m.c.xyz()));
+                            lod_error=local_error*(has_transform_cache?m.error_scale:
+                                sqrt(dot(m.a.xyz(),m.a.xyz())+dot(m.b.xyz(),m.b.xyz())+dot(m.c.xyz(),m.c.xyz())));
                         });
                     }
                     Float2 bary=make_float2(0.f);
@@ -598,8 +635,9 @@ namespace cubemap
         static constexpr U SIDE=1024u, SUB=4u, ROOTS=SIDE*SIDE, GROUP=8u, MAX_REFS=96u;
         static_assert(LANES%GROUP==0u);
         static constexpr U INCOMPLETE=0x80000000u,CAPPED=0x40000000u,REFINED=0x20000000u,
-            GROUPED=0x10000000u,WINNER=0x08000000u,COUNT_MASK=0xffu;
-        struct Projected { double x[3],y[3],z[3],guard,depth_guard; };
+            GROUPED=0x10000000u,WINNER=0x08000000u,SHARED=0x04000000u,
+            COUNT_MASK=0x7ffu,HEAD_SHIFT=11u,MAX_GROUPS=COUNT_MASK-1u,BLOCK=8u;
+        struct Projected { double x[3],y[3],z[3],guard,depth_guard; bool conditioned=true; };
         struct Cell {
             float upper=INFINITY,lower=INFINITY,omitted_same=INFINITY,omitted_other=INFINITY;
             U winner=INVALID,slot=INVALID,front=0u,full=0u,cursor=0u,tail_cursor=0u;
@@ -608,15 +646,44 @@ namespace cubemap
         };
         Buffer<I4> cells;
         Buffer<U> refs;
+        Buffer<luisa::uint2> pairs;
+        Buffer<U> equation_offsets;
+        Buffer<F4> equations;
+        std::vector<luisa::uint2> pair_keys;
+        mutable std::vector<U> hot_pairs;
+        U equation_capacity=0u;
+        mutable U equation_pairs=0u;
         Buffer<F4> rays;
         nanite_renderer *renderer=nullptr;
-        U slots=0u,capacity=0u,stride=2u;
+        U slots=0u,capacity=0u,stride=2u,pair_count=0u;
         mutable U full_cells=0u,capped_cells=0u,incomplete_cells=0u,front_refs=0u,
             refined_cells=0u,grouped_cells=0u,root_incomplete=0u,child_incomplete=0u;
+        UInt2 identity(UInt key) const {
+            if(pair_count){auto p=pairs->read(key/LANES);return make_uint2(p.x*LANES+key%LANES,p.y);}
+            return make_uint2(key/slots,key%slots);
+        }
         UInt2 ref(UInt base,UInt index) const {
             UInt at=base+index*stride;
-            if(stride==1u) {UInt key=refs->read(at);return make_uint2(key/slots,key%slots);}
+            if(stride==1u)return identity(refs->read(at));
             return make_uint2(refs->read(at),refs->read(at+1u));
+        }
+        static bool pair_less(luisa::uint2 a,luisa::uint2 b){return a.x<b.x||(a.x==b.x&&a.y<b.y);}
+        U pair_index(U cluster,U slot) const {
+            auto key=luisa::make_uint2(cluster,slot);
+            auto it=std::lower_bound(pair_keys.begin(),pair_keys.end(),key,pair_less);
+            return it!=pair_keys.end()&&it->x==cluster&&it->y==slot?U(it-pair_keys.begin()):INVALID;
+        }
+        UInt encode(UInt id,UInt slot) const {
+            if(!pair_count)return id*slots+slot;
+            UInt lo=0u,hi=pair_count,cluster=id/LANES;
+            loop([&]{
+                if_(lo>=hi,[&]{break_();});
+                UInt mid=lo+(hi-lo)/2u;auto p=pairs->read(mid);
+                if_((p.x<cluster)|((p.x==cluster)&(p.y<slot)),[&]{lo=mid+1u;}).else_([&]{hi=mid;});
+            });
+            UInt key=INVALID;
+            if_(lo<pair_count,[&]{auto p=pairs->read(lo);if_((p.x==cluster)&(p.y==slot),[&]{key=lo*LANES+id%LANES;});});
+            return key;
         }
         UInt4 entry(UInt cell) const {
             UInt4 e=cells->read(cell&(ROOTS-1u));
@@ -677,6 +744,30 @@ namespace cubemap
                 fn(y*side+x,std::nextafter(float(lo),-INFINITY),std::nextafter(float(hi),INFINITY),cover);
             }
         }
+        static std::array<F4,4> equation(const Projected &t) {
+            std::array<F4,4> out{};
+            if(!t.conditioned)return out;
+            double dx=t.x[1]-t.x[0],dy=t.y[1]-t.y[0],ex=t.x[2]-t.x[0],ey=t.y[2]-t.y[0];
+            double area=dx*ey-dy*ex,sign=area<0.?-1.:1.;
+            if(std::abs(area)<1e-8||!std::isfinite(area))return out;
+            double guard=t.guard*12.+.001;
+            for(U k=0u;k<3u;++k){U j=(k+1u)%3u;
+                double x=t.x[j]-t.x[k],y=t.y[j]-t.y[k],len=std::hypot(x,y);
+                if(len<guard*2.)return {};
+                double a=-y*sign/len,b=x*sign/len,c=-a*t.x[k]-b*t.y[k];
+                double err=guard+4e-6*(std::abs(a)*SIDE+std::abs(b)*SIDE+std::abs(c));
+                if(!std::isfinite(err)||err>1e10)return {};
+                out[k]=luisa::make_float4(float(a),float(b),float(c),std::nextafter(float(err),INFINITY));
+            }
+            double zx=((t.z[1]-t.z[0])*ey-(t.z[2]-t.z[0])*dy)/area;
+            double zy=(dx*(t.z[2]-t.z[0])-ex*(t.z[1]-t.z[0]))/area;
+            double z0=t.z[0]-zx*t.x[0]-zy*t.y[0];
+            double error=t.depth_guard*12.+guard*(std::abs(zx)+std::abs(zy))+
+                4e-6*(std::abs(zx)*SIDE+std::abs(zy)*SIDE+std::abs(z0));
+            if(!std::isfinite(error)||error>1e10||!std::isfinite(z0)||std::abs(zx)>1e8||std::abs(zy)>1e8)return {};
+            out[3]=luisa::make_float4(float(zx),float(zy),float(z0),std::nextafter(float(error),INFINITY));
+            return out;
+        }
         U build(Stream &stream,F3 probe,F3 half,F3 f,F3 r,F3 u) const
         {
             if(!enabled())return 0u;
@@ -704,11 +795,15 @@ namespace cubemap
                         for(U t=0;t<count;++t)indices[t]=nanite_packed::decode_channel(words,rec.y,3u,t);
                         for(U logical:d.instances){
                             U slot=binding.vis.physical_instance_slot(logical);if(slot>=slots)return false;
+                            U identity=d.first_cluster+k;
+                            if(pair_count){identity=pair_index(identity,slot);if(identity==INVALID)return false;}
                             auto a=scene.instance_transform(logical,0u),b=scene.instance_transform(logical,1u),c=scene.instance_transform(logical,2u);
                             auto ax=f3(a.x,b.x,c.x),ay=f3(a.y,b.y,c.y),az=f3(a.z,b.z,c.z);
                             double determinant=project(ax,cross_cpu(ay,az));
                             double scale=std::sqrt(project(ax,ax)*project(ay,ay)*project(az,az));
                             if(!std::isfinite(determinant)||std::abs(determinant)<=1e-20||std::abs(determinant)<1e-7*scale)return false;
+                            double sa=project(ax,ax),sb=project(ay,ay),sc=project(az,az);
+                            bool conditioned=std::abs(determinant)>.5*scale&&std::max({sa,sb,sc})<16.*std::min({sa,sb,sc});
                             std::array<double,LANES> x{},y{},z{},error{};
                             for(U i=0;i<LANES;++i){
                                 auto p=positions[i];
@@ -726,12 +821,12 @@ namespace cubemap
                                 if(i>=LANES||j>=LANES||l>=LANES)return false;
                                 double guard=std::max({error[i],error[j],error[l]});
                                 Projected tri{{x[i],x[j],x[l]},{y[i],y[j],y[l]},{z[i],z[j],z[l]},
-                                    std::max(1e-5,guard*SIDE/std::min(ex,ey)),guard*3.};
+                                    std::max(1e-5,guard*SIDE/std::min(ex,ey)),guard*3.,conditioned};
                                 if(!std::isfinite(tri.x[0]+tri.x[1]+tri.x[2]+tri.y[0]+tri.y[1]+tri.y[2]+tri.z[0]+tri.z[1]+tri.z[2]+tri.guard+tri.depth_guard))return false;
                                 double w=std::min(double(SIDE),std::max({tri.x[0],tri.x[1],tri.x[2]})-std::min({tri.x[0],tri.x[1],tri.x[2]})+2.*tri.guard+2.);
                                 double h=std::min(double(SIDE),std::max({tri.y[0],tri.y[1],tri.y[2]})-std::min({tri.y[0],tri.y[1],tri.y[2]})+2.*tri.guard+2.);
                                 visits+=uint64_t(std::ceil(w)*std::ceil(h));if(visits>180000000ull)return false;
-                                fn(tri,(d.first_cluster+k)*LANES+t,slot);
+                                fn(tri,identity*LANES+t,slot);
                             }
                         }
                     }
@@ -743,14 +838,16 @@ namespace cubemap
                 if(cover&&hi<c.upper){c.upper=hi;c.winner=id;c.slot=slot;}
             };
             auto count=[](Cell &c,U id,U slot,float lo){
-                U group=id/GROUP*GROUP;
-                if(group!=c.last_group||slot!=c.last_slot){
-                    c.last_group=group;c.last_slot=slot;
-                    if(c.groups<255u)++c.groups;
-                }
                 if(id==c.winner&&slot==c.slot)return;
                 if(c.full<=MAX_REFS)++c.full;
-                if(lo<=c.upper){if(c.front<=MAX_REFS)++c.front;}
+                if(lo<=c.upper){
+                    if(c.front<=MAX_REFS)++c.front;
+                    U group=id/GROUP*GROUP;
+                    if(group!=c.last_group||slot!=c.last_slot){
+                        c.last_group=group;c.last_slot=slot;
+                        if(c.groups<=MAX_GROUPS)++c.groups;
+                    }
+                }
                 else if(slot==c.slot)c.omitted_same=std::min(c.omitted_same,lo);
                 else c.omitted_other=std::min(c.omitted_other,lo);
             };
@@ -764,22 +861,32 @@ namespace cubemap
             // Reserve room for difficult cells before spending the arena on
             // optional hidden-depth candidates. All offsets are word offsets.
             size_t used=0u;
+            auto full=[](const Cell &c){return c.full==c.front&&c.omitted_same==INFINITY&&c.omitted_other==INFINITY;};
             auto front_cost=[&](const Cell &c){
-                bool full=c.full==c.front&&c.omitted_same==INFINITY&&c.omitted_other==INFINITY;
-                return size_t(c.front+U(c.winner!=INVALID))*stride+(full?0u:2u);
+                return c.front>MAX_REFS?size_t(-1):size_t(c.front+U(c.winner!=INVALID))*stride+(full(c)?0u:2u);
             };
-            auto front=[&](Cell &c,size_t limit){
-                if(c.selected||c.sub!=INVALID||c.front>MAX_REFS)return;
-                size_t n=front_cost(c);if(used+n>limit)return;
-                c.selected=true;c.all=c.full==c.front&&c.omitted_same==INFINITY&&c.omitted_other==INFINITY;used+=n;
+            auto group_cost=[&](const Cell &c){
+                U n=c.groups+U(c.winner!=INVALID);
+                if(c.groups>MAX_GROUPS||n>COUNT_MASK)return size_t(-1);
+                return size_t(n)*(stride+2u)+size_t((n+BLOCK-1u)/BLOCK)*2u+(full(c)?0u:2u);
             };
+            auto choice=[&](const Cell &c){return std::min(front_cost(c),group_cost(c));};
             auto allocate_front=[&](U first,U end,size_t limit){
-                std::array<std::vector<U>,MAX_REFS+1u> bins;
-                for(U i=first;i<end;++i){auto &c=work[i];if(c.front<=MAX_REFS&&!c.selected&&c.sub==INVALID)bins[c.front].push_back(i);}
-                for(auto &bin:bins)for(U i:bin)front(work[i],limit);
+                std::vector<std::pair<size_t,U>> candidates;
+                candidates.reserve(end-first);
+                for(U i=first;i<end;++i){auto &c=work[i];if(c.selected||c.sub!=INVALID)continue;
+                    size_t n=choice(c);if(n==size_t(-1))continue;
+                    if(!n){c.selected=c.all=true;continue;}
+                    candidates.emplace_back(n,i);
+                }
+                std::sort(candidates.begin(),candidates.end());
+                for(auto [n,i]:candidates){auto &c=work[i];
+                    if(n>limit-used)break;
+                    c.selected=true;c.all=full(c);c.grouped=group_cost(c)<front_cost(c);used+=n;
+                }
             };
             size_t required=0u;bool dense=false;
-            for(auto &c:work){if(c.front>MAX_REFS)dense=true;else required+=front_cost(c);}
+            for(auto &c:work){auto n=choice(c);if(n==size_t(-1))dense=true;else required+=n;}
             size_t root_limit=(dense||required>capacity)?size_t(capacity)*7u/8u:capacity;
             allocate_front(0u,ROOTS,root_limit);
 
@@ -794,12 +901,15 @@ namespace cubemap
             }
             work.resize(ROOTS+children);
             used+=size_t(children)*4u;
-            auto visit_fine=[&](const Projected &tri,U i,auto fn){
-                if(work[i].sub==INVALID)return;
+            auto visit_in_root=[&](const Projected &tri,U i,auto fn){
                 Projected fine=tri;
                 for(U k=0;k<3u;++k){fine.x[k]=(tri.x[k]-double(i%SIDE))*SUB;fine.y[k]=(tri.y[k]-double(i/SIDE))*SUB;}
                 fine.guard*=SUB;
-                visit(fine,[&](U j,float lo,float hi,bool cover){fn(ROOTS+work[i].sub+j,lo,hi,cover);},SUB);
+                visit(fine,fn,SUB);
+            };
+            auto visit_fine=[&](const Projected &tri,U i,auto fn){
+                if(work[i].sub==INVALID)return;
+                visit_in_root(tri,i,[&](U j,float lo,float hi,bool cover){fn(ROOTS+work[i].sub+j,lo,hi,cover);});
             };
             auto visit_children=[&](const Projected &tri,auto fn){
                 visit(tri,[&](U i,float,float,bool){visit_fine(tri,i,fn);});
@@ -814,23 +924,10 @@ namespace cubemap
             }
             allocate_front(ROOTS,U(work.size()),capacity);
             allocate_front(0u,ROOTS,capacity);
-            // Complete groups of eight adjacent source triangles are a
-            // second local representation for dense leaves. Extra triangles
-            // are tested exactly; a group can never certify a false miss.
-            std::array<std::vector<U>,255u> groups;
-            for(U i=0u;i<work.size();++i){
-                auto &c=work[i];if(!c.selected&&c.sub==INVALID&&c.groups<255u&&c.groups+U(c.winner!=INVALID)<=255u)
-                    groups[c.groups].push_back(i);
-            }
-            for(auto &bin:groups)for(U i:bin){auto &c=work[i];
-                size_t n=size_t(c.groups+U(c.winner!=INVALID))*(stride+2u);
-                if(used+n>capacity)continue;
-                c.selected=c.all=c.grouped=true;used+=n;
-            }
             // Upgrade full-depth lists only after all useful local coverage.
             std::array<std::vector<U>,MAX_REFS+1u> upgrades;
             for(U i=0u;i<work.size();++i){auto &c=work[i];
-                if(c.selected&&!c.all&&c.full<=MAX_REFS&&c.full>c.front)upgrades[c.full-c.front].push_back(i);
+                if(c.selected&&!c.grouped&&!c.all&&c.full<=MAX_REFS&&c.full>c.front)upgrades[c.full-c.front].push_back(i);
             }
             for(U extra=1u;extra<=MAX_REFS;++extra)for(U i:upgrades[extra]){
                 size_t added=size_t(extra)*stride;
@@ -841,7 +938,7 @@ namespace cubemap
             std::vector<U> data(size_t(children)*4u);
             data.reserve(capacity);
             auto put=[&](U at,U id,U slot){
-                if(stride==1u)data[at]=U(uint64_t(id)*slots+slot);
+                if(stride==1u)data[at]=pair_count?id:U(uint64_t(id)*slots+slot);
                 else {data[at]=id;data[at+1u]=slot;}
             };
             for(U i=0u;i<work.size();++i){auto &c=work[i];auto &d=directory[i];
@@ -851,13 +948,13 @@ namespace cubemap
                 if(!c.selected)continue;
                 U n=(c.grouped?c.groups:(c.all?c.full:c.front))+U(winner);
                 U head=c.grouped?n:c.front+U(winner);
-                d.x=U(data.size());d.y=n|(head<<8u)|(c.all?0u:CAPPED)|(c.grouped?GROUPED:0u)|(winner?WINNER:0u);
+                d.x=U(data.size());d.y=n|(head<<HEAD_SHIFT)|(c.all?0u:CAPPED)|(c.grouped?GROUPED:0u)|(c.grouped&&i<ROOTS?SHARED:0u)|(winner?WINNER:0u);
                 U step=stride+(c.grouped?2u:0u);
-                data.resize(data.size()+size_t(n)*step+(c.all?0u:2u));
+                data.resize(data.size()+size_t(n)*step+(c.all?0u:2u)+(c.grouped?size_t((n+BLOCK-1u)/BLOCK)*2u:0u));
                 if(winner){put(d.x+c.cursor++*step,c.winner,c.slot);
-                    if(c.grouped){data[d.x+stride]=1u;data[d.x+stride+1u]=std::bit_cast<U>(c.lower);}
+                    if(c.grouped){data[d.x+stride]=0xffff0001u;data[d.x+stride+1u]=std::bit_cast<U>(c.lower);}
                 }
-                if(!c.all){data[d.x+n*stride]=std::bit_cast<U>(c.omitted_same);data[d.x+n*stride+1u]=std::bit_cast<U>(c.omitted_other);}
+                if(!c.all){data[d.x+n*step]=std::bit_cast<U>(c.omitted_same);data[d.x+n*step+1u]=std::bit_cast<U>(c.omitted_other);}
                 c.last_group=c.last_slot=INVALID;
             }
             for(U i=0u;i<work.size();++i){auto &c=work[i];auto &d=directory[i];
@@ -865,10 +962,18 @@ namespace cubemap
                     d.x=U(data.size());d.y=INCOMPLETE|WINNER|1u;data.resize(data.size()+stride);put(d.x,c.winner,c.slot);
                 }
             }
-            auto fill=[&](U i,U id,U slot,float lo){
-                auto &c=work[i];auto &d=directory[i];if(!c.selected)return;
-                U head=(d.y>>8u)&COUNT_MASK;
-                if(c.grouped){U group=id/GROUP*GROUP;
+            hot_pairs.assign(pair_count,0u);
+            auto fill=[&](U i,U id,U slot,float lo,const Projected &tri){
+                auto &c=work[i];auto &d=directory[i];
+                if(pair_count&&(i>=ROOTS||c.grouped||!c.selected)){
+                    auto &score=hot_pairs[id/LANES];U weight=!c.selected?8u:2u;
+                    score+=std::min(weight,INVALID-score);
+                }
+                if(!c.selected)return;
+                U head=(d.y>>HEAD_SHIFT)&COUNT_MASK;
+                if(c.grouped){
+                    if(lo>c.upper||(id==c.winner&&slot==c.slot))return;
+                    U group=id/GROUP*GROUP;
                     if(group!=c.last_group||slot!=c.last_slot){
                         c.last_group=group;c.last_slot=slot;
                         if(c.cursor<head){
@@ -879,7 +984,9 @@ namespace cubemap
                     if(c.tail_cursor)return;
                     if(c.cursor>U(c.winner!=INVALID)){
                         U at=d.x+(c.cursor-1u)*(stride+2u)+stride;
-                        data[at]|=1u<<(id%GROUP);
+                        U child_mask=0xffffu;
+                        if(i<ROOTS){child_mask=0u;visit_in_root(tri,i,[&](U j,float,float,bool){child_mask|=1u<<j;});if(!child_mask)child_mask=0xffffu;}
+                        data[at]|=(1u<<(id%GROUP))|(child_mask<<16u);
                         data[at+1u]=std::bit_cast<U>(std::min(lo,std::bit_cast<float>(data[at+1u])));
                     }
                 }else if(id!=c.winner||slot!=c.slot){
@@ -889,14 +996,32 @@ namespace cubemap
             };
             if(!enumerate([&](const Projected &tri,U id,U slot){
                 visit(tri,[&](U i,float lo,float,bool){
-                    fill(i,id,slot,lo);
-                    if(children)visit_fine(tri,i,[&](U j,float fine_lo,float,bool){fill(j,id,slot,fine_lo);});
+                    fill(i,id,slot,lo,tri);
+                    if(children)visit_fine(tri,i,[&](U j,float fine_lo,float,bool){fill(j,id,slot,fine_lo,tri);});
                 });
             }))return 0u;
+            for(U i=0u;i<work.size();++i){auto &c=work[i];auto &e=directory[i];
+                if(!c.selected||!c.grouped)continue;
+                U n=e.y&COUNT_MASK,step=stride+2u,first=U(c.winner!=INVALID);
+                // Keep the certified covering triangle first; order the
+                // rest by shared footprint so nearby child masks cohere.
+                std::vector<std::array<U,4>> records;records.reserve(n-first);
+                for(U k=first;k<n;++k){std::array<U,4> r{};std::copy_n(data.begin()+e.x+k*step,step,r.begin());records.push_back(r);}
+                std::stable_sort(records.begin(),records.end(),[&](auto a,auto b){
+                    return (a[stride]>>16u)<(b[stride]>>16u);
+                });
+                for(U k=first;k<n;++k)std::copy_n(records[k-first].begin(),step,data.begin()+e.x+k*step);
+                U blocks=e.x+n*step+(c.all?0u:2u);
+                for(U k=0u;k<n;k+=BLOCK){float lower=INFINITY;U mask=0u;
+                    for(U j=k;j<std::min(n,k+BLOCK);++j){U at=e.x+j*step+stride;
+                        mask|=data[at]>>16u;lower=std::min(lower,std::bit_cast<float>(data[at+1u]));}
+                    data[blocks+(k/BLOCK)*2u]=mask;data[blocks+(k/BLOCK)*2u+1u]=std::bit_cast<U>(lower);
+                }
+            }
             full_cells=capped_cells=incomplete_cells=refined_cells=grouped_cells=root_incomplete=child_incomplete=0u;
             for(U i=0u;i<work.size();++i){
                 auto &c=work[i];auto &e=directory[i];
-                if(c.selected&&(c.cursor!=((e.y>>8u)&COUNT_MASK)||c.cursor+c.tail_cursor!=(e.y&COUNT_MASK)))e.y=INCOMPLETE;
+                if(c.selected&&(c.cursor!=((e.y>>HEAD_SHIFT)&COUNT_MASK)||c.cursor+c.tail_cursor!=(e.y&COUNT_MASK)))e.y=INCOMPLETE;
                 if(e.y&REFINED)++refined_cells;
                 else if(e.y&INCOMPLETE){++incomplete_cells;if(i<ROOTS)++root_incomplete;else ++child_incomplete;}
                 else if(e.y&CAPPED)++capped_cells;
@@ -904,6 +1029,23 @@ namespace cubemap
                 if(i>=ROOTS){U at=(i-ROOTS)*4u;data[at]=e.x;data[at+1u]=e.y;data[at+2u]=e.z;data[at+3u]=e.w;}
             }
             if(data.size()>capacity)return 0u;
+            equation_pairs=0u;
+            if(equation_capacity){
+                std::vector<U> order;order.reserve(pair_count);
+                for(U i=0u;i<pair_count;++i)if(hot_pairs[i])order.push_back(i);
+                std::sort(order.begin(),order.end(),[&](U a,U b){return hot_pairs[a]>hot_pairs[b];});
+                std::vector<U> offsets(pair_count,INVALID);
+                equation_pairs=U(std::min<size_t>(order.size(),equation_capacity/LANES));
+                std::vector<F4> values(size_t(equation_pairs)*LANES*4u);
+                for(U i=0u;i<equation_pairs;++i)offsets[order[i]]=i*LANES*4u;
+                if(equation_pairs&&!enumerate([&](const Projected &tri,U id,U){
+                    U base=offsets[id/LANES];if(base==INVALID)return;
+                    auto eq=equation(tri);std::copy(eq.begin(),eq.end(),values.begin()+base+(id%LANES)*4u);
+                }))return 0u;
+                stream<<equation_offsets.copy_from(offsets.data());
+                if(!values.empty())stream<<equations.view(0u,values.size()).copy_from(values.data());
+                stream<<synchronize();
+            }
             front_refs=U(data.size());
             stream<<cells.copy_from(directory.data());if(!data.empty())stream<<refs.view(0u,data.size()).copy_from(data.data());stream<<synchronize();
             return 1u;
@@ -1320,17 +1462,37 @@ namespace cubemap
             constexpr uint64_t directory_bytes=uint64_t(SunAtlas::SIDE)*SunAtlas::SIDE*sizeof(I4);
             if(slots&&slots<=INVALID/6u&&atlas_budget>directory_bytes+ray_bytes+4u*1048576u){
                 sun_atlas.renderer=renderer;sun_atlas.slots=U(slots);
-                sun_atlas.capacity=U((atlas_budget-directory_bytes-ray_bytes)/sizeof(U));
-                uint64_t max_id=0u;
+                uint64_t max_id=0u,pair_total=0u;
                 for(U draw:source_draws){const auto &d=scene.basic_draws[draw];
                     max_id=std::max(max_id,(uint64_t(d.first_cluster)+d.cluster_count)*LANES);
+                    pair_total+=uint64_t(d.cluster_count)*d.instances.size();
                 }
-                // Encode the pair only when every possible source identity
-                // fits; large scenes retain the original lossless two words.
                 sun_atlas.stride=max_id<=uint64_t(INVALID)/slots?1u:2u;
+                uint64_t pair_bytes=0u;
+                uint64_t pair_budget=std::min<uint64_t>(4u*1048576u,(atlas_budget-directory_bytes-ray_bytes)/8u);
+                if(sun_atlas.stride==2u&&pair_total&&pair_total<=INVALID/LANES&&pair_total<=pair_budget/sizeof(luisa::uint2)){
+                    auto &keys=sun_atlas.pair_keys;keys.reserve(size_t(pair_total));
+                    for(U draw:source_draws){const auto &d=scene.basic_draws[draw];
+                        for(U k=0u;k<d.cluster_count;++k)for(U logical:d.instances)
+                            keys.push_back(luisa::make_uint2(d.first_cluster+k,binding.vis.physical_instance_slot(logical)));
+                    }
+                    std::sort(keys.begin(),keys.end(),SunAtlas::pair_less);
+                    keys.erase(std::unique(keys.begin(),keys.end(),[](auto a,auto b){return a.x==b.x&&a.y==b.y;}),keys.end());
+                    sun_atlas.pair_count=U(keys.size());pair_bytes=uint64_t(keys.size())*sizeof(luisa::uint2);
+                    sun_atlas.pairs=upload(gpu,stream,keys);sun_atlas.stride=1u;
+                }
+                sun_atlas.capacity=U((atlas_budget-directory_bytes-ray_bytes-pair_bytes)/sizeof(U));
                 sun_atlas.cells=gpu.create_buffer<I4>(size_t(SunAtlas::SIDE)*SunAtlas::SIDE);
                 sun_atlas.refs=gpu.create_buffer<U>(sun_atlas.capacity);
                 sun_atlas.rays=gpu.create_buffer<F4>(size_t(slots)*6u);
+                if(sun_atlas.pair_count){
+                    uint64_t directory=uint64_t(sun_atlas.pair_count)*sizeof(U),budget=4u*1048576u;
+                    if(directory+LANES*4u*sizeof(F4)<=budget){
+                        sun_atlas.equation_capacity=U((budget-directory)/(4u*sizeof(F4)));
+                        sun_atlas.equation_offsets=gpu.create_buffer<U>(sun_atlas.pair_count);
+                        sun_atlas.equations=gpu.create_buffer<F4>(size_t(sun_atlas.equation_capacity)*4u);
+                    }
+                }
             }
             // The hot any-hit kernel needs only three coordinates and the
             // local triangle indices. Cache frequent source clusters first,
@@ -1391,6 +1553,51 @@ namespace cubemap
             std::vector<F4>().swap(wide_boxes);std::vector<F4>().swap(triangle_boxes);
             std::vector<I4>().swap(wide_children);std::vector<I4>().swap(wide_leaves);
             std::vector<U>().swap(wide_parents);
+        }
+        // Refill the existing bounded exact-position cache from actual
+        // atlas pressure, not camera position or mesh instance count alone.
+        void refresh_shadow_cache(Stream &stream) {
+            if(!shadow_cached||shadow_complete||sun_atlas.hot_pairs.empty())return;
+            size_t count=shadow_offsets.size(),capacity=shadow_positions.size();
+            if(capacity<LANES)return;
+            std::vector<uint64_t> frequency(count,0u);
+            for(U i=0u;i<sun_atlas.pair_count;++i){U id=sun_atlas.pair_keys[i].x;
+                if(id<count)frequency[id]+=sun_atlas.hot_pairs[i];
+            }
+            if(std::none_of(frequency.begin(),frequency.end(),[](auto n){return n!=0u;}))return;
+            const auto &scene=*sun_atlas.renderer->generation->bindings->scene;
+            struct Candidate {uint64_t score;U cluster,page,local,count;};
+            std::vector<Candidate> candidates;
+            std::vector<bool> seen(count,false);
+            for(const auto &d:scene.basic_draws){
+                if(d.cluster_level||d.instances.empty())continue;
+                for(U k=0u;k<d.cluster_count;++k){
+                    U id=d.first_cluster+k,n=scene.cluster_information(d,k).x;
+                    if(id>=count||seen[id]||!n||n>LANES)continue;
+                    seen[id]=true;auto r=scene.cluster_record(d,k);
+                    uint64_t score=frequency[id]*1024u+std::min<size_t>(d.instances.size(),1023u);
+                    candidates.push_back({score,id,r.x,r.y,n});
+                }
+            }
+            std::sort(candidates.begin(),candidates.end(),[](auto a,auto b){return a.score>b.score;});
+            candidates.resize(std::min(candidates.size(),capacity/LANES));
+            std::sort(candidates.begin(),candidates.end(),[](auto a,auto b){return a.page<b.page||(a.page==b.page&&a.local<b.local);});
+            std::vector<U> offsets(count,INVALID),words;
+            std::vector<I4> decoded;decoded.reserve(capacity);
+            U last=INVALID;
+            for(auto c:candidates){
+                if(c.page!=last){auto page=nanite_detail::decode_geometry_page(scene.pages[c.page],true);
+                    words.resize(page.size()*4u);std::memcpy(words.data(),page.data(),words.size()*sizeof(U));last=c.page;}
+                std::array<U,LANES> indices{};U lanes=c.count;
+                for(U t=0u;t<c.count;++t){U v=indices[t]=nanite_packed::decode_channel(words,c.local,3u,t);
+                    lanes=std::max({lanes,(v&255u)+1u,((v>>8u)&255u)+1u,((v>>16u)&255u)+1u});}
+                if(lanes>LANES||decoded.size()+lanes>capacity)continue;
+                offsets[c.cluster]=U(decoded.size());
+                for(U i=0u;i<lanes;++i)decoded.push_back(luisa::make_uint4(
+                    nanite_packed::decode_channel(words,c.local,0u,i),nanite_packed::decode_channel(words,c.local,1u,i),
+                    nanite_packed::decode_channel(words,c.local,2u,i),indices[i]));
+            }
+            if(!decoded.empty())stream<<shadow_offsets.copy_from(offsets.data())<<shadow_positions.view(0u,decoded.size()).copy_from(decoded.data())<<synchronize();
         }
     };
 
@@ -1507,7 +1714,7 @@ namespace cubemap
         // ordinary exact BVH. An incomplete list can prove a hit but never
         // a miss. Keep expensive fallback out of the ray-only shader.
         UInt sun_cell(Float3 origin,UInt receiver,UInt instance,Float min_t,Float self_min_t,
-            UInt cell,Float depth) const
+            UInt cell,Float depth,Float2 grid) const
         {
             Hit hit{UInt(INVALID),UInt(INVALID),Float(1e30f)};
             auto triangle=[&](const Ray &ray,const Vertices &v,UInt id,UInt slot){
@@ -1524,7 +1731,7 @@ namespace cubemap
                 };
                 auto packed=[&]{
                     auto run=[&](const Cluster &c){auto p=decoder.position_channels(c);test([&](UInt t){return decoder.vertices(c,t,p);});};
-                    if(decoder.use_descriptors){auto c=decoder.cluster_descriptors->read(cluster);if_(c.z!=0u,[&]{run(Cluster{c.x,c.y!=0u});});}
+                    if(decoder.use_descriptors){auto c=decoder.cluster_descriptors->read(cluster);if_(c.z!=0u,[&]{run(Cluster{c.x,c.y!=0u,cluster});});}
                     else {auto rec=decoder.clusters->read(cluster);UInt page=decoder.table->read(rec.x);if_(page!=INVALID,[&]{run(decoder.cluster(page,rec.y,cluster));});}
                 };
                 if(geometry.shadow_cached) {
@@ -1543,25 +1750,69 @@ namespace cubemap
                 // Full-depth upgrades keep the old front set first. If
                 // the receiver lies before the depth cap, do not decode
                 // any of the extra hidden layer candidates.
-                if_(complete&((entry.y&(SunAtlas::CAPPED|SunAtlas::GROUPED))==0u)&(depth-min_t<=upper),[&]{count=min(count,(entry.y>>8u)&SunAtlas::COUNT_MASK);});
+                if_(complete&((entry.y&(SunAtlas::CAPPED|SunAtlas::GROUPED))==0u)&(depth-min_t<=upper),[&]{count=min(count,(entry.y>>SunAtlas::HEAD_SHIFT)&SunAtlas::COUNT_MASK);});
                 result=sun_certificate(entry,receiver,instance,min_t,self_min_t,depth);
                 if_(result==2u,[&]{
                         result=ite(complete,UInt(3u),UInt(2u));
                         UInt last_slot=INVALID,axes=0u;
                         Bool valid=false;
                         Float3 o=make_float3(0.f),d=make_float3(0.f),inv=make_float3(0.f),shear=make_float3(0.f);
-                        for(auto k:dynamic_range(count)){
-                            Bool group_list=(entry.y&SunAtlas::GROUPED)!=0u;
-                            UInt at=entry.x+k*(geometry.sun_atlas.stride+ite(group_list,2u,0u));
+                        Bool group_list=(entry.y&SunAtlas::GROUPED)!=0u,shared=(entry.y&SunAtlas::SHARED)!=0u;
+                        UInt child=1u<<(cell/SunAtlas::ROOTS),step=geometry.sun_atlas.stride+ite(group_list,2u,0u);
+                        UInt blocks=entry.x+count*step+ite((entry.y&SunAtlas::CAPPED)!=0u,2u,0u);
+                        UInt k=0u;
+                        loop([&]{
+                            if_((k>=count)|(hit.id!=INVALID),[&]{break_();});
+                            Bool block_relevant=true;
+                            if_(group_list&(k%SunAtlas::BLOCK==0u),[&]{
+                                UInt at=blocks+k/SunAtlas::BLOCK*2u;
+                                UInt mask=geometry.sun_atlas.refs->read(at);
+                                Float lo=as<float>(geometry.sun_atlas.refs->read(at+1u));
+                                block_relevant=(!shared|((mask&child)!=0u))&(depth-min_t>lo);
+                            });
+                            if_(block_relevant,[&]{
+                            UInt at=entry.x+k*step;
                             auto ref=geometry.sun_atlas.ref(at,UInt(0u));
                             Bool grouped=group_list&((k!=0u)|((entry.y&SunAtlas::WINNER)==0u));
                             Bool relevant=true;UInt mask=1u;
                             if_(grouped,[&]{
                                 mask=geometry.sun_atlas.refs->read(at+geometry.sun_atlas.stride);
                                 Float lo=as<float>(geometry.sun_atlas.refs->read(at+geometry.sun_atlas.stride+1u));
-                                relevant=depth-ite(ref.y==instance,self_min_t,min_t)>lo;
+                                relevant=(!shared|(((mask>>16u)&child)!=0u))&(depth-ite(ref.y==instance,self_min_t,min_t)>lo);
                             });
-                            if_(relevant&(grouped|(ref.x!=receiver)|(ref.y!=instance)),[&]{
+                            if(geometry.sun_atlas.equation_capacity){
+                                if_(relevant,[&]{
+                                    UInt key=geometry.sun_atlas.refs->read(at);
+                                    UInt base=geometry.sun_atlas.equation_offsets->read(key/LANES);
+                                    if_(base!=INVALID,[&]{
+                                        UInt first=key%LANES,n=ite(grouped,UInt(SunAtlas::GROUP),UInt(1u));
+                                        auto p=make_float3(grid,1.f);
+                                        Float tolerance=ite(ref.y==instance,self_min_t,min_t);
+                                        for(auto j:dynamic_range(n)){
+                                            UInt bit=1u<<j;
+                                            if_((mask&bit)!=0u,[&]{
+                                                UInt id=ref.x+j;
+                                                if_((id==receiver)&(ref.y==instance),[&]{mask&=~bit;}).else_([&]{
+                                                    UInt at=base+(first+j)*4u;
+                                                    auto e0=geometry.sun_atlas.equations->read(at);
+                                                    if_(e0.w>0.f,[&]{
+                                                        auto e1=geometry.sun_atlas.equations->read(at+1u),e2=geometry.sun_atlas.equations->read(at+2u),plane=geometry.sun_atlas.equations->read(at+3u);
+                                                        Float v0=dot(e0.xyz(),p),v1=dot(e1.xyz(),p),v2=dot(e2.xyz(),p);
+                                                        Float z=dot(plane.xyz(),p);
+                                                        Bool outside=(v0< -e0.w)|(v1< -e1.w)|(v2< -e2.w)|(depth-tolerance<=z-plane.w);
+                                                        Bool inside=(v0>e0.w)&(v1>e1.w)&(v2>e2.w)&(depth-tolerance>z+plane.w);
+                                                        if_(outside,[&]{mask&=~bit;}).else_([&]{
+                                                            if_(inside,[&]{hit.id=id;hit.instance=ref.y;});
+                                                        });
+                                                    });
+                                                });
+                                            });
+                                            if_(hit.id!=INVALID,[&]{break_();});
+                                        }
+                                    });
+                                });
+                            }
+                            if_(relevant&((mask&255u)!=0u)&(hit.id==INVALID)&(grouped|(ref.x!=receiver)|(ref.y!=instance)),[&]{
                                 if_(ref.y!=last_slot,[&]{
                                     last_slot=ref.y;UInt at=ref.y*6u;
                                     auto direction=geometry.sun_atlas.rays->read(at+3u);valid=direction.w!=0.f;
@@ -1578,12 +1829,13 @@ namespace cubemap
                                     range(ray,ref.x/LANES,first,end,ref.y,mask);
                                 });
                             });
-                            if_(hit.id!=INVALID,[&]{break_();});
-                        }
+                            k+=1u;
+                            }).else_([&]{k+=SunAtlas::BLOCK;});
+                        });
                         if_(hit.id!=INVALID,[&]{result=0u;}).else_([&]{
                             if_(complete,[&]{
                                 if_((entry.y&SunAtlas::CAPPED)==0u,[&]{result=1u;}).else_([&]{
-                                    UInt at=entry.x+count*geometry.sun_atlas.stride;
+                                    UInt at=entry.x+count*(geometry.sun_atlas.stride+ite((entry.y&SunAtlas::GROUPED)!=0u,2u,0u));
                                     auto omitted=make_uint2(geometry.sun_atlas.refs->read(at),geometry.sun_atlas.refs->read(at+1u));
                                     // Only the covering instance can use the
                                     // relaxed same-instance tolerance. Use
@@ -1605,6 +1857,48 @@ namespace cubemap
         template<bool Any,typename Leaf>
         void walk(const Ray &ray,UInt root,Hit &hit,Leaf leaf) const
         {
+            if constexpr(Any){
+                UInt node=root,first=0u,depth=0u;
+                UInt4 saved=make_uint4(0u);
+                loop([&]{
+                    if_((node==INVALID)|(hit.id!=INVALID),[&]{break_();});
+                    UInt mask=0u;UInt4 refs=make_uint4(INVALID);Bool loaded=false;
+                    if_(first<4u,[&]{
+                        if_((first!=0u)&(depth<32u),[&]{
+                            mask=(saved[min(depth/8u,3u)]>>(depth%8u*4u))&15u;
+                        }).else_([&]{
+                            refs=geometry.metadata->read(node);loaded=true;
+                            auto near_t=ray.boxes4(geometry.bounds,node,hit.distance);
+                            for(U k=0u;k<4u;++k)mask|=ite((refs[k]!=INVALID)&(near_t[k]<=hit.distance),UInt(1u<<k),UInt(0u));
+                            mask&=15u<<first;
+                        });
+                    });
+                    Bool descended=false;
+                    if_(mask!=0u,[&]{
+                        if_(!loaded,[&]{refs=geometry.metadata->read(node);});
+                        for(auto lane:dynamic_range(first,4u)){
+                            if_((mask&(1u<<lane))!=0u,[&]{
+                                UInt ref=refs[lane];
+                                if_((ref&Geometry::LEAF_BIT)!=0u,[&]{leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT));}).else_([&]{
+                                    if_(depth<32u,[&]{
+                                        UInt index=depth/8u,shift=depth%8u*4u;
+                                        UInt remain=mask&(15u<<(lane+1u));
+                                        saved[index]=(saved[index]&~(15u<<shift))|(remain<<shift);
+                                    });
+                                    node=ref;first=0u;depth+=1u;descended=true;break_();
+                                });
+                            });
+                            if_(hit.id!=INVALID,[&]{break_();});
+                        }
+                    });
+                    if_(!descended,[&]{
+                        UInt parent=geometry.parents->read(node);
+                        node=ite(parent==INVALID,UInt(INVALID),parent/4u);
+                        first=parent%4u+1u;depth-=ite(depth>0u,1u,0u);
+                    });
+                });
+                return;
+            }
             UInt node=root,first=0u,depth=0u,pending=0u;
             loop([&]{
                 if_(node==INVALID,[&]{break_();});
@@ -1686,7 +1980,7 @@ namespace cubemap
                         auto regular=[&]{
                             auto m=decoder.transform(candidate.y);
                             if_(abs(m.det)>1e-20f,[&]{
-                                Float inverse_det=1.f/m.det;
+                                Float inverse_det=m.inv_det;
                                 test(Ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det)));
                             });
                         };
@@ -1719,7 +2013,7 @@ namespace cubemap
                 walk<Any>(world,UInt(geometry.root),hit,[&](UInt4 meta){
                     auto m=decoder.transform(meta.y);
                     if_(abs(m.det)>1e-20f,[&]{
-                        Float inverse_det=1.f/m.det;
+                        Float inverse_det=m.inv_det;
                         Ray ray(m.local_point(origin,inverse_det),m.local_vector(direction,inverse_det));
                         UInt blas=ite(reflection_cut&(meta.y!=instance),meta.x,meta.w);
                         walk<Any>(ray,blas,hit,[&](UInt4 leaf){
@@ -1748,7 +2042,7 @@ namespace cubemap
                             };
                             if(decoder.use_descriptors) {
                                 auto c=decoder.cluster_descriptors->read(leaf.y);
-                                if_(c.z!=0u,[&]{test_cluster(Cluster{c.x,c.y!=0u});});
+                                if_(c.z!=0u,[&]{test_cluster(Cluster{c.x,c.y!=0u,leaf.y});});
                             } else {
                                 auto rec=decoder.clusters->read(leaf.y);
                                 UInt page=decoder.table->read(rec.x);
@@ -1910,8 +2204,11 @@ private:
     luisa::compute::Buffer<U> _shadow_count,_sun_fallback_indices,_sun_results,_legacy_pixels;
     // Directional-only correction records hold the original receiver and
     // both fully shaded pixel colors. The ray kernel just picks a color.
-    luisa::compute::Buffer<luisa::uint4> _sun_records;
-    U _sun_capacity=0u;
+    luisa::compute::Buffer<luisa::uint4> _sun_records,_emitter_records;
+    luisa::compute::Buffer<luisa::float4> _face_directions;
+    static constexpr U EMITTER_WORDS=11u;
+    U _sun_capacity=0u,_emitter_capacity=0u;
+    bool _cached_face_directions=false;
     luisa::compute::IndirectDispatchBuffer _shadow_args,_sun_args,_sun_fallback_args,_legacy_args;
     luisa::compute::Shader1D<> _shadow_reset;
     luisa::compute::Shader1D<luisa::compute::IndirectDispatchBuffer,luisa::compute::IndirectDispatchBuffer,luisa::compute::IndirectDispatchBuffer,luisa::compute::IndirectDispatchBuffer> _shadow_prepare;
@@ -1972,6 +2269,12 @@ private:
         return normalize(d);
     }
 
+    luisa::compute::Float3 sample_face_direction(luisa::compute::UInt face,luisa::compute::UInt2 pos) const {
+        using namespace luisa::compute;
+        if(_cached_face_directions)return _face_directions->read((face*SIDE+pos.y)*SIDE+pos.x).xyz();
+        return face_direction(face,(cast<luisa::float2>(pos)+.5f)*(2.f/float(SIDE))-1.f);
+    }
+
     luisa::compute::UInt4 probe_sample(luisa::compute::Float3 p,luisa::compute::Float3 direction,luisa::compute::UInt faces)
     {
         using namespace luisa::compute;
@@ -2010,8 +2313,11 @@ private:
     luisa::compute::UInt2 sun_caster(luisa::compute::UInt4 caster) const
     {
         using namespace luisa::compute;
-        if(_sun_slots) return ite(caster.y==INVALID,make_uint2(INVALID),
-            make_uint2(caster.y/_sun_slots,caster.y%_sun_slots));
+        if(_sun_slots) {
+            UInt2 result=make_uint2(INVALID);
+            if_(caster.y!=INVALID,[&]{result=_geometry.sun_atlas.pair_count?_geometry.sun_atlas.identity(caster.y):make_uint2(caster.y/_sun_slots,caster.y%_sun_slots);});
+            return result;
+        }
         return make_uint2(caster.z,caster.y);
     }
 
@@ -2042,13 +2348,14 @@ private:
         return hint;
     }
 
-    luisa::compute::UInt2 sun_query(luisa::compute::Float3 origin,const Lighting &light) const
+    luisa::compute::UInt2 sun_query(luisa::compute::Float3 origin,const Lighting &light,luisa::compute::Float2 *position=nullptr) const
     {
         using namespace luisa::compute;
         auto p=origin-cubemap::constant(_probe);
         auto uv=make_float2(dot(p,light.r),-dot(p,light.u))/sun_extent(light.r,light.u);
         using Atlas=cubemap::SunAtlas;
         auto grid=(uv*.5f+.5f)*float(Atlas::SIDE);
+        if(position)*position=grid;
         UInt cell=INVALID;
         if_((grid.x>=0.f)&(grid.y>=0.f)&(grid.x<float(Atlas::SIDE))&(grid.y<float(Atlas::SIDE)),[&]{
             auto fine=min(cast<luisa::uint2>(grid*float(Atlas::SUB)),make_uint2(Atlas::SIDE*Atlas::SUB-1u));
@@ -2064,7 +2371,13 @@ private:
         luisa::compute::Float3 lit_direct=luisa::compute::make_float3(0.f),
             upper_direct=luisa::compute::make_float3(0.f),lit_upper_direct=luisa::compute::make_float3(0.f);
         luisa::compute::UInt4 receiver=luisa::compute::make_uint4(0u),interval=luisa::compute::make_uint4(0u);
-        luisa::compute::Float4 lit=luisa::compute::make_float4(0.f),shaded=luisa::compute::make_float4(0.f);
+        luisa::compute::Float4 lit=luisa::compute::make_float4(0.f),shaded=luisa::compute::make_float4(0.f),
+            geom_lod=luisa::compute::make_float4(0.f),factors=luisa::compute::make_float4(0.f);
+        luisa::compute::Float3 sun_base=luisa::compute::make_float3(0.f),sun_lit=luisa::compute::make_float3(0.f),
+            albedo=luisa::compute::make_float3(0.f),emission=luisa::compute::make_float3(0.f),reflected=luisa::compute::make_float3(0.f);
+        luisa::compute::Float fresnel=0.f;
+        luisa::compute::UInt uncertain_lights=0u;
+        luisa::compute::UInt4 hint_ids=luisa::compute::make_uint4(INVALID),hint_slots=luisa::compute::make_uint4(INVALID);
     };
 
     // There is no shadow-map texel size in the ray bias. The receiver is
@@ -2108,8 +2421,8 @@ private:
         if(_geometry.sun_atlas.enabled()) {
             if_((light.flags>>8u)!=0u,[&]{
                 Float eps=shadow_epsilon(surface),self_min=eps+surface.lod_error/max(dot(surface.geometric,-light.f),.001f);
-                auto query=sun_query(surface.position,light);
-                UInt result=_tracer.sun_cell(surface.position,surface.id,surface.instance,eps,self_min,query.x,as<float>(query.y));
+                Float2 grid=make_float2(0.f);auto query=sun_query(surface.position,light,&grid);
+                UInt result=_tracer.sun_cell(surface.position,surface.id,surface.instance,eps,self_min,query.x,as<float>(query.y),grid);
                 if_(result>=2u,[&]{ordinary();}).else_([&]{visible=cast<float>(result);});
             }).else_([&]{ordinary();});
         } else ordinary();
@@ -2214,7 +2527,7 @@ private:
     }
 
     template<ShadowQuality Quality>
-    luisa::compute::Float source_visibility(const cubemap::Surface &surface,luisa::compute::Float3 source,luisa::compute::UInt index,luisa::compute::Bool *uncertain=nullptr)
+    luisa::compute::Float source_visibility(const cubemap::Surface &surface,luisa::compute::Float3 source,luisa::compute::UInt index,luisa::compute::Bool *uncertain=nullptr,luisa::compute::UInt2 *selected=nullptr)
     {
         using namespace luisa::compute;
         auto delta=surface.position-source,normal=surface.geometric;
@@ -2236,7 +2549,7 @@ private:
         UInt2 hint=make_uint2(INVALID);
         for(U k=0u;k<4u;++k) {
             auto pos=clamp(cell+make_float2(float(k&1u),float(k>>1u)),make_float2(0.f),make_float2(float(SIDE-1u)));
-            auto ray=face_direction(face,(pos+.5f)*(2.f/float(SIDE))-1.f);
+            auto ray=sample_face_direction(face,cast<luisa::uint2>(pos));
             auto caster=_cube->read(make_uint2(face*SIDE+cast<U>(pos.x),(index+1u)*SIDE+cast<U>(pos.y)));
             Float stored=as<float>(caster.z);
             // The plane comparison works for both perspective and
@@ -2248,14 +2561,17 @@ private:
             Float contact=1.f-clamp((separation-bias)/max(transition,1e-8f),0.f,1.f);
             Float v=ite(caster.x==INVALID,1.f,ite(same,contact,ite(separation<=bias,1.f,0.f)));
             Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-            if constexpr(Quality==ShadowQuality::Hybrid) if_(v<.99999f,[&]{
-                ids[k]=caster.x;slots[k]=caster.y;
-                if_(w>best_weight,[&]{hint=caster.xy();best_weight=w;});
-            });
+            if constexpr(Quality==ShadowQuality::Hybrid||Quality==ShadowQuality::Classify) {
+                if(Quality==ShadowQuality::Hybrid||selected)if_(v<.99999f,[&]{
+                    if constexpr(Quality==ShadowQuality::Hybrid){ids[k]=caster.x;slots[k]=caster.y;}
+                    if_(w>best_weight,[&]{hint=caster.xy();best_weight=w;});
+                });
+            }
             minimum=min(minimum,v);maximum=max(maximum,v);
             result+=w*v;
         }
         if_((cell.x<0.f)|(cell.y<0.f)|(cell.x>=float(SIDE-1u))|(cell.y>=float(SIDE-1u)),[&]{maximum=1.f;});
+        if constexpr(Quality==ShadowQuality::Classify)if(selected)*selected=hint;
         return resolve_shadow<Quality>(result,minimum,maximum,[&]{
             return shadow_ray<true>(surface,-direction,distance,hint,ids,slots);
         },uncertain);
@@ -2285,6 +2601,7 @@ private:
                 if constexpr(Quality==ShadowQuality::Classify){upper=incoming;lit_upper=lit_incoming;}
             });
         });
+        if constexpr(Quality==ShadowQuality::Classify)if(_emitter_capacity){work->sun_base=incoming;work->sun_lit=lit_incoming;}
         if(_geometry.light_count) {
             ArrayVar<Float3,4> positions,normals,flux;
             ArrayVar<Float,4> areas;
@@ -2304,14 +2621,20 @@ private:
                         Float dist=sqrt(d2);
                         vis=shadow_ray(surface,d/dist,dist,source_hint(-d,k,lights.flags));
                     } else if constexpr(Quality==ShadowQuality::Classify) {
-                        vis=source_visibility<Quality>(surface,source,k,&emitter_uncertain);
-                        if_(emitter_uncertain,[&]{vis=0.f;work->emitter=true;});
+                        UInt2 hint=make_uint2(INVALID);
+                        vis=source_visibility<Quality>(surface,source,k,&emitter_uncertain,_emitter_capacity?&hint:nullptr);
+                        if_(emitter_uncertain,[&]{
+                            vis=0.f;work->emitter=true;
+                            if(_emitter_capacity){work->uncertain_lights|=1u<<k;work->hint_ids[k]=hint.x;work->hint_slots[k]=hint.y;}
+                        });
                     } else if constexpr(Quality==ShadowQuality::Emitter)vis=source_visibility<ShadowQuality::Hybrid>(surface,source,k);
                     else vis=source_visibility<Quality>(surface,source,k);
                     auto term=flux[k]*(nd*sd*vis/(d2*cubemap::PI*max(d2+areas[k]/cubemap::PI,_bias*_bias)));
                     incoming+=term;
                     if constexpr(Quality==ShadowQuality::Classify){
-                        auto high=flux[k]*(nd*sd*ite(emitter_uncertain,1.f,vis)/(d2*cubemap::PI*max(d2+areas[k]/cubemap::PI,_bias*_bias)));
+                        Float factor=nd*sd*ite(emitter_uncertain,1.f,vis)/(d2*cubemap::PI*max(d2+areas[k]/cubemap::PI,_bias*_bias));
+                        auto high=flux[k]*factor;
+                        if(_emitter_capacity)work->factors[k]=factor;
                         upper+=high;
                         if_(work->sun,[&]{lit_incoming+=term;lit_upper+=high;});
                     }
@@ -2324,6 +2647,7 @@ private:
             Bool alt=work->sun&((lit_incoming.x>0.f)|(lit_incoming.y>0.f)|(lit_incoming.z>0.f));
             if_(lit|alt|work->emitter,[&]{
                 auto color=_materials.color(surface,mat,lights.model,_decoder);
+                if(_emitter_capacity)work->albedo=color;
                 if_(lit,[&]{result=color*incoming;});
                 if_(alt,[&]{work->lit_direct=cubemap::safe_rgb(color*lit_incoming);});
                 if_(work->emitter,[&]{
@@ -2412,7 +2736,13 @@ private:
             rgb=emission+direct;
             Bool reflect_pixel=mirror>0.f;
             if constexpr(Quality==ShadowQuality::Classify) {
-                if_(work->emitter,[&]{upper_rgb=emission+work->upper_direct;lit_upper_rgb=emission+work->lit_upper_direct;});
+                if_(work->emitter,[&]{
+                    upper_rgb=emission+work->upper_direct;lit_upper_rgb=emission+work->lit_upper_direct;
+                    if(_emitter_capacity){
+                        work->receiver=make_uint4(as<U>(s.position.x),as<U>(s.position.y),as<U>(s.position.z),s.id);
+                        work->interval.z=s.instance;work->geom_lod=make_float4(s.geometric,s.lod_error);work->emission=emission;
+                    }
+                });
                 if_(work->sun,[&]{
                     lit_rgb=emission+work->lit_direct;
                     Float eps=shadow_epsilon(s),self_min=eps+s.lod_error/max(dot(s.geometric,-lights.f),.001f);
@@ -2438,6 +2768,7 @@ private:
                     if_(work->emitter,[&]{
                         upper_rgb=emission+work->upper_direct*(1.f-fresnel)+reflected*fresnel;
                         lit_upper_rgb=emission+work->lit_upper_direct*(1.f-fresnel)+reflected*fresnel;
+                        if(_emitter_capacity){work->fresnel=fresnel;work->reflected=reflected;}
                     });
                 }
             });
@@ -2531,7 +2862,30 @@ private:
             if_(work.sun&(sun_record==INVALID),[&]{
                 UInt slot=reserve_shadow(3u,coalesce);_legacy_pixels->write(slot,pixel);
             }).else_([&]{
-                if_(work.emitter,[&]{UInt slot=reserve_shadow(0u,coalesce);_shadow_pixels->write(slot,make_uint2(pixel,sun_record));if_(sun_record!=INVALID,[&]{(void)reserve_shadow(7u,coalesce);});});
+                if_(work.emitter,[&]{
+                    UInt slot=reserve_shadow(0u,coalesce);
+                    auto write=[&]{
+                        _shadow_pixels->write(slot,make_uint2(pixel,sun_record));
+                        if_(sun_record!=INVALID,[&]{(void)reserve_shadow(7u,coalesce);});
+                        if(_emitter_capacity){
+                            auto bits=[](Float4 v){return make_uint4(as<U>(v.x),as<U>(v.y),as<U>(v.z),as<U>(v.w));};
+                            UInt at=slot*EMITTER_WORDS;
+                            _emitter_records->write(at,work.receiver);
+                            _emitter_records->write(at+1u,bits(work.geom_lod));
+                            _emitter_records->write(at+2u,make_uint4(work.interval.z,work.uncertain_lights,as<U>(work.fresnel),0u));
+                            _emitter_records->write(at+3u,bits(make_float4(work.sun_base,0.f)));
+                            _emitter_records->write(at+4u,bits(make_float4(work.sun_lit,0.f)));
+                            _emitter_records->write(at+5u,bits(make_float4(work.albedo,0.f)));
+                            _emitter_records->write(at+6u,bits(make_float4(work.emission,0.f)));
+                            _emitter_records->write(at+7u,bits(make_float4(work.reflected,0.f)));
+                            _emitter_records->write(at+8u,bits(work.factors));
+                            _emitter_records->write(at+9u,work.hint_ids);_emitter_records->write(at+10u,work.hint_slots);
+                        }
+                    };
+                    if(_emitter_capacity)if_(slot<_emitter_capacity,[&]{write();}).else_([&]{
+                        UInt legacy=reserve_shadow(3u,coalesce);_legacy_pixels->write(legacy,pixel);
+                    });else write();
+                });
             });
         });
     }
@@ -2556,7 +2910,7 @@ private:
             Float3 d=make_float3(0.f),reciprocal=make_float3(0.f),shear=make_float3(0.f);
             UInt axes=0u;
             if_(abs(m.det)>1e-20f,[&]{
-                inv=1.f/m.det;d=m.local_vector(direction,inv);
+                inv=m.inv_det;d=m.local_vector(direction,inv);
                 cubemap::Ray ray(make_float3(0.f),d);
                 reciprocal=ray.inverse;shear=make_float3(ray.sx,ray.sy,ray.sz);
                 axes=ray.x|(ray.y<<2u)|(ray.z<<4u);
@@ -2583,7 +2937,8 @@ private:
             auto origin=eye+r*(uv.x*extent.x)-u*(uv.y*extent.y);
             auto hit=_tracer.trace(origin,f,Float(1e30f),UInt(INVALID),UInt(INVALID),make_uint2(INVALID));
             if(_sun_slots) {
-                UInt key=ite(hit.id==INVALID,UInt(INVALID),hit.id*_sun_slots+hit.instance);
+                UInt key=INVALID;
+                if_(hit.id!=INVALID,[&]{key=_geometry.sun_atlas.pair_count?_geometry.sun_atlas.encode(hit.id,hit.instance):hit.id*_sun_slots+hit.instance;});
                 _sun->write(xy,make_uint4(as<U>(hit.distance),key,0u,0u));
             } else _sun->write(xy,make_uint4(as<U>(hit.distance),hit.instance,hit.id,0u));
         });
@@ -2606,8 +2961,7 @@ private:
                         Bool valid=sample.x==INVALID;
                         if_(sample.x!=INVALID,[&]{
                             UInt face=sample.w/(SIDE*SIDE),texel=sample.w%(SIDE*SIDE);
-                            auto uv=(make_float2(cast<float>(texel%SIDE),cast<float>(texel/SIDE))+.5f)*(2.f/float(SIDE))-1.f;
-                            auto d=face_direction(face,uv);
+                            auto d=sample_face_direction(face,make_uint2(texel%SIDE,texel/SIDE));
                             Float3 point=cubemap::constant(_probe)+d*as<float>(sample.z);
                             if_(((sample.x!=s.id)|(sample.y!=s.instance))&(dot(point-s.position,s.geometric)>_bias),[&]{
                                 _decoder.surface(sample.x,sample.y,point,d,_materials.data,_materials.count,
@@ -2639,7 +2993,7 @@ private:
         _shadow_reset=gpu.compile<1>([&]{for(U i=0;i<8u;++i)_shadow_count->write(i,0u);});
         _shadow_prepare=gpu.compile<1>([&](IndirectDispatchBufferVar args,IndirectDispatchBufferVar sun_args,
             IndirectDispatchBufferVar fallback_args,IndirectDispatchBufferVar legacy_args){
-            args.set_dispatch_count(1u);args.set_kernel(0u,make_uint3(64u,1u,1u),make_uint3(max(1u,_shadow_count->read(0u)),1u,1u));
+            args.set_dispatch_count(1u);args.set_kernel(0u,make_uint3(64u,1u,1u),make_uint3(max(1u,_emitter_capacity?min(_emitter_capacity,_shadow_count->read(0u)):_shadow_count->read(0u)),1u,1u));
             sun_args.set_dispatch_count(1u);sun_args.set_kernel(0u,make_uint3(64u,1u,1u),make_uint3(max(1u,min(_sun_capacity,_shadow_count->read(1u))),1u,1u));
             fallback_args.set_dispatch_count(1u);fallback_args.set_kernel(0u,make_uint3(64u,1u,1u),make_uint3(max(1u,_shadow_count->read(2u)),1u,1u));
             legacy_args.set_dispatch_count(1u);legacy_args.set_kernel(0u,make_uint3(64u,1u,1u),make_uint3(max(1u,_shadow_count->read(3u)),1u,1u));
@@ -2652,8 +3006,8 @@ private:
                     auto a=_sun_records->read(lane*4u),b=_sun_records->read(lane*4u+1u);
                     auto origin=make_float3(as<float>(a.x),as<float>(a.y),as<float>(a.z));
                     Lighting light{make_float3(0.f),sf,sr,su,flags,0u,0u,Bool(false)};
-                    auto query=sun_query(origin,light);
-                    UInt result=_tracer.sun_cell(origin,a.w,b.z,as<float>(b.x),as<float>(b.y),query.x,as<float>(query.y));
+                    Float2 grid=make_float2(0.f);auto query=sun_query(origin,light,&grid);
+                    UInt result=_tracer.sun_cell(origin,a.w,b.z,as<float>(b.x),as<float>(b.y),query.x,as<float>(query.y),grid);
                     if_(result>=2u,[&]{UInt slot=reserve_shadow(2u,coalesce);_sun_fallback_indices->write(slot,lane);
                         if_(result==2u,[&]{(void)reserve_shadow(4u,coalesce);});
                         if_(result==3u,[&]{(void)reserve_shadow(5u,coalesce);});
@@ -2715,13 +3069,46 @@ private:
             Float3 sun,Float3 sf,Float3 sr,Float3 su,Float mirror,UInt flags,UInt faces,UInt lights,UInt model){
             set_block_size(64u);
             UInt lane=dispatch_id().x;
-            if_(lane<_shadow_count->read(0u),[&]{
+            if_(lane<(_emitter_capacity?min(_emitter_capacity,_shadow_count->read(0u)):_shadow_count->read(0u)),[&]{
                 auto queued=_shadow_pixels->read(lane);UInt pixel=queued.x,cached=INVALID;
                 if(_sun_capacity)if_(queued.y!=INVALID,[&]{cached=_sun_results->read(queued.y);});
                 auto xy=make_uint2(pixel%_decoder.buffers.width,pixel/_decoder.buffers.width);
-                Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
-                shade<true,true,ShadowQuality::Emitter>(output,xy,eye,f,r,u,mirror,lighting,
-                    [&](const cubemap::Surface &s,Float3,Float depth){return preview_reflection(samples,xy,s,depth);},nullptr,cached);
+                if(_emitter_capacity){
+                    UInt at=lane*EMITTER_WORDS;
+                    auto f4=[&](U i){auto v=_emitter_records->read(at+i);return make_float4(as<float>(v.x),as<float>(v.y),as<float>(v.z),as<float>(v.w));};
+                    auto a=_emitter_records->read(at),meta=_emitter_records->read(at+2u);
+                    auto origin=make_float3(as<float>(a.x),as<float>(a.y),as<float>(a.z));
+                    auto geometry=f4(1u),factors=f4(8u);
+                    auto ids=_emitter_records->read(at+9u),slots=_emitter_records->read(at+10u);
+                    Float3 incoming=f4(3u).xyz();
+                    if_(cached!=INVALID,[&]{incoming=f4(4u).xyz()*cast<float>(cached);});
+                    ArrayVar<Float3,4> positions,flux;
+                    for(U k=0u;k<_geometry.light_count;++k){
+                        positions[k]=cubemap::constant(_geometry.lights[k].position);flux[k]=cubemap::constant(_geometry.lights[k].flux);
+                    }
+                    Float eps=max(.25f*_bias,2e-6f*max(abs(origin.x),max(abs(origin.y),abs(origin.z))));
+                    for(auto k:dynamic_range(min(lights,_geometry.light_count))){
+                        Float factor=factors[k];
+                        if_((meta.y&(1u<<k))!=0u,[&]{
+                            auto delta=origin-positions[k];Float distance=length(delta);
+                            auto direction=-delta/max(distance,1e-8f);
+                            Float self=eps+geometry.w/max(dot(geometry.xyz(),direction),.001f);
+                            auto hit=_tracer.trace<true>(origin,direction,max(distance-eps,0.f),a.w,meta.x,
+                                make_uint2(ids[k],slots[k]),nullptr,Bool(false),eps,self);
+                            if_(hit.id!=INVALID,[&]{factor=0.f;});
+                        });
+                        incoming+=flux[k]*factor;
+                    }
+                    Float3 direct=make_float3(0.f);
+                    if_((incoming.x>0.f)|(incoming.y>0.f)|(incoming.z>0.f),[&]{direct=cubemap::safe_rgb(f4(5u).xyz()*incoming);});
+                    Float fresnel=as<float>(meta.z);
+                    auto rgb=f4(6u).xyz()+direct*(1.f-fresnel)+f4(7u).xyz()*fresnel;
+                    output.write(xy,cubemap::display_color(rgb));
+                }else {
+                    Lighting lighting{sun,sf,sr,su,flags,faces,lights,model!=0u};
+                    shade<true,true,ShadowQuality::Emitter>(output,xy,eye,f,r,u,mirror,lighting,
+                        [&](const cubemap::Surface &s,Float3,Float depth){return preview_reflection(samples,xy,s,depth);},nullptr,cached);
+                }
             });
         });
         _legacy_correct=gpu.compile<1>([&](ImageFloat output,ImageUInt samples,Float3 eye,Float3 f,Float3 r,Float3 u,
@@ -2810,6 +3197,7 @@ public:
         using namespace luisa::compute;
         auto size=luisa::make_uint2(_decoder.buffers.width,_decoder.buffers.height);
         auto grid=luisa::make_uint2((size.x+STEP-1u)/STEP,(size.y+STEP-1u)/STEP);
+        _decoder.prepare_transforms(gpu,stream);
         _decoder.prepare_cache(gpu,stream,renderer);
         _decoder.prepare_descriptors(gpu,stream,renderer);
         // Display-ready output, with the original tonemap applied in shade().
@@ -2834,8 +3222,26 @@ public:
         // pair fits. Large scenes use the lossless wide representation.
         uint64_t slots=_decoder.transforms.size()/3u;
         uint64_t ids=uint64_t(_decoder.buffers.cluster_capacity)*cubemap::LANES;
-        if(slots&&slots<=INVALID&&ids<=uint64_t(INVALID)/slots)_sun_slots=U(slots);
+        if(_geometry.sun_atlas.pair_count||(slots&&slots<=INVALID&&ids<=uint64_t(INVALID)/slots))_sun_slots=U(slots);
         _sun=gpu.create_image<U>(_sun_slots?PixelStorage::INT2:PixelStorage::INT4,luisa::make_uint2(SUN_SIDE));
+        if(_geometry.light_count){
+            uint64_t limit=nanite_detail::basic_gpu_resident_budget_bytes();
+            uint64_t used=renderer->generation->bindings->vis.inventory.total;
+            uint64_t spare=limit?(limit>used?limit-used:0u):256u*1048576u;
+            size_t budget=_geometry.sun_atlas.pair_count?22u*1048576u:size_t(std::min<uint64_t>(12u*1048576u,spare/16u));
+            _emitter_capacity=U(std::min<size_t>(size_t(size.x)*size.y,budget/(EMITTER_WORDS*sizeof(luisa::uint4))));
+            if(_emitter_capacity)_emitter_records=gpu.create_buffer<luisa::uint4>(size_t(_emitter_capacity)*EMITTER_WORDS);
+            if(_geometry.sun_atlas.pair_count){
+                _face_directions=gpu.create_buffer<luisa::float4>(6u*SIDE*SIDE);
+                auto directions=gpu.compile<1>([&]{
+                    UInt i=dispatch_id().x,face=i/(SIDE*SIDE),texel=i%(SIDE*SIDE);
+                    auto uv=(make_float2(cast<float>(texel%SIDE),cast<float>(texel/SIDE))+.5f)*(2.f/float(SIDE))-1.f;
+                    _face_directions->write(i,make_float4(face_direction(face,uv),0.f));
+                });
+                stream<<directions().dispatch(6u*SIDE*SIDE)<<synchronize();
+                _cached_face_directions=true;
+            }
+        }
         _done=gpu.create_event();
         _probe=(_geometry.lo+_geometry.hi)*.5f;
         auto extent=_geometry.hi-_geometry.lo;
@@ -2900,13 +3306,14 @@ public:
         double emitter_only=median(none,[&]{classify(without_sun);prepare();emitters(without_sun);legacy(without_sun);});
         double bvh_only=median(none,[&]{classify(bvh_flags);prepare();emitters(bvh_flags);legacy(bvh_flags);});
         classify(flags);prepare();local();prepare();fallback();emitters(flags);legacy(flags);stream.synchronize();_exact_valid=false;_exact_rows=0u;
+        double pipeline=median(none,[&]{classify(flags);prepare();local();prepare();fallback();emitters(flags);legacy(flags);});
         const auto &atlas=_geometry.sun_atlas;
-        std::fprintf(stderr,"[shadow-profile] %ux%u | emitter sources %u | atlas ready %u | full %u | capped %u | incomplete %u | arena words %u/%u | ref stride %u | refined %u | grouped %u | incomplete roots %u children %u\n",
-            size.x,size.y,lights,_sun_atlas_ready,atlas.full_cells,atlas.capped_cells,atlas.incomplete_cells,atlas.front_refs,atlas.capacity,atlas.stride,atlas.refined_cells,atlas.grouped_cells,atlas.root_incomplete,atlas.child_incomplete);
+        std::fprintf(stderr,"[shadow-profile] %ux%u | emitter sources %u | atlas ready %u | full %u | capped %u | incomplete %u | arena words %u/%u | ref stride %u | dense pairs %u | equation pairs %u | refined %u | grouped %u | incomplete roots %u children %u\n",
+            size.x,size.y,lights,_sun_atlas_ready,atlas.full_cells,atlas.capped_cells,atlas.incomplete_cells,atlas.front_refs,atlas.capacity,atlas.stride,atlas.pair_count,atlas.equation_pairs,atlas.refined_cells,atlas.grouped_cells,atlas.root_incomplete,atlas.child_incomplete);
         std::fprintf(stderr,"[shadow-profile] emission %.2f ms | unshadowed sun %.2f ms | classify %.2f ms | local sun %.2f ms | pure sun BVH %.2f ms | emitter correction %.2f ms | legacy %.2f ms\n",
             emission,unshadowed,classification,sunlight,fallback_ms,emitters_ms,legacy_ms);
-        std::fprintf(stderr,"[shadow-profile] sun records %u | sun fallback %u (incomplete %u, capped %u, outside %u) | emitter pixels %u | mixed %u | legacy %u | emitter-only total %.2f ms | BVH-only total %.2f ms\n",
-            std::min(initial[1],_sun_capacity),final[2],final[4],final[5],final[6],final[0],final[7],final[3],emitter_only,bvh_only);
+        std::fprintf(stderr,"[shadow-profile] sun records %u | sun fallback %u (incomplete %u, capped %u, outside %u) | emitter pixels %u | mixed %u | legacy %u | emitter replay capacity %u | emitter-only total %.2f ms | BVH-only total %.2f ms | pipeline total %.2f ms\n",
+            std::min(initial[1],_sun_capacity),final[2],final[4],final[5],final[6],final[0],final[7],final[3],_emitter_capacity,emitter_only,bvh_only,pipeline);
         return true;
     }
 
@@ -2927,7 +3334,10 @@ public:
             now-_last_sun_change>=std::chrono::milliseconds(160)) {
             _sun_atlas_pending=false;
             _sun_atlas_ready=_geometry.sun_atlas.build(stream,_probe,(_geometry.hi-_geometry.lo)*.5f,_sun_f,_sun_r,_sun_u);
-            if(_sun_atlas_ready)stream<<_prepare_sun_rays(-_sun_f).dispatch(_geometry.sun_atlas.slots);
+            if(_sun_atlas_ready){
+                _geometry.refresh_shadow_cache(stream);
+                stream<<_prepare_sun_rays(-_sun_f).dispatch(_geometry.sun_atlas.slots);
+            }
         }
         const auto size=_image.size();
         auto eye=cubemap::f3(camera.position[0],camera.position[1],camera.position[2]);
