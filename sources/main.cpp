@@ -30,9 +30,7 @@ struct Shader
 
     void unregister(luisa::compute::ImGuiWindow *&window)
     {
-        if (viewport_texture != 0)
-            window->unregister_texture(viewport_texture);
-
+        if (viewport_texture != 0) window->unregister_texture(viewport_texture);
         viewport_texture = 0;
     }
 };
@@ -93,16 +91,21 @@ namespace init
         luisa::compute::Image<float> image{};
         uint64_t texture = 0;
 
-        if (name != nullptr)
-            image = GPU.create_image<float>(luisa::compute::PixelStorage::BYTE4, RESOLUTION);
+        if (name != nullptr) 
+        {
+            image = GPU.create_image<float>(
+                luisa::compute::PixelStorage::BYTE4, RESOLUTION
+            );
+        }
 
-        // Compile before registering the texture.
         auto program = GPU.compile<2>(img_func);
 
-        if (name != nullptr)
+        if (name != nullptr) 
+        {
             texture = WINDOW->register_texture(
                 image, luisa::compute::Sampler::linear_point_edge()
             );
+        }
 
         return Shader<Args...>{
             .name = name,
@@ -131,63 +134,68 @@ namespace renderer
     static void luisa()
     {
         auto view = CAMERA->view();
-        bool changed = !LAST_VIEW || !Camera::same_view(*LAST_VIEW, view) ||
-            LAST_LOD != init::NANITE->config.lod_pixels;
+
+        bool changed = !LAST_VIEW || !Camera::same_view(*LAST_VIEW, view) || LAST_LOD != init::NANITE->config.lod_pixels;
         bool profile = ImGui::IsKeyPressed(ImGuiKey_F8, false);
 
         if (changed || profile)
         {
             auto *renderer = init::NANITE->renderer;
-            model::check(profile ? nanite_profile_render(renderer, &view, changed)
-                                 : nanite_render(renderer, &view));
+
+            model::check(profile
+                ? nanite_profile_render(renderer, &view, changed)
+                : nanite_render(renderer, &view));
+
             ++VISIBILITY_REVISION;
         }
 
         init::CUBEMAP->render(init::STREAM, view, changed || profile);
+
         if (profile) init::CUBEMAP->profile_shadows(init::STREAM, view);
 
         LAST_VIEW = view;
         LAST_LOD = init::NANITE->config.lod_pixels;
 
         auto &target = init::WINDOW->framebuffer();
-        init::STREAM << init::SHADERS[0].viewport_shader(target).dispatch(target.size());
+
+        init::STREAM << init::SHADERS[3]
+            .viewport_shader(target)
+            .dispatch(target.size());
     }
 
     static void image(uint64_t texture, luisa::uint2 size)
     {
         auto avail = ImGui::GetContentRegionAvail();
-        float width = std::min(avail.x, avail.y * float(size.x) / float(size.y));
+        float width = std::min(
+            avail.x, avail.y * float(size.x) / float(size.y)
+        );
 
-        if (width > 0.f)
-            ImGui::Image(static_cast<ImTextureID>(texture), {width, width * float(size.y) / float(size.x)});
+        if (width > 0.f) 
+        {
+            ImGui::Image(
+                static_cast<ImTextureID>(texture),
+                {width, width * float(size.y) / float(size.x)}
+            );
+        }
     }
 
     static void imgui()
     {
         for (auto &shader : init::SHADERS)
         {
-            if (!shader.name || !shader.viewport_texture)
-                continue;
+            if (!shader.name || !shader.viewport_texture) continue;
 
             auto index = &shader - init::SHADERS;
-            if ((index == 1 && !SHOW_CLUSTERS) || (index == 2 && !SHOW_LOD)) continue;
-            ImGui::SetNextWindowSize({640, 400}, ImGuiCond_Once);
-            ImGui::SetNextWindowCollapsed(false, ImGuiCond_Once);
 
             if (ImGui::Begin(shader.name))
             {
-                if (index == 3)
-                    image(shader.viewport_texture, init::CUBEMAP->image().size());
-                else
+                if (shader.revision != VISIBILITY_REVISION)
                 {
-                    if (index > 3 || shader.revision != VISIBILITY_REVISION)
-                    {
-                        init::STREAM << shader.dispatch();
-                        shader.revision = VISIBILITY_REVISION;
-                    }
-
-                    image(shader.viewport_texture, shader.viewport_image.size());
+                    init::STREAM << shader.dispatch();
+                    shader.revision = VISIBILITY_REVISION;
                 }
+
+                image(shader.viewport_texture, shader.viewport_image.size());
             }
 
             ImGui::End();
@@ -196,8 +204,10 @@ namespace renderer
         if (ImGui::Begin("Luisa"))
         {
             ImGui::Text("%.1f FPS", ImGui::GetIO().Framerate);
-            ImGui::Checkbox("Show clusters",&SHOW_CLUSTERS);
-            ImGui::Checkbox("Show LOD",&SHOW_LOD);
+
+            ImGui::Checkbox("Show clusters", &SHOW_CLUSTERS);
+            ImGui::Checkbox("Show LOD", &SHOW_LOD);
+
             if (ImGui::SliderFloat("LOD", &init::NANITE->config.lod_pixels, .01f, 64.f))
             {
                 nanite_set_lod_pixels(
@@ -207,28 +217,15 @@ namespace renderer
             }
 
             ImGui::Separator();
+
             auto &s = init::CUBEMAP->settings;
+
             ImGui::Checkbox("Sun", &s.sun_enabled);
             ImGui::ColorEdit3("Sun color", s.sun_color.data());
             ImGui::SliderFloat("Sun strength", &s.sun_strength, 0.f, 20.f);
             ImGui::SliderFloat("Sun azimuth", &s.sun_azimuth, 0.f, 360.f);
             ImGui::SliderFloat("Sun elevation", &s.sun_elevation, 0.f, 90.f);
             ImGui::SliderFloat("Reflectivity", &s.reflectivity, 0.f, 1.f);
-            int materials = s.model_materials ? 0 : 1;
-            if (ImGui::Combo("Materials", &materials, "Model materials\0Random materials\0"))
-                s.model_materials = materials == 0;
-
-            auto p = init::CUBEMAP->progress();
-            char label[96];
-            std::snprintf(label, sizeof(label), "Cubemap: %u/6 faces queued%s", p.faces, p.moving ? " (paused)" : "");
-            ImGui::ProgressBar(float(p.faces)/6.f, ImVec2(-1.f, 0.f), label);
-
-            if (s.sun_enabled)
-                ImGui::ProgressBar(float(p.sun_rows)/float(cubemap::SUN_SIDE), ImVec2(-1.f,0.f), "Sun shadow bake");
-            if (p.total_light_faces)
-                ImGui::ProgressBar(float(p.light_faces)/float(p.total_light_faces), ImVec2(-1.f,0.f), "Emitter shadow bake");
-            if (p.refining)
-                ImGui::ProgressBar(float(p.exact_rows)/float(p.height), ImVec2(-1.f,0.f), "Refining exact lighting");
         }
 
         ImGui::End();
@@ -239,21 +236,32 @@ namespace init
 {
     static void renderer()
     {
-        renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATHS, MODEL_COUNT));
+        renderer::SCENE = new model::Scene(
+            model::load_scene(MODEL_PATHS, MODEL_COUNT)
+        );
 
         NANITE = new Nanite();
         NANITE->config = nanite_default_config();
         NANITE->config.width = RESOLUTION.x;
         NANITE->config.height = RESOLUTION.y;
-        NANITE->config.direct_visibility=1u;
+        NANITE->config.direct_visibility = 1u;
 
-        model::check(nanite_get_scene_info(renderer::SCENE->get(), &NANITE->info));
+        model::check(nanite_get_scene_info(
+            renderer::SCENE->get(), &NANITE->info
+        ));
+
         renderer::SCENE_INFO = NANITE->info;
 
-        NANITE->renderer = nanite_create(renderer::SCENE->get(), &GPU, &STREAM, &NANITE->config);
+        NANITE->renderer = nanite_create(
+            renderer::SCENE->get(), &GPU, &STREAM, &NANITE->config
+        );
+
         model::check(bool(NANITE->renderer));
 
-        CUBEMAP = new Cubemap(GPU, STREAM, NANITE->renderer, renderer::SCENE->materials());
+        CUBEMAP = new Cubemap(
+            GPU, STREAM, NANITE->renderer, renderer::SCENE->materials()
+        );
+
         renderer::SCENE->reset();
 
         renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
@@ -261,19 +269,21 @@ namespace init
 
     static void shaders()
     {
-        SHADERS[0] = shader(nullptr, [](luisa::compute::ImageFloat image) {
-            image.write(luisa::compute::dispatch_id().xy(), luisa::compute::make_float4(0.f, 0.f, 0.f, 1.f));
-        });
-
         auto buffers = nanite_get_buffers(NANITE->renderer);
+
         auto &ids = *static_cast<luisa::compute::Buffer<uint32_t> *>(buffers.id);
-        auto &clusters = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.clusters);
+        auto &clusters = *static_cast<
+            luisa::compute::Buffer<luisa::uint4> *
+        >(buffers.clusters);
 
         SHADERS[1] = shader("Nanite | Clusters", [&](luisa::compute::ImageFloat image) {
             auto xy = luisa::compute::dispatch_id().xy();
+
             luisa::compute::UInt pixel = xy.y * buffers.width + xy.x;
-            luisa::compute::UInt id = buffers.visibility_image?
-                (*static_cast<luisa::compute::Image<uint32_t> *>(buffers.visibility_image))->read(xy).x:ids->read(pixel);
+            luisa::compute::UInt id = buffers.visibility_image
+                ? (*static_cast<luisa::compute::Image<uint32_t> *>(buffers.visibility_image))->read(xy).x
+                : ids->read(pixel);
+
             luisa::compute::Float3 rgb = luisa::compute::make_float3(.025f);
 
             luisa::compute::if_(id != NANITE_INVALID_ID, [&] {
@@ -281,6 +291,7 @@ namespace init
 
                 luisa::compute::if_(index < buffers.cluster_capacity, [&] {
                     auto cluster = clusters->read(index);
+
                     luisa::compute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
 
                     hash ^= hash >> 16u;
@@ -299,14 +310,19 @@ namespace init
 
             image.write(xy, luisa::compute::make_float4(rgb, 1.f));
         });
-        
-        auto &info = *static_cast<luisa::compute::Buffer<luisa::uint4> *>(buffers.cluster_info);
+
+        auto &info = *static_cast<
+            luisa::compute::Buffer<luisa::uint4> *
+        >(buffers.cluster_info);
 
         SHADERS[2] = shader("Nanite | LOD", [&](luisa::compute::ImageFloat image) {
             auto xy = luisa::compute::dispatch_id().xy();
 
-            luisa::compute::UInt id = buffers.visibility_image?
-                (*static_cast<luisa::compute::Image<uint32_t> *>(buffers.visibility_image))->read(xy).x:ids->read(xy.y*buffers.width+xy.x);
+            luisa::compute::UInt id = buffers.visibility_image
+                ? (*static_cast<luisa::compute::Image<uint32_t> *>(
+                    buffers.visibility_image))->read(xy).x
+                : ids->read(xy.y * buffers.width + xy.x);
+
             luisa::compute::Float3 rgb = luisa::compute::make_float3(.025f);
 
             if_(id != NANITE_INVALID_ID, [&] {
@@ -329,24 +345,39 @@ namespace init
             image.write(xy, make_float4(rgb, 1.f));
         });
 
-        SHADERS[3].name = "Cubemap";
-        SHADERS[3].viewport_texture = WINDOW->register_texture(
-            CUBEMAP->image(), luisa::compute::Sampler::linear_point_edge());
+        SHADERS[3] = shader(nullptr, [](luisa::compute::ImageFloat image) {
+            const auto &source = CUBEMAP->image();
+            auto xy = luisa::compute::dispatch_id().xy();
+            auto pixel = xy * source.size() / luisa::compute::dispatch_size().xy();
+            image.write(xy, source->read(pixel));
+        });
     }
 
     static void shutdown()
     {
         if (STREAM) STREAM.synchronize();
-        if (WINDOW) for (auto &shader : SHADERS) shader.unregister(WINDOW);
 
-        for (auto &shader : SHADERS) shader = {};
+        if (WINDOW) 
+        {
+            for (auto &shader : SHADERS) 
+            {
+                shader.unregister(WINDOW);
+            }
+        }
+
+        for (auto &shader : SHADERS)
+            shader = {};
 
         delete CUBEMAP;
         CUBEMAP = nullptr;
 
         if (NANITE)
         {
-            if (NANITE->renderer) nanite_destroy(NANITE->renderer);
+            if (NANITE->renderer) 
+            {
+                nanite_destroy(NANITE->renderer);
+            }
+
             delete NANITE;
             NANITE = nullptr;
         }
@@ -374,18 +405,26 @@ int main(int argc, char **argv)
         if (argc > 1)
         {
             if (argc - 1 > init::MAX_MODEL_COUNT)
-                std::fprintf(stderr, "Warning: MAX_MODEL_COUNT (%d) exceeded; ignoring extra models\n", init::MAX_MODEL_COUNT);
+                std::fprintf(
+                    stderr,
+                    "Warning: MAX_MODEL_COUNT (%d) exceeded; ignoring extra models\n",
+                    init::MAX_MODEL_COUNT
+                );
+
             init::MODEL_COUNT = std::min(argc - 1, init::MAX_MODEL_COUNT);
-            for (int i = 0; i < init::MODEL_COUNT; ++i)
+
+            for (int i = 0; i < init::MODEL_COUNT; ++i) 
+            {
                 init::MODEL_PATHS[i] = argv[i + 1];
+            }
         }
         else if (const char *path = std::getenv("LUISA_SCENE_PATH"); path && *path)
         {
             init::MODEL_PATHS[0] = path;
             init::MODEL_COUNT = 1;
         }
-        if (!init::MODEL_COUNT)
-            throw std::runtime_error("Usage: luisa <model.usd> [model.usd ...]");
+
+        if (!init::MODEL_COUNT) throw std::runtime_error("Usage: luisa <model.usd> [model.usd ...]");
 
         luisa::log_level_warning();
 
