@@ -6,14 +6,10 @@
 #include <luisa/gui/imgui_window.h>
 #include <imgui.h>
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <memory>
 #include <optional>
 #include <stdexcept>
-#include <string>
 #include <utility>
 
 template<typename... Args>
@@ -124,8 +120,8 @@ namespace renderer
     static Camera *CAMERA = nullptr;
     static std::optional<nanite_camera> LAST_VIEW;
     static float LAST_LOD = -1.f;
-    static uint64_t VISIBILITY_REVISION=0u,COLOR_REVISION=0u;
-    static bool SHOW_CLUSTERS=false,SHOW_LOD=false;
+    static uint64_t VISIBILITY_REVISION = 0u;
+    static bool SHOW_CLUSTERS = false, SHOW_LOD = false;
 
     static void update()
     {
@@ -135,50 +131,21 @@ namespace renderer
     static void luisa()
     {
         auto view = CAMERA->view();
-        auto same = [](const nanite_camera &a, const nanite_camera &b) {
-            for (int i = 0; i < 3; ++i)
-                if (a.position[i] != b.position[i] || a.forward[i] != b.forward[i] ||
-                    a.right[i] != b.right[i] || a.up[i] != b.up[i] ||
-                    a.render_center[i] != b.render_center[i] || a.render_axes[i] != b.render_axes[i])
-                    return false;
-            return a.near_plane == b.near_plane && a.tan_half_fov_y == b.tan_half_fov_y &&
-                a.debug_render_cells == b.debug_render_cells &&
-                a.debug_visibility_flags == b.debug_visibility_flags;
-        };
+        bool changed = !LAST_VIEW || !Camera::same_view(*LAST_VIEW, view) ||
+            LAST_LOD != init::NANITE->config.lod_pixels;
+        bool profile = ImGui::IsKeyPressed(ImGuiKey_F8, false);
 
-        bool changed = !LAST_VIEW || !same(*LAST_VIEW, view) || LAST_LOD != init::NANITE->config.lod_pixels;
-
-        // The entire scene is resident and immutable. Keep primary
-        // visibility stable while exact reflection strips are restored.
-        // F8 deliberately measures one real visibility pass, fenced only
-        // for the capture; no per-frame synchronization is introduced.
-        bool profile=ImGui::IsKeyPressed(ImGuiKey_F8,false);
-        if (changed||profile) {
-            if(profile)init::STREAM.synchronize();
-            auto begin=profile?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-            model::check(nanite_render(init::NANITE->renderer, &view));
-            if(profile){
-                init::STREAM.synchronize();
-                double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-                const auto &vis=init::NANITE->renderer->generation->bindings->vis;
-                std::fprintf(stderr,"[visibility-profile] fenced visibility %.2f ms | %s view | candidate %llu | submitted %llu | recovery %llu | stats %s\n",
-                    ms,changed?"moving/changed":"unchanged",static_cast<unsigned long long>(vis.basic_pre_hzb_triangles),
-                    static_cast<unsigned long long>(vis.basic_submitted_triangles),static_cast<unsigned long long>(vis.basic_recovery_triangles),vis.basic_stats_valid?"last completed sample":"unavailable");
-                auto &sample=init::NANITE->renderer->generation->bindings->vis;
-                sample.basic_pass_profile_valid=false;
-                sample.basic_pass_profile_requested=true;
-                model::check(nanite_render(init::NANITE->renderer,&view));
-                const auto &passes=init::NANITE->renderer->generation->bindings->vis;
-                if(passes.basic_pass_profile_valid){
-                    const auto &t=passes.basic_pass_ms;
-                    std::fprintf(stderr,"[visibility-stages] unchanged-view fenced segments: clear %.2f | selection %.2f | compact %.2f | raster %.2f | first HZB %.2f | recovery %.2f | final HZB %.2f | resolve/other %.2f ms (includes per-segment fence cost)\n",
-                        t[0],t[1],t[2],t[3],t[4],t[5],t[6],t[7]);
-                }
-            }
+        if (changed || profile)
+        {
+            auto *renderer = init::NANITE->renderer;
+            model::check(profile ? nanite_profile_render(renderer, &view, changed)
+                                 : nanite_render(renderer, &view));
             ++VISIBILITY_REVISION;
         }
-        if(init::CUBEMAP->render(init::STREAM,view,changed||profile))++COLOR_REVISION;
-        if(profile&&init::CUBEMAP->profile_shadows(init::STREAM,view))++COLOR_REVISION;
+
+        init::CUBEMAP->render(init::STREAM, view, changed || profile);
+        if (profile) init::CUBEMAP->profile_shadows(init::STREAM, view);
+
         LAST_VIEW = view;
         LAST_LOD = init::NANITE->config.lod_pixels;
 
@@ -186,15 +153,13 @@ namespace renderer
         init::STREAM << init::SHADERS[0].viewport_shader(target).dispatch(target.size());
     }
 
-    template<typename... Args>
-    static void image(Shader<Args...> &shader)
+    static void image(uint64_t texture, luisa::uint2 size)
     {
-        auto size = shader.viewport_image.size();
         auto avail = ImGui::GetContentRegionAvail();
         float width = std::min(avail.x, avail.y * float(size.x) / float(size.y));
 
         if (width > 0.f)
-            ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture), {width, width * float(size.y) / float(size.x)});
+            ImGui::Image(static_cast<ImTextureID>(texture), {width, width * float(size.y) / float(size.x)});
     }
 
     static void imgui()
@@ -204,28 +169,24 @@ namespace renderer
             if (!shader.name || !shader.viewport_texture)
                 continue;
 
-            auto index=&shader-init::SHADERS;
-            if((index==1&&!SHOW_CLUSTERS)||(index==2&&!SHOW_LOD))continue;
+            auto index = &shader - init::SHADERS;
+            if ((index == 1 && !SHOW_CLUSTERS) || (index == 2 && !SHOW_LOD)) continue;
             ImGui::SetNextWindowSize({640, 400}, ImGuiCond_Once);
             ImGui::SetNextWindowCollapsed(false, ImGuiCond_Once);
 
             if (ImGui::Begin(shader.name))
             {
-                // Retain already generated viewport images until their source changes.
-                // A collapsed window catches up on the next visible frame.
-                if(index==3) {
-                    auto size=init::CUBEMAP->image().size();
-                    auto avail=ImGui::GetContentRegionAvail();
-                    float width=std::min(avail.x,avail.y*float(size.x)/float(size.y));
-                    if(width>0.f)ImGui::Image(static_cast<ImTextureID>(shader.viewport_texture),
-                        {width,width*float(size.y)/float(size.x)});
-                }else {
-                    uint64_t revision=index==1||index==2?VISIBILITY_REVISION:COLOR_REVISION;
-                    if(index>3||shader.revision!=revision) {
-                        init::STREAM<<shader.dispatch();
-                        shader.revision=revision;
+                if (index == 3)
+                    image(shader.viewport_texture, init::CUBEMAP->image().size());
+                else
+                {
+                    if (index > 3 || shader.revision != VISIBILITY_REVISION)
+                    {
+                        init::STREAM << shader.dispatch();
+                        shader.revision = VISIBILITY_REVISION;
                     }
-                    image(shader);
+
+                    image(shader.viewport_texture, shader.viewport_image.size());
                 }
             }
 
@@ -368,9 +329,9 @@ namespace init
             image.write(xy, make_float4(rgb, 1.f));
         });
 
-        SHADERS[3].name="Cubemap";
-        SHADERS[3].viewport_texture=WINDOW->register_texture(
-            CUBEMAP->image(),luisa::compute::Sampler::linear_point_edge());
+        SHADERS[3].name = "Cubemap";
+        SHADERS[3].viewport_texture = WINDOW->register_texture(
+            CUBEMAP->image(), luisa::compute::Sampler::linear_point_edge());
     }
 
     static void shutdown()

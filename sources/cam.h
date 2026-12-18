@@ -1,3 +1,5 @@
+#pragma once
+#include <algorithm>
 #include <cmath>
 #include <imgui.h>
 #include <nanite.h>
@@ -84,6 +86,18 @@ struct Camera {
         if (ImGui::IsKeyDown(ImGuiKey_S)) pos -= forward()*speed;
         if (ImGui::IsKeyDown(ImGuiKey_D)) pos += right()*speed;
         if (ImGui::IsKeyDown(ImGuiKey_A)) pos -= right()*speed;
+    }
+
+    static bool same_view(const nanite_camera &a, const nanite_camera &b)
+    {
+        for (int i = 0; i < 3; ++i)
+            if (a.position[i] != b.position[i] || a.forward[i] != b.forward[i] ||
+                a.right[i] != b.right[i] || a.up[i] != b.up[i] ||
+                a.render_center[i] != b.render_center[i] || a.render_axes[i] != b.render_axes[i])
+                return false;
+        return a.near_plane == b.near_plane && a.tan_half_fov_y == b.tan_half_fov_y &&
+            a.debug_render_cells == b.debug_render_cells &&
+            a.debug_visibility_flags == b.debug_visibility_flags;
     }
 
     nanite_camera view() const

@@ -268,6 +268,8 @@ int nanite_migrate_basic_pages(nanite_renderer *destination,const nanite_rendere
  * the last old frame. A patched source must never render again. */
 int nanite_publish_basic_metadata(nanite_renderer *destination,nanite_renderer *source);
 int nanite_render(nanite_renderer *renderer, const nanite_camera *camera);
+/* Optional fenced diagnostic; normal rendering remains asynchronous. */
+int nanite_profile_render(nanite_renderer *renderer, const nanite_camera *camera, int changed);
 void nanite_set_lod_pixels(nanite_renderer *renderer, float pixels);
 void nanite_set_world_chunk_radius(nanite_renderer *renderer, uint32_t radius);
 void nanite_set_streaming_radius(nanite_renderer *renderer, float radius);
@@ -32794,6 +32796,39 @@ int nanite_render(nanite_renderer *renderer, const nanite_camera *camera)
             debug_elapsed_ms(render_begin);
 #endif
         renderer->generation->bindings->rendered = true;
+        return 1;
+    });
+}
+
+int nanite_profile_render(nanite_renderer *renderer, const nanite_camera *camera, int changed)
+{
+    using namespace nanite_detail;
+    return checked<int>(0, [&] {
+        require(renderer && renderer->generation && renderer->generation->bindings && camera, "Invalid renderer or camera");
+        auto &stream = renderer->generation->stream;
+        stream.synchronize();
+        const auto begin = std::chrono::steady_clock::now();
+        if (!nanite_render(renderer, camera)) return 0;
+        stream.synchronize();
+        const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        auto &vis = renderer->generation->bindings->vis;
+        std::fprintf(stderr,
+            "[visibility-profile] fenced visibility %.2f ms | %s view | candidate %llu | submitted %llu | recovery %llu | stats %s\n",
+            ms, changed ? "moving/changed" : "unchanged",
+            static_cast<unsigned long long>(vis.basic_pre_hzb_triangles),
+            static_cast<unsigned long long>(vis.basic_submitted_triangles),
+            static_cast<unsigned long long>(vis.basic_recovery_triangles),
+            vis.basic_stats_valid ? "last completed sample" : "unavailable");
+        vis.basic_pass_profile_valid = false;
+        vis.basic_pass_profile_requested = true;
+        if (!nanite_render(renderer, camera)) return 0;
+        const auto &passes = renderer->generation->bindings->vis;
+        if (passes.basic_pass_profile_valid) {
+            const auto &t = passes.basic_pass_ms;
+            std::fprintf(stderr,
+                "[visibility-stages] unchanged-view fenced segments: clear %.2f | selection %.2f | compact %.2f | raster %.2f | first HZB %.2f | recovery %.2f | final HZB %.2f | resolve/other %.2f ms (includes per-segment fence cost)\n",
+                t[0],t[1],t[2],t[3],t[4],t[5],t[6],t[7]);
+        }
         return 1;
     });
 }
