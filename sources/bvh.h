@@ -122,7 +122,7 @@ namespace bvh
         Buffer<float> lod_errors;
         const Buffer<U> *primary_offsets=nullptr;
         const Buffer<I4> *primary_positions=nullptr;
-        bool coherent_primary=false,coherent_packet=false;
+        bool coherent_primary=false;
         bool use_decoded=false,has_lod_errors=false,use_descriptors=false,has_channel_descriptors=false,has_attribute_descriptors=false,has_transform_cache=false;
 
         explicit Decoder(nanite_renderer *renderer)
@@ -1141,11 +1141,6 @@ namespace bvh
         F3 lo, hi;
         std::array<Light, 4> lights{};
         U light_count = 0u;
-        F3 max_albedo=f3(1.f,1.f,1.f),max_emission=f3(0.f,0.f,0.f);
-        F3 planar_lo{},planar_hi{};
-        bool planar_available=false;
-        Buffer<luisa::uint2> reflection_pairs; // selected cut + physical instance membership
-        U reflection_pair_count=0u;
 
         static F3 lower(F3 a, F3 b) { return f3(std::min(a.x,b.x),std::min(a.y,b.y),std::min(a.z,b.z)); }
         static F3 upper(F3 a, F3 b) { return f3(std::max(a.x,b.x),std::max(a.y,b.y),std::max(a.z,b.z)); }
@@ -1309,13 +1304,6 @@ namespace bvh
             if (!scene.basic_resident_only)
                 throw std::runtime_error("Cubemap requires Nanite's complete resident scene");
             lo = scene.lo; hi = scene.hi;
-            for(const auto &m:materials)for(U a=0u;a<3u;++a){
-                float v=m.emission[a];max_emission[a]=std::isfinite(v)?std::max(max_emission[a],v):65504.f;
-            }
-            for(size_t i=0u;i<scene.instance_count();++i){
-                auto c=scene.instance_color(i);for(U a=0u;a<3u;++a)
-                    max_albedo[a]=std::isfinite(c[a])?std::max(max_albedo[a],c[a]):65504.f;
-            }
             std::vector<Item> placements, clusters;
             std::vector<U> blas_roots,wide_roots,source_draws;
             placements.reserve(scene.instance_count());
@@ -1424,15 +1412,6 @@ namespace bvh
                 }
             }
             if (placements.empty()) throw std::runtime_error("No resident Nanite source clusters");
-            // The broadest nearly horizontal resident placement is a planar
-            // hint source. Individual receiver rays are still validated.
-            float best_plane=std::max((hi.x-lo.x)*(hi.z-lo.z)*.015f,1e-6f);
-            for(const auto &p:placements){
-                auto e=p.hi-p.lo;float a=e.x*e.z;
-                if(e.y<=std::max(1e-4f,std::max(e.x,e.z)*.0001f)&&a>best_plane){
-                    best_plane=a;planar_lo=p.lo;planar_hi=p.hi;planar_available=true;
-                }
-            }
             U binary_root=build(placements,0u,placements.size());
             wide_roots.reserve(blas_roots.size());
             for(U blas:blas_roots)
@@ -1469,7 +1448,7 @@ namespace bvh
             const uint64_t base_bytes=bytes();
             const uint64_t lod_budget=std::min<uint64_t>(8u*1048576u,
                 budget ? (spare>base_bytes?(spare-base_bytes)/2u:0u) : 8u*1048576u);
-            std::vector<U> reflection_roots=wide_roots,reflection_draws=source_draws;
+            std::vector<U> reflection_roots=wide_roots;
             auto leaf_cost=[&](U begin) {
                 double sum=0.;
                 for(U k=begin;k<nodes[begin].x;++k)
@@ -1524,7 +1503,7 @@ namespace bvh
                     if(leaf_cost(coarse)<exact_cost*.9) {
                         U wide=collapse(coarse,INVALID,false,blas_roots,wide_roots);
                         if(bytes()-base_bytes<=lod_budget) {
-                            reflection_roots[i]=wide;reflection_draws[i]=index+level;
+                            reflection_roots[i]=wide;
                             nodes.resize(old_nodes);boxes.resize(old_nodes*2u);
                             break;
                         }
@@ -1533,25 +1512,6 @@ namespace bvh
                     wide_children.resize(old_wide);wide_parents.resize(old_wide);wide_boxes.resize(old_wide*6u);
                     wide_leaves.resize(old_leaves);triangle_boxes.resize(old_groups);
                 }
-            }
-            if(planar_available){
-                // A raster cut can differ from the tracing cut. Certify the
-                // actual cluster/physical-instance pair before it can shorten
-                // the tracing distance (cluster identity alone is insufficient).
-                constexpr size_t limit=262144u;
-                size_t count=0u;
-                for(U i:reflection_draws){const auto &d=scene.basic_draws[i];
-                    if(d.cluster_count&&d.instances.size()>(limit-count)/d.cluster_count){count=limit+1u;break;}
-                    count+=size_t(d.cluster_count)*d.instances.size();}
-                if(count&&count<=limit){
-                    std::vector<luisa::uint2> pairs;pairs.reserve(count);
-                    for(U i:reflection_draws){const auto &d=scene.basic_draws[i];
-                        for(U k=0u;k<d.cluster_count;++k)for(U logical:d.instances)
-                            pairs.push_back(luisa::make_uint2(d.first_cluster+k,binding.vis.physical_instance_slot(logical)));}
-                    std::sort(pairs.begin(),pairs.end(),SunAtlas::pair_less);
-                    pairs.erase(std::unique(pairs.begin(),pairs.end(),[](auto a,auto b){return a.x==b.x&&a.y==b.y;}),pairs.end());
-                    reflection_pair_count=U(pairs.size());reflection_pairs=upload(gpu,stream,pairs);
-                }else planar_available=false;
             }
             // TLAS bounds remain conservative for both cuts. Its exact
             // root indices are sorted in construction order.
@@ -1798,20 +1758,6 @@ namespace bvh
     {
         const Decoder &decoder;
         const Geometry &geometry;
-
-        Bool reflection_member(UInt id,UInt slot) const {
-            Bool valid=false;
-            if(geometry.reflection_pair_count){
-                UInt lo=0u,hi=geometry.reflection_pair_count,cluster=id/LANES;
-                loop([&]{
-                    if_(lo>=hi,[&]{break_();});
-                    UInt mid=lo+(hi-lo)/2u;auto pair=geometry.reflection_pairs->read(mid);
-                    if_((pair.x==cluster)&(pair.y==slot),[&]{valid=true;break_();});
-                    if_((pair.x<cluster)|((pair.x==cluster)&(pair.y<slot)),[&]{lo=mid+1u;}).else_([&]{hi=mid;});
-                });
-            }
-            return valid;
-        }
 
         Vertices cached_vertices(UInt base,UInt t) const {
             UInt indices=geometry.shadow_positions->read(base+t).w;
@@ -2076,7 +2022,7 @@ namespace bvh
         // no depth limit. Test all four child boxes together; on ascent
         // resume at the next sibling using the current closest distance.
         template<bool Any,typename Leaf>
-        void walk(const Ray &ray,UInt root,Hit &hit,Leaf leaf,Bool coherent=Bool(false)) const
+        void walk(const Ray &ray,UInt root,Hit &hit,Leaf leaf) const
         {
             if constexpr(Any){
                 UInt node=root,first=0u,depth=0u;
@@ -2120,46 +2066,41 @@ namespace bvh
                 });
                 return;
             }
-            // A packet is used only for adjacent rays with a common receiver
-            // and common BVH root. The union of their child masks is conservative;
-            // each ray still tests its own triangle and maintains its own t.
-            Bool packet=false;
-            if(decoder.coherent_packet)packet=coherent&warp_active_all_equal(root);
-            UInt node=root,first=0u,depth=0u;
-            UInt4 saved=make_uint4(0u);
+            UInt node=root,first=0u,depth=0u,pending=0u;
             loop([&]{
                 if_(node==INVALID,[&]{break_();});
+                if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
                 Bool descended=false;
-                UInt mask=0u;
-                auto refs=geometry.metadata->read(node);
-                auto near_t=ray.boxes4(geometry.bounds,node,hit.distance);
-                for(U k=0u;k<4u;++k)mask|=ite((refs[k]!=INVALID)&(near_t[k]<=hit.distance),UInt(1u<<k),UInt(0u));
-                if(decoder.coherent_packet)if_(packet,[&]{
-                    for(U k=0u;k<4u;++k)near_t[k]=warp_active_min(ite((mask&(1u<<k))!=0u,near_t[k],Float(1e31f)));
-                    mask=warp_active_bit_or(mask);
-                });
-                if_(first!=0u,[&]{
-                    if_(depth<32u,[&]{mask&=(saved[min(depth/8u,3u)]>>(depth%8u*4u))&15u;})
-                        .else_([&]{mask&=15u<<first;});
-                });
-                loop([&]{
-                    if_(mask==0u,[&]{break_();});
-                    UInt lane=0u;Float closest=1e31f;Bool found=false;
-                    for(U k=0u;k<4u;++k)if_(((mask&(1u<<k))!=0u)&(packet|(near_t[k]<=hit.distance)),[&]{
-                        if_(!found|((depth<32u)&(near_t[k]<closest)),[&]{lane=k;closest=near_t[k];found=true;});
-                    });
-                    if_(!found,[&]{break_();});
-                    UInt ref=refs[lane];mask&=~(1u<<lane);
-                    if_((ref&Geometry::LEAF_BIT)!=0u,[&]{leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT));})
-                        .else_([&]{
-                            if_(depth<32u,[&]{UInt i=depth/8u,j=depth%8u*4u;saved[i]=(saved[i]&~(15u<<j))|(mask<<j);});
-                            node=ref;first=0u;depth+=1u;descended=true;break_();
+                // A single register records whether an ancestor has any
+                // potentially intersecting siblings. Deeper trees retain
+                // the original conservative parent-threaded traversal.
+                UInt bit=1u<<min(depth,31u);
+                if_((first<4u)&((first==0u)|(depth>=32u)|((pending&bit)!=0u)),[&]{
+                    auto refs=geometry.metadata->read(node);
+                    auto near_t=ray.boxes4(geometry.bounds,node,hit.distance);
+                    UInt mask=0u;
+                    for(U k=0u;k<4u;++k)
+                        mask|=ite((refs[k]!=INVALID)&(near_t[k]<=hit.distance),UInt(1u<<k),UInt(0u));
+                    for(auto lane:dynamic_range(first,4u)) {
+                        UInt ref=refs[lane];
+                        if_(((mask&(1u<<lane))!=0u)&(near_t[lane]<=hit.distance),[&]{
+                            if_((ref&Geometry::LEAF_BIT)!=0u,[&]{
+                                leaf(geometry.leaves->read(ref&~Geometry::LEAF_BIT));
+                            }).else_([&]{
+                                if_(depth<32u,[&]{
+                                    pending=(pending&~bit)|ite((mask>>(lane+1u))!=0u,bit,UInt(0u));
+                                });
+                                node=ref;first=0u;depth+=1u;descended=true;break_();
+                            });
                         });
+                        if constexpr(Any)if_(hit.id!=INVALID,[&]{break_();});
+                    }
                 });
                 if_(!descended,[&]{
                     UInt parent=geometry.parents->read(node);
                     node=ite(parent==INVALID,UInt(INVALID),parent/4u);
-                    first=parent%4u+1u;depth-=ite(depth>0u,1u,0u);
+                    first=parent%4u+1u;
+                    depth=depth-ite(depth>0u,1u,0u);
                 });
             });
         }
@@ -2173,28 +2114,14 @@ namespace bvh
             UInt tested_id=INVALID,tested_slot=INVALID;
             auto triangle=[&](const Ray &ray,auto load,UInt local,UInt id,UInt slot){
                 if_(((id!=receiver)|(slot!=instance))&((id!=tested_id)|(slot!=tested_slot)),[&]{
-                    Vertices v{make_float3(0.f),make_float3(0.f),make_float3(0.f),UInt(0u),UInt(0u),UInt(0u)};
-                    if constexpr(!Any){
-                        // Neighboring reflection rays commonly test the same
-                        // triangle. Broadcast its local vertices only when all
-                        // active lanes agree on the triangle ID.
-                        if(decoder.coherent_primary){
-                            Bool same=warp_active_all_equal(id);
-                            if_(!same|warp_is_first_active_lane(),[&]{v=load(local);});
-                            if_(same,[&]{v.a=warp_read_first_active_lane(v.a);v.b=warp_read_first_active_lane(v.b);v.c=warp_read_first_active_lane(v.c);});
-                        }else v=load(local);
-                    }else v=load(local);
-                    // For a closest hit, evaluate against the original limit
-                    // so equal distances have a deterministic ID tie-breaker.
-                    Float t=ray.intersect(v,Any?hit.distance:limit);
+                    Float t=ray.intersect(load(local),hit.distance);
                     Bool valid=t<hit.distance;
                     if constexpr(Any)valid=valid&(t>ite(slot==instance,self_min_t,min_t));
-                    else valid=valid|((t<limit)&(t==hit.distance)&((slot<hit.instance)|((slot==hit.instance)&(id<hit.id))));
                     if_(valid,[&]{hit.distance=t;hit.id=id;hit.instance=slot;});
                 });
             };
             auto with_vertices=[&](UInt cluster,const Cluster &c,auto run){
-                {
+                if constexpr(Any){
                     if(geometry.shadow_cached){
                         UInt base=geometry.shadow_offsets->read(cluster);
                         Decoder::PositionChannels channels{make_uint4(0u),make_uint4(0u),make_uint4(0u)};
@@ -2250,12 +2177,6 @@ namespace bvh
             tested_id=hit.id;tested_slot=hit.instance;
             auto traverse=[&]{
                 Ray world(origin,direction);
-                Bool coherent=false;
-                if constexpr(!Any)if(decoder.coherent_packet){
-                    Float3 first_direction=warp_read_first_active_lane(direction);
-                    coherent=warp_active_all_equal(receiver)&warp_active_all_equal(instance)&
-                        warp_active_all(dot(first_direction,direction)>.999f);
-                }
                 walk<Any>(world,UInt(geometry.root),hit,[&](UInt4 meta){
                     auto m=decoder.transform(meta.y);
                     if_(abs(m.det)>1e-20f,[&]{
@@ -2294,9 +2215,9 @@ namespace bvh
                                 UInt page=decoder.table->read(rec.x);
                                 if_(page!=INVALID,[&]{test_cluster(decoder.cluster(page,rec.y,leaf.y));});
                             }
-                        },coherent);
+                        });
                     });
-                },coherent);
+                });
             };
             if constexpr(Any) { if_(hit.id==INVALID,[&]{traverse();}); }
             else traverse();

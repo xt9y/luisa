@@ -24477,12 +24477,9 @@ struct BasicFrameBindings {
     using Execute=void (*)(void *,lcompute::Stream &,Residency &,Visibility &,
         BasicFrameExecutionState &,const nanite_camera &,float);
     using Exchange=size_t (*)(void *,void *) noexcept;
-    using Auxiliary=bool (*)(void *,lcompute::Stream &,Residency &,Visibility &,
-        BasicFrameExecutionState &,const nanite_camera &,float,BasicFrameTargets &);
     std::shared_ptr<void> data;
     Execute execute{};
     Exchange exchange{};
-    Auxiliary auxiliary{};
     template<class T> static BasicFrameBindings make(std::shared_ptr<T> directory) {
         Exchange exchange_fields=nullptr;
         if constexpr(T::can_exchange())
@@ -24492,15 +24489,12 @@ struct BasicFrameBindings {
         return {std::move(directory),[](void *data,lcompute::Stream &stream,Residency &pages,
                 Visibility &vis,BasicFrameExecutionState &state,const nanite_camera &camera,float lod) {
             static_cast<T *>(data)->execute(stream,pages,vis,state,camera,lod);
-        },exchange_fields,[](void *data,lcompute::Stream &stream,Residency &pages,
-                Visibility &vis,BasicFrameExecutionState &state,const nanite_camera &camera,float lod,BasicFrameTargets &targets) {
-            return static_cast<T *>(data)->execute_auxiliary(stream,pages,vis,state,camera,lod,targets);
-        }};
+        },exchange_fields};
     }
     bool publish_into(BasicFrameBindings &incoming,size_t &changed) noexcept {
         changed=0u;
         if(!data||!incoming.data||!exchange||execute!=incoming.execute||
-            exchange!=incoming.exchange||auxiliary!=incoming.auxiliary||data==incoming.data)return false;
+            exchange!=incoming.exchange||data==incoming.data)return false;
         changed=exchange(data.get(),incoming.data.get());
         // The parent region ownership is exchanged immediately afterward.
         // Leave the active directory on the incoming region and the old
@@ -27675,7 +27669,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
     // A soft workload target, never a hard geometry drop. The requested
     // projected error is the finest allowed cut; explicit zero disables
     // adaptation, and reference/strict-LOD modes stay unchanged.
-    const bool adaptive_default=detail_selection&&!scene.basic_resident_only&&!small_resident&&env_enabled("NANITE_CLUSTER_NEXT")&&
+    const bool adaptive_default=detail_selection&&!small_resident&&env_enabled("NANITE_CLUSTER_NEXT")&&
         !env_enabled("NANITE_STRICT_LOD")&&!env_enabled("NANITE_BASIC_REFERENCE");
     uint64_t triangle_budget=adaptive_default?4000000u:0u;
     if(const char *v=std::getenv("NANITE_BASIC_TRIANGLE_BUDGET");v&&*v) {
@@ -27836,24 +27830,8 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
 #undef NANITE_BASIC_FRAME_EXCHANGE
             return changed;
         }
-        bool execute_auxiliary(lcompute::Stream &stream,Residency &pages,Visibility &vis,
-                     BasicFrameExecutionState &state,const nanite_camera &camera,float lod_pixels,BasicFrameTargets &aux) {
-            if(!vis.basic_direct_visibility||hybrid_enabled||!pages.scene().basic_resident_only||
-                aux.width!=width||aux.height!=height)return false;
-            // Scratch is consumed in stream order. The three persistent
-            // view resources and compatibility depth/id buffers are isolated.
-            struct SwapView {
-                FrameBindingData &self;Visibility &vis;BasicFrameTargets &aux;
-                void swap() noexcept {using std::swap;swap(self.target,aux.target);swap(self.depth,aux.attachment);
-                    swap(self.hzb,aux.hzb);swap(vis.depth,aux.depth);swap(vis.id,aux.id);}
-                ~SwapView(){swap();}
-            } restore{*this,vis,aux};
-            restore.swap();
-            execute(stream,pages,vis,state,camera,lod_pixels,true);
-            return true;
-        }
         void execute(lcompute::Stream &stream,Residency &pages,Visibility &vis,
-                     BasicFrameExecutionState &state,const nanite_camera &camera,float lod_pixels,bool auxiliary=false) {
+                     BasicFrameExecutionState &state,const nanite_camera &camera,float lod_pixels) {
         auto &history_valid=state.history_valid;
         auto &previous=state.previous;
         auto &request_epoch=state.request_epoch;
@@ -27883,18 +27861,18 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
         if(first_binding_frame||last_residency_revision!=pages.revision||
             last_visibility_flags!=camera.debug_visibility_flags||!occlusion) {
             history_valid=false;
-            if(!auxiliary)vis.basic_history_valid=false;
+            vis.basic_history_valid=false;
         }
         last_residency_revision=pages.revision;
         last_visibility_flags=camera.debug_visibility_flags;
         if(last_requested_lod!=lod_pixels) {
             const bool first=last_requested_lod<0.f;
             last_requested_lod=lod_pixels;
-            effective_lod=first&&triangle_budget&&!pages.scene().basic_resident_only?
+            effective_lod=first&&triangle_budget?
                 std::clamp(std::max(vis.basic_effective_lod,lod_pixels),
                     lod_pixels,std::max(lod_pixels,max_budget_lod)):lod_pixels;
         }
-        if(!auxiliary&&diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
+        if(diagnostic->pending&&diagnostic->event.is_completed(diagnostic->fence)) {
             vis.basic_submitted_triangles=0u;vis.basic_visible_instances=0u;
             for(uint j=0;j<gpu_draw_count;++j)vis.basic_visible_instances+=diagnostic->counts[j];
             vis.basic_pre_hzb_triangles=0u;
@@ -27922,7 +27900,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
             vis.basic_stats_valid=true;
             vis.basic_stats_frame=diagnostic->sample_frame;
             vis.basic_sample_lod=diagnostic->sample_lod;
-            if(!pages.scene().basic_resident_only&&triangle_budget&&diagnostic->sample_lod==effective_lod&&lod_pixels>0.f) {
+            if(triangle_budget&&diagnostic->sample_lod==effective_lod&&lod_pixels>0.f) {
                 // CPU presentation/backpressure is not a GPU timestamp.
                 // Use it only as additional pressure when the measured
                 // geometry workload is substantial. Never coarsen for
@@ -27981,15 +27959,14 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
                 camera.tan_half_fov_y!=previous.tan_half_fov_y)
                 history_valid=false;
         }
-        if(!auxiliary)vis.basic_effective_lod=effective_lod;
-        // A newly exposed cluster follows the same projected error as the
-        // first visibility pass, independent of movement and history.
+        vis.basic_effective_lod=effective_lod;
+        // Recovery uses the same cut as the main visibility pass.
         const float recovery_lod=effective_lod;
         const uint sample_period=triangle_budget?4u:(camera.debug_render_cells?15u:60u);
-        const bool async_measure=!auxiliary&&(triangle_budget||camera.debug_render_cells)&&!diagnostic->pending&&
+        const bool async_measure=(triangle_budget||camera.debug_render_cells)&&!diagnostic->pending&&
             (first_binding_frame||diagnostic_frame%sample_period==0u);
         CommandList commands;
-        const bool pass_profile=!auxiliary&&std::exchange(vis.basic_pass_profile_requested,false);
+        const bool pass_profile=std::exchange(vis.basic_pass_profile_requested,false);
         if(pass_profile){vis.basic_pass_ms.fill(0.);vis.basic_pass_profile_valid=false;stream.synchronize();}
         auto profile_segment=[&](uint phase){
             if(!pass_profile||commands.empty())return;
@@ -28359,7 +28336,7 @@ prepare_basic_bindings(const Scene &scene, lcompute::Device &gpu,
             pyramid();
             profile_segment(6u);
             history_valid=true;previous=camera;
-            if(!auxiliary){vis.basic_history_valid=true;vis.basic_history_camera=camera;}
+            vis.basic_history_valid=true;vis.basic_history_camera=camera;
         }
         if(virtual_pages) {
             commands << request_cut_pages(cut_priority,cut_ranges,cut_pages,pages.request_epochs,pages.requests,
